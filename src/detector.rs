@@ -1123,6 +1123,73 @@ fn hp_fill_percent(
     }
 }
 
+/// Симулирует HP = 0% на копии кадра в памяти (реальный экран не трогает).
+///
+/// Находит полосу HP тем же детектором (`detect_hud`) и закрашивает красную
+/// заливку цветом пустой полосы: самым частым тёмно-бордовым цветом
+/// (`is_dark_red`) внутри полосы, а если sampling нечего взять — (43, 24, 21),
+/// цветом пустой полосы из реального L2. После закраски детектор запускается
+/// повторно: полоса должна распознаться как пустая (HP ≈ 0%).
+///
+/// Возвращает детекцию на изменённом кадре. Ошибки: детектор не нашёл HUD на
+/// исходном кадре или не распознал полосу после симуляции. Порог тревоги
+/// проверяет вызывающий код (порог живёт в мониторе, не здесь).
+pub fn simulate_death_hp_zero(
+    data: &mut [u8],
+    width: usize,
+    height: usize,
+    client_w: usize,
+) -> Result<HudDetection, String> {
+    let det = detect_hud(data, width, height, client_w)
+        .ok_or("детектор не нашёл HUD в области сканирования (полосы не видны)")?;
+    let rect = det.hp_rect;
+    let x0 = (rect.x0.max(0) as usize).min(width.saturating_sub(1));
+    let x1 = (rect.x1 as usize).min(width.saturating_sub(1));
+    let y0 = (rect.y0.max(0) as usize).min(height.saturating_sub(1));
+    let y1 = (rect.y1 as usize).min(height.saturating_sub(1));
+
+    // 1. Цвет пустой полосы: самый частый тёмно-бордовый пиксель внутри её
+    //   RECT (пустая часть заливки уже есть на кадре при HP < 100%).
+    let mut empty_colors: Vec<((i32, i32, i32), usize)> = Vec::new();
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let i = (y * width + x) * 4;
+            let (r, g, b) = (data[i + 2] as i32, data[i + 1] as i32, data[i] as i32);
+            if is_dark_red(r, g, b) {
+                match empty_colors.iter_mut().find(|(c, _)| *c == (r, g, b)) {
+                    Some(&mut (_, ref mut n)) => *n += 1,
+                    None => empty_colors.push(((r, g, b), 1)),
+                }
+            }
+        }
+    }
+    let fill_color = empty_colors
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(c, _)| c)
+        .unwrap_or((43, 24, 21));
+
+    // 2. Закраска красной заливки (и «тёплой» подсветки сверху) цветом пустой
+    //    полосы. Условие `g*100 < r*60` отсекает оранжевую CP-полоску.
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let i = (y * width + x) * 4;
+            let (r, g, b) = (data[i + 2] as i32, data[i + 1] as i32, data[i] as i32);
+            let soft = r >= 85 && r - g >= 30 && r - b >= 25 && g * 100 < r * 60;
+            if is_red(r, g, b) || soft {
+                data[i] = fill_color.2 as u8; // B
+                data[i + 1] = fill_color.1 as u8; // G
+                data[i + 2] = fill_color.0 as u8; // R
+            }
+        }
+    }
+
+    // 3. Проверка: детектор на изменённом кадре должен найти полосу.
+    let det2 = detect_hud(data, width, height, client_w)
+        .ok_or("детектор не распознал полосу после симуляции HP 0%")?;
+    Ok(det2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1311,6 +1378,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn simulated_death_frame_is_recognized_as_zero_hp() {
+        // Реалистичный живой кадр: заливка 84.8%.
+        let (cw, ch) = (1920usize, 1080usize);
+        let (mut data, rw, rh) = synthetic_hud(cw, ch, 8, 8, 0.848);
+        let det0 = detect_hud(&data, rw, rh, cw).expect("HUD должен находиться на живом кадре");
+        let tolerance = 100.0 / det0.bar_width as f32 + 0.5;
+        assert!(
+            (det0.hp_percent - 84.8).abs() <= tolerance,
+            "живой кадр: ожидалось ~84.8%, получено {:.2}%",
+            det0.hp_percent
+        );
+
+        // Симуляция смерти на копии в памяти: детектор сам должен
+        // распознать пустую полосу (без force-флагов).
+        let det = simulate_death_hp_zero(&mut data, rw, rh, cw)
+            .expect("симуляция должна удасться на кадре с найденным HUD");
+        assert!(
+            det.hp_percent < 15.0,
+            "после симуляции детектор должен видеть смерть: {:.2}%",
+            det.hp_percent
+        );
     }
 
     #[test]

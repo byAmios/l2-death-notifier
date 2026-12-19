@@ -10,10 +10,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::config::HudRegion;
-use crate::detector::{detect_hud, HudDetection};
+use crate::config::{HudRegion, ScanRegion};
+use crate::detector::{detect_hud, simulate_death_hp_zero, HudDetection};
 use crate::telegram::{self, RawFrame, TelegramRequest, TelegramResult, TgKind};
 use crate::win::{self, L2Window};
 
@@ -30,6 +30,14 @@ const CLOSED_REARM_SCANS: u32 = 4;
 const HIDDEN_REARM_SCANS: u32 = 40;
 /// Сколько сканов без окна хранить состояние, прежде чем забыть его.
 const PRUNE_SCANS: u32 = 12;
+
+/// Сентинельный «HWND» тестовой смерти: настоящий handle окна никогда не равен 0.
+const TEST_SENTINEL: usize = 0;
+
+/// Кулдаун тестовой «смерти» после успешной доставки: не даёт спамить канал
+/// повторными тестами. В окне TEST_COOLDOWN новое нажатие отклоняется (если
+/// не включена галочка «игнорировать кулдаун»).
+const TEST_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Захватываемая часть клиента: 60% ширины и 50% высоты (верхний левый угол).
 const CAPTURE_W_PERCENT: i32 = 60;
@@ -99,6 +107,41 @@ impl Default for MonitorStatus {
 pub enum UiEvent {
     Telegram(TelegramResult),
     Monitor(MonitorStatus),
+    /// Тестовая «смерть» отклонена кулдауном монитора или отсутствием данных
+    /// (текст для UI).
+    TestDeathRejected(String),
+    /// Тестовая «смерть» запущена: снят реальный скриншот, прогнан детектор,
+    /// запрос поставлен в очередь Telegram.
+    TestDeathFired(TestDeathNotice),
+}
+
+/// Детали запущенной тестовой «смерти» — для статуса «последний тест» в UI.
+#[derive(Clone, Debug)]
+pub struct TestDeathNotice {
+    /// Что показал детектор на реальном скриншоте области сканирования.
+    pub detector: String,
+    /// Какая область сканировалась (ручная или автоматическая).
+    pub region: String,
+    /// Окно игры (размер клиента, PID).
+    pub window: String,
+    /// Приложен ли скриншот к сообщению в Telegram.
+    pub photo_attached: bool,
+    /// Состояние кулдауна: «соблюдён», «обойдён» или «не применялся».
+    pub cooldown: String,
+}
+
+/// Тестовое событие «смерти» от интерфейса: монитор прогоняет полный боевой
+/// конвейер — реальный скриншот области сканирования, детектор, кулдаун и
+/// отправку в Telegram через ту же функцию, что и реальная тревога.
+#[derive(Clone, Debug)]
+pub struct TestDeathEvent {
+    /// Название окна для лога (например, «TEST WINDOW (симуляция)»).
+    pub window_title: String,
+    /// Время нажатия кнопки в интерфейсе.
+    pub requested_at: SystemTime,
+    /// Обойти кулдаун (галочка «игнорировать кулдаун»): тест отправляется и
+    /// внутри окна кулдауна, с пометкой в сообщении и логе.
+    pub bypass_cooldown: bool,
 }
 
 /// Актуальные данные подключения (общие для GUI и фонового монитора).
@@ -106,7 +149,10 @@ pub enum UiEvent {
 pub struct MonitorConfig {
     pub token: String,
     pub chat_id: String,
-    /// Ручная область сканирования HP (None = авто-поиск в левом верхнем углу).
+    /// Ручная область сканирования, привязанная к окну: доли от текущего
+    /// размера клиента (None = авто-поиск в левом верхнем углу).
+    pub scan_region: Option<ScanRegion>,
+    /// Устаревшая область в пикселях (ключ `"HpRegion"` старых config.json).
     pub hp_region: Option<HudRegion>,
 }
 
@@ -122,22 +168,41 @@ pub struct WindowScan {
     pub on_top: bool,
 }
 
-/// Снимает область HUD окна L2 и ищет в ней полоски. Только чтение экрана.
-///
-/// Если задана `region` (пиксели клиентской области), снимается только она; иначе —
-/// верхний левый угол 60%×50%. Пороги `detect_hud` привязаны к `client_w`, поэтому
-/// вырезанная подобласть анализируется так же, как полный снимок.
-pub fn scan_window(w: &L2Window, region: Option<HudRegion>) -> WindowScan {
-    // Начало захвата (смещение от левого верхнего угла клиента) и размеры кадра.
-    let (ox, oy, cw, ch) = match region {
-        Some(r) => {
-            let x = r.x.clamp(0, w.client_w.saturating_sub(1));
-            let y = r.y.clamp(0, w.client_h.saturating_sub(1));
-            let cw = r.w.clamp(1, w.client_w - x);
-            let ch = r.h.clamp(1, w.client_h - y);
+/// Разрешает область сканирования в пиксели клиентской области окна L2:
+/// доли, привязанные к окну (`region`) → пиксели старого формата (`legacy`)
+/// → авто (левый верхний угол 60%×50%). Область применяется, только если
+/// заголовок окна совпадает с заголовком области (пустой заголовок = любое
+/// окно); при несовпадении — откат на legacy/авто. Используется и боевым
+/// сканом (scan_window), и тестом смерти — захват всегда одной и той же
+/// области.
+fn resolve_scan_rect(
+    w: &L2Window,
+    region: Option<&ScanRegion>,
+    legacy: Option<HudRegion>,
+) -> (i32, i32, i32, i32) {
+    let region = region.filter(|r| {
+        r.window_title.is_empty() || w.title.eq_ignore_ascii_case(&r.window_title)
+    });
+    match (region, legacy) {
+        (Some(r), _) => {
+            // Доли → пиксели текущего размера клиента: область не «съезжает»
+            // при ресайзе окна и смене масштаба Windows.
+            let (x, y, pw, ph) = r.to_px(w.client_w, w.client_h);
+            let x = x.clamp(0, w.client_w.saturating_sub(1));
+            let y = y.clamp(0, w.client_h.saturating_sub(1));
+            // Минимальный размер 20×20 px — defensive на случай битого конфига.
+            let cw = pw.clamp(20, (w.client_w - x).max(20));
+            let ch = ph.clamp(20, (w.client_h - y).max(20));
             (x, y, cw, ch)
         }
-        None => {
+        (None, Some(r)) => {
+            let x = r.x.clamp(0, w.client_w.saturating_sub(1));
+            let y = r.y.clamp(0, w.client_h.saturating_sub(1));
+            let cw = r.w.clamp(1, (w.client_w - x).max(1));
+            let ch = r.h.clamp(1, (w.client_h - y).max(1));
+            (x, y, cw, ch)
+        }
+        (None, None) => {
             let cw = (w.client_w * CAPTURE_W_PERCENT / 100)
                 .max(120)
                 .min(w.client_w);
@@ -146,7 +211,25 @@ pub fn scan_window(w: &L2Window, region: Option<HudRegion>) -> WindowScan {
                 .min(w.client_h);
             (0, 0, cw, ch)
         }
-    };
+    }
+}
+
+/// Снимает область HUD окна L2 и ищет в ней полоски. Только чтение экрана.
+///
+/// Приоритет: `region` (доли клиентской области, привязанные к заголовку окна)
+/// → `legacy` (пиксели из старого config.json) → авто (левый верхний угол
+/// 60%×50%). Область применяется, только если заголовок окна совпадает с
+/// заголовком области (пустой заголовок = любое окно). Пороги `detect_hud`
+/// привязаны к `client_w`, поэтому вырезанная подобласть анализируется так же,
+/// как полный снимок.
+pub fn scan_window(
+    w: &L2Window,
+    region: Option<&ScanRegion>,
+    legacy: Option<HudRegion>,
+) -> WindowScan {
+    // Начало захвата (смещение от левого верхнего угла клиента) и размеры
+    // кадра — то же разрешение области, что и у теста смерти.
+    let (ox, oy, cw, ch) = resolve_scan_rect(w, region, legacy);
     let Some(img) = win::capture_screen_region(w.origin_x + ox, w.origin_y + oy, cw, ch) else {
         return WindowScan {
             capture_ok: false,
@@ -173,6 +256,26 @@ pub fn scan_window(w: &L2Window, region: Option<HudRegion>) -> WindowScan {
         detected,
         on_top,
     }
+}
+
+/// Симулирует смерть на копии реального кадра области сканирования (в памяти):
+/// закрашивает заливку HP так, как это выглядит при 0%, и прогоняет
+/// изменённый кадр через настоящий детектор. Реальный экран, окно игры и
+/// состояние монитора не затрагиваются — копия живёт только в рамках теста.
+fn make_simulated_death_frame(
+    real_crop: &RawFrame,
+    client_w: usize,
+) -> Result<(RawFrame, HudDetection), String> {
+    let mut data = real_crop.bgra.clone();
+    let det = simulate_death_hp_zero(&mut data, real_crop.width, real_crop.height, client_w)?;
+    Ok((
+        RawFrame {
+            width: real_crop.width,
+            height: real_crop.height,
+            bgra: data,
+        },
+        det,
+    ))
 }
 
 /// Состояние тревоги для одного клиента L2 (по HWND).
@@ -221,13 +324,68 @@ impl ClientState {
     }
 }
 
+/// Боевой пайплайн «выстрела» — используется и реальной тревогой (scan_once),
+/// и тестовой «смертью» (run_test_death): ставит запрос в очередь Telegram,
+/// снимает взвод и ждёт ответа; при недоступности очереди — повтор с бэкоффом.
+fn fire_alert(
+    tg_tx: &mpsc::Sender<TelegramRequest>,
+    st: &mut ClientState,
+    kind: TgKind,
+    client_key: usize,
+    token: String,
+    chat_id: String,
+    text: String,
+    photo: Option<Arc<RawFrame>>,
+    now: Instant,
+) {
+    let req = TelegramRequest {
+        id: telegram::next_request_id(),
+        kind,
+        token,
+        chat_id,
+        text,
+        notify_monitor: true,
+        client_key: Some(client_key),
+        photo,
+    };
+    let sent = tg_tx.send(req).is_ok();
+    st.armed = false;
+    st.attempts = st.attempts.saturating_add(1);
+    st.last_ack_ok = None;
+    if sent {
+        st.awaiting_ack = true;
+        st.retry_pending = false;
+        st.next_retry = None;
+        st.last_error = None;
+        st.last_alert_hms = Some(win::local_time_hms());
+    } else {
+        st.retry_pending = true;
+        st.next_retry = Some(now + Duration::from_secs(5));
+        st.last_error = Some("Очередь Telegram недоступна".into());
+    }
+}
+
+/// Сообщает интерфейсу об отклонении теста (кулдаун, нет окна, нет настроек).
+fn reject_test(ui_tx: &mpsc::Sender<UiEvent>, text: &str) {
+    let _ = ui_tx.send(UiEvent::TestDeathRejected(text.to_string()));
+}
+
 struct MonitorEngine {
     states: HashMap<usize, ClientState>,
+    /// Кулдаун тестовой «смерти»: отдельное состояние, не смешивается с окнами.
+    test_state: Option<ClientState>,
+    /// Момент, после которого тест можно запускать снова (ставится после
+    /// успешной доставки — вместо прежнего мгновенного «перевзвода»).
+    test_cooldown_until: Option<Instant>,
+    /// Последнее тестовое событие — для автоповтора неудачной доставки.
+    last_test_event: Option<TestDeathEvent>,
     shared: Arc<Mutex<MonitorConfig>>,
     tg_tx: mpsc::Sender<TelegramRequest>,
     ack_rx: mpsc::Receiver<TelegramResult>,
     ui_tx: mpsc::Sender<UiEvent>,
     ctx: eframe::egui::Context,
+    /// Канал тестовых событий из интерфейса (кнопка «Тест смерти»).
+    test_rx: mpsc::Receiver<TestDeathEvent>,
 }
 
 /// Запускает фоновый поток мониторинга. Поток живёт до установки `stop` в true.
@@ -238,22 +396,28 @@ pub fn spawn_monitor(
     ui_tx: mpsc::Sender<UiEvent>,
     ctx: eframe::egui::Context,
     stop: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
+    test_rx: mpsc::Receiver<TestDeathEvent>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("l2-monitor".into())
         .spawn(move || {
             let mut engine = MonitorEngine {
                 states: HashMap::new(),
+                test_state: None,
+                test_cooldown_until: None,
+                last_test_event: None,
                 shared,
                 tg_tx,
                 ack_rx,
                 ui_tx,
                 ctx,
+                test_rx,
             };
             let mut next_tick = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
                 engine.handle_acks(now);
+                engine.poll_test_event(now);
                 if now >= next_tick {
                     engine.scan_once(now);
                     next_tick = Instant::now() + SCAN_INTERVAL;
@@ -262,42 +426,300 @@ pub fn spawn_monitor(
                 std::thread::sleep(Duration::from_millis(40));
             }
         })
-        .expect("не удалось запустить поток мониторинга")
 }
 
 impl MonitorEngine {
     fn handle_acks(&mut self, now: Instant) {
         while let Ok(res) = self.ack_rx.try_recv() {
-            if res.kind != TgKind::LiveAlert {
-                continue;
-            }
-            let Some(hwnd) = res.client_key else {
-                continue;
-            };
-            let st = self
-                .states
-                .entry(hwnd)
-                .or_insert_with(ClientState::new);
-            st.awaiting_ack = false;
-            if res.ok {
-                st.retry_pending = false;
-                st.attempts = 0;
-                st.next_retry = None;
-                st.last_error = None;
-                st.last_ack_ok = Some(true);
-            } else {
-                st.retry_pending = true;
-                st.last_ack_ok = Some(false);
-                let attempts = st.attempts.max(1);
-                let secs = (3 * attempts).min(15) as u64;
-                st.next_retry = Some(now + Duration::from_secs(secs));
-                st.last_error = Some(
-                    res.error
-                        .clone()
-                        .unwrap_or_else(|| "неизвестная ошибка Telegram".into()),
-                );
+            match (res.kind, res.client_key) {
+                (TgKind::LiveAlert, Some(hwnd)) => {
+                    let st = self.states.entry(hwnd).or_insert_with(ClientState::new);
+                    st.awaiting_ack = false;
+                    if res.ok {
+                        st.retry_pending = false;
+                        st.attempts = 0;
+                        st.next_retry = None;
+                        st.last_error = None;
+                        st.last_ack_ok = Some(true);
+                    } else {
+                        st.retry_pending = true;
+                        st.last_ack_ok = Some(false);
+                        let attempts = st.attempts.max(1);
+                        let secs = (3 * attempts).min(15) as u64;
+                        st.next_retry = Some(now + Duration::from_secs(secs));
+                        st.last_error = Some(
+                            res.error
+                                .clone()
+                                .unwrap_or_else(|| "неизвестная ошибка Telegram".into()),
+                        );
+                    }
+                }
+                (TgKind::TestDeath, Some(TEST_SENTINEL)) => {
+                    // Результат доставки теста: логика ретраев как у реальной
+                    // тревоги. После успеха — кулдаун на TEST_COOLDOWN (прежняя
+                    // версия мгновенно «переводила взвод», из-за чего второе
+                    // нажатие проходило через секунду).
+                    let ok = res.ok;
+                    {
+                        let Some(st) = self.test_state.as_mut() else {
+                            continue;
+                        };
+                        st.awaiting_ack = false;
+                        if ok {
+                            st.retry_pending = false;
+                            st.attempts = 0;
+                            st.next_retry = None;
+                            st.last_error = None;
+                            st.last_ack_ok = Some(true);
+                        } else {
+                            st.retry_pending = true;
+                            st.last_ack_ok = Some(false);
+                            let attempts = st.attempts.max(1);
+                            let secs = (3 * attempts).min(15) as u64;
+                            st.next_retry = Some(now + Duration::from_secs(secs));
+                            st.last_error = Some(
+                                res.error
+                                    .clone()
+                                    .unwrap_or_else(|| "неизвестная ошибка Telegram".into()),
+                            );
+                        }
+                    }
+                    if ok {
+                        self.test_cooldown_until = Some(now + TEST_COOLDOWN);
+                    }
+                }
+                _ => {}
             }
         }
+    }
+
+    /// Забирает тестовые события из интерфейса и повторяет неудачную доставку
+    /// (тот же бэкофф 3×attempts, максимум 15 с, что у реальных тревог):
+    /// повтор прогоняет весь конвейер заново, со свежим скриншотом.
+    fn poll_test_event(&mut self, now: Instant) {
+        let retry_due = self
+            .test_state
+            .as_ref()
+            .map(|st| {
+                st.retry_pending
+                    && !st.awaiting_ack
+                    && st.next_retry.is_none_or(|t| now >= t)
+            })
+            .unwrap_or(false);
+        if retry_due {
+            if let Some(event) = self.last_test_event.clone() {
+                self.run_test_death(event, now, true);
+            }
+        }
+
+        while let Ok(event) = self.test_rx.try_recv() {
+            self.run_test_death(event, now, false);
+        }
+    }
+
+    /// Тестовая «смерть» через боевой конвейер: реальный скриншот области
+    /// сканирования (тот же путь, что у монитора), прогон детектора, честная
+    /// проверка кулдауна и отправка через ту же `fire_alert`, что и реальную
+    /// тревогу.
+    ///
+    /// `retry` — автоповтор неудачной доставки: кулдаун не перепроверяется
+    /// (отправка уже согласована нажатием), но скриншот и детектор
+    /// выполняются заново.
+    fn run_test_death(&mut self, event: TestDeathEvent, now: Instant, retry: bool) {
+        // 1. Кулдаун — честная проверка (кроме автоповтора уже согласованной
+        //    отправки).
+        let mut cooldown_line = "не применялся (первый запуск)".to_string();
+        let mut cooldown_bypassed = false;
+        if !retry {
+            if let Some(st) = self.test_state.as_ref() {
+                if st.awaiting_ack {
+                    reject_test(
+                        &self.ui_tx,
+                        "Предыдущий тест ещё доставляется — дождитесь ответа Telegram.",
+                    );
+                    return;
+                }
+                if st.retry_pending {
+                    reject_test(
+                        &self.ui_tx,
+                        "Предыдущий тест не доставлен — монитор повторит отправку автоматически. Подождите.",
+                    );
+                    return;
+                }
+            }
+            if let Some(until) = self.test_cooldown_until {
+                if now < until {
+                    if !event.bypass_cooldown {
+                        let left = until.saturating_duration_since(now).as_secs().max(1);
+                        reject_test(
+                            &self.ui_tx,
+                            &format!(
+                                "Кулдаун: тест заблокирован ещё на {left} с (окно {} с после доставки). Чтобы обойти — включите галочку «Игнорировать кулдаун».",
+                                TEST_COOLDOWN.as_secs()
+                            ),
+                        );
+                        return;
+                    }
+                    cooldown_bypassed = true;
+                    cooldown_line = "обойдён ([TEST] cooldown bypassed)".to_string();
+                } else {
+                    cooldown_line = "соблюдён (окно после доставки истекло)".to_string();
+                }
+            }
+        }
+
+        // 2. Настройки Telegram.
+        let cfg = self
+            .shared
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        let token = cfg.token.trim().to_string();
+        let chat_id = cfg.chat_id.trim().to_string();
+        if !retry && (token.is_empty() || chat_id.is_empty()) {
+            reject_test(
+                &self.ui_tx,
+                "Не заданы токен бота или Chat ID — заполните поля и нажмите тест ещё раз.",
+            );
+            return;
+        }
+
+        // 3. Реальный захват той же области, что сканирует монитор
+        //    (resolve_scan_rect: доли, привязанные к окну → пиксели клиента).
+        //    Экран только читаем: симуляция ниже живёт на копии кадра.
+        let windows = win::find_l2_windows();
+        let Some(w) = windows.first() else {
+            if retry {
+                // Повтор не крутим вхолостую: ждём 5 секунд.
+                if let Some(st) = self.test_state.as_mut() {
+                    st.next_retry = Some(now + Duration::from_secs(5));
+                }
+            }
+            reject_test(
+                &self.ui_tx,
+                "Окно Lineage II не найдено — тесту нужен реальный скриншот окна игры. Запустите игру и попробуйте снова.",
+            );
+            return;
+        };
+        let region_used = cfg
+            .scan_region
+            .as_ref()
+            .filter(|r| r.window_title.is_empty() || w.title.eq_ignore_ascii_case(&r.window_title));
+        let (ox, oy, cw, ch) = resolve_scan_rect(w, region_used, cfg.hp_region);
+        let Some(crop) = win::capture_screen_region(w.origin_x + ox, w.origin_y + oy, cw, ch)
+        else {
+            if retry {
+                if let Some(st) = self.test_state.as_mut() {
+                    st.next_retry = Some(now + Duration::from_secs(5));
+                }
+            }
+            reject_test(
+                &self.ui_tx,
+                "Не удалось снять область сканирования (окно вне экрана или GDI недоступен) — тест не отправлен.",
+            );
+            return;
+        };
+
+        // 4. Симуляция смерти на копии кадра области в памяти + НАСТОЯЩИЙ
+        //    детектор на изменённом кадре. Никаких force-флагов: если
+        //    детектор не распознал смерть — честная ошибка, а не подмена.
+        let crop_frame = RawFrame {
+            width: crop.width,
+            height: crop.height,
+            bgra: crop.bgra,
+        };
+        let (sim_frame, sim_det) =
+            match make_simulated_death_frame(&crop_frame, w.client_w as usize) {
+                Ok(v) => v,
+                Err(e) => {
+                    if retry {
+                        if let Some(st) = self.test_state.as_mut() {
+                            st.next_retry = Some(now + Duration::from_secs(5));
+                        }
+                    }
+                    reject_test(&self.ui_tx, &format!("Симуляция не сработала: {e}"));
+                    return;
+                }
+            };
+        if sim_det.hp_percent >= HP_ALERT_PERCENT {
+            if retry {
+                if let Some(st) = self.test_state.as_mut() {
+                    st.next_retry = Some(now + Duration::from_secs(5));
+                }
+            }
+            reject_test(
+                &self.ui_tx,
+                &format!(
+                    "Симуляция не сработала: детектор вернул HP {}% — полоса не распознана как смерть.",
+                    telegram::format_hp(sim_det.hp_percent)
+                ),
+            );
+            return;
+        }
+
+        // 5. Фото — изменённый кадр области (например, 354×160), а не весь экран.
+        let photo = Arc::new(sim_frame);
+
+        // 6. Честные данные для подписи, лога и статуса в интерфейсе.
+        let hp_det = telegram::format_hp(sim_det.hp_percent);
+        let hp_line = format!("HP: {} — детектор по изменённому кадру", hp_det);
+        let detector_line = format!(
+            "[TEST] Кадр области искусственно изменён под смерть; Детектор: смерть распознана (HP {} < {}%)",
+            hp_det, HP_ALERT_PERCENT
+        );
+        let source = if region_used.is_some() {
+            "ручная область"
+        } else if cfg.hp_region.is_some() {
+            "устаревший HpRegion"
+        } else {
+            "авто 60%×50%"
+        };
+        let region_line = format!(
+            "Область: {}×{} @ ({}, {}) — {}, отправлено фото этой области",
+            cw, ch, ox, oy, source
+        );
+        let window_line = format!("Окно: {}×{} px, PID {}", w.client_w, w.client_h, w.pid);
+        let photo_line = format!("Фото: изменённый кадр области {}×{} (не весь экран)", cw, ch);
+
+        // 7. Лог: тест явно отличим от реальной смерти.
+        eprintln!(
+            "[TEST] Death event simulated for window \"{}\" — detector: {}, cooldown: {}, photo: изменённый кадр области {}×{}",
+            event.window_title, detector_line, cooldown_line, cw, ch
+        );
+        if cooldown_bypassed {
+            eprintln!("[TEST] cooldown bypassed");
+        }
+
+        // 8. Отправка через ту же функцию пайплайна, что и реальную тревогу.
+        let st = self.test_state.get_or_insert_with(ClientState::new);
+        let caption = telegram::msg_test_death_caption(&telegram::TestDeathInfo {
+            hp_line,
+            detector: detector_line.clone(),
+            region: region_line.clone(),
+            window: window_line.clone(),
+            photo: photo_line,
+            cooldown: cooldown_line.clone(),
+        });
+        fire_alert(
+            &self.tg_tx,
+            st,
+            TgKind::TestDeath,
+            TEST_SENTINEL,
+            token,
+            chat_id,
+            caption,
+            Some(photo),
+            now,
+        );
+        self.last_test_event = Some(event);
+        let _ = self.ui_tx.send(UiEvent::TestDeathFired(TestDeathNotice {
+            detector: detector_line,
+            region: region_line,
+            window: window_line,
+            photo_attached: true,
+            cooldown: cooldown_line,
+        }));
+        self.ctx.request_repaint();
     }
 
     fn scan_once(&mut self, now: Instant) {
@@ -307,11 +729,11 @@ impl MonitorEngine {
             .lock()
             .map(|c| c.clone())
             .unwrap_or_default();
-        let hp_region = cfg.hp_region;
+        let (scan_region, legacy_region) = (cfg.scan_region, cfg.hp_region);
 
         let mut detected: Vec<(L2Window, HudDetection)> = Vec::new();
         for w in &windows {
-            let scan = scan_window(w, hp_region);
+            let scan = scan_window(w, scan_region.as_ref(), legacy_region);
             if let Some(d) = scan.detected {
                 if scan.on_top {
                     detected.push((w.clone(), d));
@@ -396,31 +818,18 @@ impl MonitorEngine {
                             bgra: img.bgra,
                         })
                     });
-                    let req = TelegramRequest {
-                        id: telegram::next_request_id(),
-                        kind: TgKind::LiveAlert,
+                    // Тот же боевой пайплайн, что и у тестовой «смерти».
+                    fire_alert(
+                        &self.tg_tx,
+                        st,
+                        TgKind::LiveAlert,
+                        w.hwnd,
                         token,
                         chat_id,
                         text,
-                        notify_monitor: true,
-                        client_key: Some(w.hwnd),
                         photo,
-                    };
-                    let sent = self.tg_tx.send(req).is_ok();
-                    st.armed = false;
-                    st.attempts = st.attempts.saturating_add(1);
-                    st.last_ack_ok = None;
-                    if sent {
-                        st.awaiting_ack = true;
-                        st.retry_pending = false;
-                        st.next_retry = None;
-                        st.last_error = None;
-                        st.last_alert_hms = Some(win::local_time_hms());
-                    } else {
-                        st.retry_pending = true;
-                        st.next_retry = Some(now + Duration::from_secs(5));
-                        st.last_error = Some("Очередь Telegram недоступна".into());
-                    }
+                        now,
+                    );
                 }
             }
         }

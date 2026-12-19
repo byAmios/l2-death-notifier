@@ -65,7 +65,7 @@ pub fn spawn_telegram_worker(
     ui_tx: mpsc::Sender<UiEvent>,
     ack_tx: mpsc::Sender<TelegramResult>,
     ctx: eframe::egui::Context,
-) -> std::thread::JoinHandle<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("telegram-worker".into())
         .spawn(move || {
@@ -106,7 +106,6 @@ pub fn spawn_telegram_worker(
                 deliver(&result, &ui_tx, &ack_tx, &ctx);
             }
         })
-        .expect("не удалось запустить поток Telegram")
 }
 
 fn deliver(
@@ -172,6 +171,10 @@ impl TgError {
     }
 }
 
+/// Лимит размера фото для Telegram Bot API (10 МБ). При превышении запрос
+/// отклоняется, и вызывающий код откатывается на текстовое уведомление.
+const MAX_JPEG_SIZE: usize = 10 * 1024 * 1024;
+
 fn encode_frame_jpeg(frame: &RawFrame) -> Result<Vec<u8>, String> {
     let (w, h) = (frame.width, frame.height);
     if w == 0 || h == 0 || frame.bgra.len() < w * h * 4 {
@@ -186,6 +189,12 @@ fn encode_frame_jpeg(frame: &RawFrame) -> Result<Vec<u8>, String> {
     encoder
         .encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("ошибка кодирования JPEG: {e}"))?;
+    if out.len() > MAX_JPEG_SIZE {
+        return Err(format!(
+            "JPEG слишком большой ({} байт). Уменьшите разрешение окна или область захвата.",
+            out.len()
+        ));
+    }
     Ok(out)
 }
 
@@ -313,6 +322,33 @@ pub fn msg_test_binding() -> String {
 pub fn msg_test_death() -> String {
     format!(
         "💀 L2 Death Notifier — ТЕСТ\nПерсонаж погиб (имитация). HP: 0%.\nЕсли вы получили это сообщение, уведомления о смерти работают.\nВремя: {}",
+        win::local_time_hms()
+    )
+}
+
+/// Реальные данные для подписи тестовой «смерти»: что показал детектор,
+/// какая область/окно сканировались, приложен ли скриншот, соблюдён ли кулдаун.
+pub struct TestDeathInfo {
+    pub hp_line: String,
+    pub detector: String,
+    pub region: String,
+    pub window: String,
+    pub photo: String,
+    pub cooldown: String,
+}
+
+/// Подпись тестовой «смерти», прошедшей боевой конвейер монитора.
+/// Содержит только реальные данные: значения приходят от детектора на
+/// настоящем скриншоте, а не захардкожены.
+pub fn msg_test_death_caption(info: &TestDeathInfo) -> String {
+    format!(
+        "🧪 [ТЕСТ] L2: персонаж погиб (имитация смерти)\n{}\n{}\n{}\n{}\n{}\n{}\nВремя: {}",
+        info.hp_line,
+        info.detector,
+        info.region,
+        info.window,
+        info.photo,
+        info.cooldown,
         win::local_time_hms()
     )
 }

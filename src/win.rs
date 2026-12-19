@@ -10,6 +10,10 @@ type HDC = *mut c_void;
 type HBITMAP = *mut c_void;
 type HGDIOBJ = *mut c_void;
 type HANDLE = *mut c_void;
+
+/// Win32 HGDI_ERROR = ((HGDIOBJ)-1): указатель со всеми единицами в битах.
+/// GDI-функции (например, SelectObject) возвращают его при сбое.
+const HGDI_ERROR: HGDIOBJ = !0isize as HGDIOBJ;
 type BOOL = i32;
 type LPARAM = isize;
 
@@ -142,6 +146,8 @@ pub fn enable_dpi_awareness() {
 pub struct L2Window {
     pub hwnd: usize,
     pub pid: u32,
+    /// Заголовок окна — к нему привязана ручная область сканирования.
+    pub title: String,
     pub origin_x: i32,
     pub origin_y: i32,
     pub client_w: i32,
@@ -204,6 +210,7 @@ unsafe fn inspect_window(hwnd: HWND) -> Option<L2Window> {
     Some(L2Window {
         hwnd: hwnd as usize,
         pid,
+        title,
         origin_x: origin.x,
         origin_y: origin.y,
         client_w,
@@ -346,6 +353,14 @@ pub fn capture_screen_region(x: i32, y: i32, width: i32, height: i32) -> Option<
         }
 
         let old = SelectObject(mem_dc, bmp);
+        if old.is_null() || old == HGDI_ERROR {
+            // SelectObject не удался: bmp не вписан в mem_dc. Продолжать нельзя —
+            // это утечка GDI и неверный снимок; освобождаем ресурсы и выходим.
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return None;
+        }
         let mut ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY | CAPTUREBLT);
         if ok == 0 {
             ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY);
@@ -363,9 +378,8 @@ pub fn capture_screen_region(x: i32, y: i32, width: i32, height: i32) -> Option<
             None
         };
 
-        if !old.is_null() {
-            SelectObject(mem_dc, old);
-        }
+        // old гарантированно валиден (проверено выше) — восстанавливаем безусловно.
+        SelectObject(mem_dc, old);
         DeleteObject(bmp);
         DeleteDC(mem_dc);
         ReleaseDC(std::ptr::null_mut(), screen_dc);

@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke,
@@ -17,8 +17,11 @@ use eframe::egui::{
 };
 
 use crate::autostart;
-use crate::config::{self, HudRegion, StartupConfig};
-use crate::monitor::{MonitorConfig, MonitorStatus, Severity, UiEvent, HP_ALERT_PERCENT};
+use crate::config::{self, HudRegion, ScanRegion, StartupConfig};
+use crate::monitor::{
+    MonitorConfig, MonitorStatus, Severity, TestDeathEvent, TestDeathNotice, UiEvent,
+    HP_ALERT_PERCENT,
+};
 use crate::telegram::{self, TelegramRequest, TelegramResult, TgKind};
 use crate::tray::{self, TrayHandle};
 use crate::win;
@@ -69,6 +72,17 @@ struct RegionEditor {
     start: Option<egui::Vec2>,
     cur: Option<egui::Vec2>,
     error: Option<String>,
+    /// Исходный кадр (BGRA): из него вырезается миниатюра после применения.
+    src: win::CapturedImage,
+    /// Заголовок окна, с которого снят скриншот: область привязывается к нему.
+    window_title: String,
+}
+
+/// Миниатюра вырезанной области (≤100×100 px) для показа после сохранения.
+struct RegionThumb {
+    bgra: Vec<u8>,
+    w: usize,
+    h: usize,
 }
 
 pub struct L2NotifierApp {
@@ -77,14 +91,28 @@ pub struct L2NotifierApp {
     show_token: bool,
     config_source: Option<PathBuf>,
     save_feedback: Option<SaveOutcome>,
-    /// Ручная область сканирования HP (None = авто-поиск полосок).
-    hp_region: Option<HudRegion>,
+    /// Ручная область сканирования: доли клиентской области, привязка к окну.
+    scan_region: Option<ScanRegion>,
+    /// Устаревшая область в пикселях (ключ `"HpRegion"` старых config.json).
+    legacy_hp_region: Option<HudRegion>,
+    /// Миниатюра сохранённой области и её текстура (None — область не сохранена).
+    region_thumb: Option<RegionThumb>,
+    region_thumb_tex: Option<egui::TextureHandle>,
     /// Состояние редактора области (Some, пока открыт «Выбрать область»).
     region_editor: Option<RegionEditor>,
     /// Результат операций сохранения/сброса области.
     region_feedback: Option<SaveOutcome>,
+    /// Асинхронный захват окна для редактора области: приёмник результата из
+    /// фонового потока (None, пока захват не запущен или ещё не завершён).
+    region_capture_rx: Option<mpsc::Receiver<Result<(win::CapturedImage, String), String>>>,
     shared: Arc<Mutex<MonitorConfig>>,
     tg_tx: mpsc::Sender<TelegramRequest>,
+    /// Канал тестовых событий «смерти» в фоновый монитор.
+    test_tx: mpsc::Sender<TestDeathEvent>,
+    /// Галочка «игнорировать кулдаун» для теста смерти.
+    test_bypass_cooldown: bool,
+    /// Детали последнего запущенного теста «смерти» (статус «последний тест»).
+    test_notice: Option<TestDeathNotice>,
     ui_rx: mpsc::Receiver<UiEvent>,
     status: MonitorStatus,
     pending_test: Option<(TgKind, Instant)>,
@@ -107,6 +135,7 @@ impl L2NotifierApp {
         startup: StartupConfig,
         shared: Arc<Mutex<MonitorConfig>>,
         tg_tx: mpsc::Sender<TelegramRequest>,
+        test_tx: mpsc::Sender<TestDeathEvent>,
         ui_rx: mpsc::Receiver<UiEvent>,
         stop: Arc<AtomicBool>,
         tray: Option<TrayHandle>,
@@ -122,11 +151,18 @@ impl L2NotifierApp {
             show_token: false,
             config_source: startup.source,
             save_feedback: None,
-            hp_region: startup.hp_region,
+            scan_region: startup.scan_region,
+            legacy_hp_region: startup.hp_region,
+            region_thumb: None,
+            region_thumb_tex: None,
             region_editor: None,
             region_feedback: None,
+            region_capture_rx: None,
             shared,
             tg_tx,
+            test_tx,
+            test_bypass_cooldown: false,
+            test_notice: None,
             ui_rx,
             status: MonitorStatus::default(),
             pending_test: None,
@@ -147,6 +183,31 @@ impl L2NotifierApp {
             match ev {
                 UiEvent::Monitor(status) => self.status = status,
                 UiEvent::Telegram(result) => self.handle_telegram(result),
+                UiEvent::TestDeathRejected(text) => {
+                    // Монитор отклонил тест (кулдаун, нет окна/настроек) — сообщение юзеру.
+                    self.test_outcome = Some(TestOutcome {
+                        ok: false,
+                        title: test_title(TgKind::TestDeath).to_string(),
+                        text,
+                        hms: win::local_time_hms(),
+                    });
+                    if matches!(self.pending_test, Some((TgKind::TestDeath, _))) {
+                        self.pending_test = None;
+                    }
+                }
+                UiEvent::TestDeathFired(notice) => {
+                    // Тест запущен: монитор снял реальный скриншот, прогнал
+                    // детектор и поставил запрос в очередь Telegram.
+                    self.test_notice = Some(notice);
+                    if matches!(self.pending_test, Some((TgKind::TestDeath, _))) {
+                        self.test_outcome = Some(TestOutcome {
+                            ok: true,
+                            title: test_title(TgKind::TestDeath).to_string(),
+                            text: "Тест запущен: скриншот снят, детектор прогнан, отправлено в очередь Telegram…".into(),
+                            hms: win::local_time_hms(),
+                        });
+                    }
+                }
             }
         }
         if let Some((kind, started)) = self.pending_test {
@@ -172,7 +233,8 @@ impl L2NotifierApp {
                     let text = if res.kind == TgKind::TestTelegram {
                         "Сообщение доставлено. Привязка к боту работает.".to_string()
                     } else {
-                        "Тестовое сообщение о смерти доставлено в Telegram.".to_string()
+                        "Тестовая смерть прошла через монитор и доставлена в Telegram."
+                            .to_string()
                     };
                     self.test_outcome = Some(TestOutcome {
                         ok: true,
@@ -259,6 +321,10 @@ impl L2NotifierApp {
                     ok: true,
                     text: format!("Сохранено в {}", path.display()),
                 });
+                // Мгновенно применяем новые token/chat_id к общему конфигу,
+                // который читает фоновый монитор (иначе он продолжит слать
+                // уведомления со старыми значениями до следующего кадра).
+                self.sync_config();
             }
             Err(err) => {
                 self.save_feedback = Some(SaveOutcome { ok: false, text: err });
@@ -300,26 +366,62 @@ impl L2NotifierApp {
         }
     }
 
-    /// Открывает редактор области: снимает окно L2 и грузит скриншот в текстуру.
-    fn open_region_editor(&mut self, ctx: &egui::Context) {
+    /// Открывает редактор области: захватывает окно L2 в фоновом потоке и
+    /// грузит скриншот в текстуру, когда результат придёт (UI не блокируется).
+    fn open_region_editor(&mut self) {
         self.region_feedback = None;
-        let windows = win::find_l2_windows();
-        let Some(w) = windows.first() else {
-            self.region_feedback = Some(SaveOutcome {
-                ok: false,
-                text: "Окно Lineage II не найдено — запустите игру и попробуйте снова."
-                    .to_string(),
+        let (tx, rx) = mpsc::channel::<Result<(win::CapturedImage, String), String>>();
+        // Builder::spawn (а не thread::spawn) — не паникует при нехватке
+        // ресурсов, возвращает io::Result, который обрабатываем ниже.
+        let spawned = std::thread::Builder::new()
+            .name("region-capture".into())
+            .spawn(move || {
+                let result: Result<(win::CapturedImage, String), String> = (|| {
+                    let windows = win::find_l2_windows();
+                    let Some(w) = windows.first() else {
+                        return Err(
+                            "Окно Lineage II не найдено — запустите игру и попробуйте снова."
+                                .to_string(),
+                        );
+                    };
+                    match win::capture_screen_region(
+                        w.origin_x,
+                        w.origin_y,
+                        w.client_w,
+                        w.client_h,
+                    ) {
+                        // Заголовок окна уходит вместе с кадром: область
+                        // будет привязана к нему.
+                        Some(img) => Ok((img, w.title.clone())),
+                        None => Err(
+                            "Не удалось снять окно игры (окно вне экрана или GDI недоступен)."
+                                .to_string(),
+                        ),
+                    }
+                })();
+                // Приёмник мог быть уже сброшен — ошибку отправки игнорируем.
+                let _ = tx.send(result);
             });
-            return;
-        };
-        let Some(img) = win::capture_screen_region(w.origin_x, w.origin_y, w.client_w, w.client_h)
-        else {
-            self.region_feedback = Some(SaveOutcome {
-                ok: false,
-                text: "Не удалось снять окно игры (окно вне экрана или GDI недоступен).".to_string(),
-            });
-            return;
-        };
+        match spawned {
+            Ok(_handle) => {
+                self.region_capture_rx = Some(rx);
+            }
+            Err(err) => {
+                self.region_feedback = Some(SaveOutcome {
+                    ok: false,
+                    text: format!("Не удалось запустить захват окна: {err}"),
+                });
+            }
+        }
+    }
+
+    /// Создаёт превью-текстуру из захваченного кадра и открывает редактор области.
+    fn open_region_editor_with_image(
+        &mut self,
+        ctx: &egui::Context,
+        img: win::CapturedImage,
+        window_title: String,
+    ) {
         // Порядок байтов снимка — BGRA; ColorImage в egui ждёт пиксели Color32 (R, G, B, A).
         let mut pixels: Vec<Color32> = Vec::with_capacity(img.width * img.height);
         for px in img.bgra.chunks_exact(4) {
@@ -342,27 +444,41 @@ impl L2NotifierApp {
             start: None,
             cur: None,
             error: None,
+            src: img,
+            window_title,
         });
     }
 
-    /// Применяет выбранную область: пишет в config.json и в общую конфигурацию
-    /// монитора, закрывает редактор.
-    fn apply_region(&mut self, region: HudRegion) {
-        self.hp_region = Some(region);
+    /// Применяет выбранную область: пишет в config.json (`scan_region`,
+    /// устаревший ключ `HpRegion` удаляется автоматически) и в общую
+    /// конфигурацию монитора, сохраняет миниатюру, закрывает редактор.
+    fn apply_region(
+        &mut self,
+        region: ScanRegion,
+        thumb: Option<RegionThumb>,
+        ctx: &egui::Context,
+    ) {
+        self.scan_region = Some(region.clone());
+        self.legacy_hp_region = None;
         if let Ok(mut cfg) = self.shared.lock() {
-            cfg.hp_region = Some(region);
+            cfg.scan_region = Some(region.clone());
+            cfg.hp_region = None; // миграция: старый ключ больше не нужен
         }
-        match config::save_hp_region(Some(&region), self.config_source.as_deref()) {
+        match config::save_scan_region(Some(&region), self.config_source.as_deref()) {
             Ok(path) => {
                 self.config_source = Some(path.clone());
+                let win_part = if region.window_title.is_empty() {
+                    String::new()
+                } else {
+                    format!(", окно «{}»", region.window_title)
+                };
                 self.region_feedback = Some(SaveOutcome {
                     ok: true,
                     text: format!(
-                        "Область {}×{} px в ({}, {}) сохранена в {}",
-                        region.w,
-                        region.h,
-                        region.x,
-                        region.y,
+                        "Область {:.0}%×{:.0}% от размера окна{} сохранена в {}",
+                        region.rel_w * 100.0,
+                        region.rel_h * 100.0,
+                        win_part,
                         path.display()
                     ),
                 });
@@ -371,16 +487,26 @@ impl L2NotifierApp {
                 self.region_feedback = Some(SaveOutcome { ok: false, text: e });
             }
         }
+        self.region_thumb = thumb;
+        self.region_thumb_tex = self
+            .region_thumb
+            .as_ref()
+            .map(|t| load_thumb_texture(ctx, t));
         self.region_editor = None;
     }
 
-    /// Возврат к авто-поиску: убирает область и ключ HpRegion из config.json.
+    /// Возврат к авто-поиску: убирает область и оба ключа из config.json
+    /// (`scan_region` и устаревший `HpRegion`).
     fn reset_region(&mut self) {
-        self.hp_region = None;
+        self.scan_region = None;
+        self.legacy_hp_region = None;
+        self.region_thumb = None;
+        self.region_thumb_tex = None;
         if let Ok(mut cfg) = self.shared.lock() {
+            cfg.scan_region = None;
             cfg.hp_region = None;
         }
-        match config::save_hp_region(None, self.config_source.as_deref()) {
+        match config::save_scan_region(None, self.config_source.as_deref()) {
             Ok(path) => {
                 self.config_source = Some(path.clone());
                 self.region_feedback = Some(SaveOutcome {
@@ -415,7 +541,7 @@ impl L2NotifierApp {
                         .color(MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let manual = self.hp_region.is_some();
+                    let manual = self.scan_region.is_some() || self.legacy_hp_region.is_some();
                     ui.label(
                         RichText::new(if manual { "вручную" } else { "авто" })
                             .size(11.0)
@@ -424,14 +550,41 @@ impl L2NotifierApp {
                 });
             });
             ui.add_space(3.0);
-            let desc = match self.hp_region {
-                Some(r) => format!(
-                    "Сканируется область {}×{} px в точке ({}, {}); внутри ищутся полоски CP/HP/MP.",
+            let desc = match (&self.scan_region, &self.legacy_hp_region) {
+                (Some(r), _) => {
+                    let win_part = if r.window_title.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", окно «{}»", r.window_title)
+                    };
+                    format!(
+                        "Ручная область: {:.0}%×{:.0}% от размера окна{}; внутри ищутся полоски CP/HP/MP. Пересчитывается в пиксели при каждом скане — не съезжает при ресайзе и масштабе.",
+                        r.rel_w * 100.0,
+                        r.rel_h * 100.0,
+                        win_part
+                    )
+                }
+                (None, Some(r)) => format!(
+                    "Сканируется область {}×{} px в точке ({}, {}) (устаревший формат); внутри ищутся полоски CP/HP/MP.",
                     r.w, r.h, r.x, r.y
                 ),
-                None => "Авто: поиск полосок в левом верхнем углу окна (приоритет у близкой к углу).".to_string(),
+                (None, None) => "Авто: поиск полосок в левом верхнем углу окна (приоритет у близкой к углу).".to_string(),
             };
             ui.add(egui::Label::new(RichText::new(desc).size(11.5).color(DIM)).wrap());
+            // Миниатюра сохранённой области — убедиться, что вырезано то нужно.
+            if self.region_thumb.is_some() {
+                if let Some(tex) = &self.region_thumb_tex {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Миниатюра вырезанной области:").size(11.0).color(DIM),
+                    );
+                    let size = tex.resolution();
+                    ui.add(
+                        egui::Image::from_texture(tex)
+                            .fit_to_exact_size(egui::vec2(size[0] as f32, size[1] as f32)),
+                    );
+                }
+            }
             if let Some(fb) = &self.region_feedback {
                 let color = if fb.ok { GREEN } else { Color32::from_rgb(240, 126, 116) };
                 let prefix = if fb.ok { "✓" } else { "×" };
@@ -455,7 +608,7 @@ impl L2NotifierApp {
                 if pick_resp.clicked() {
                     pick = true;
                 }
-                if self.hp_region.is_some() {
+                if self.scan_region.is_some() || self.legacy_hp_region.is_some() {
                     ui.add_space(6.0);
                     let reset_resp = ui.add(
                         egui::Button::new(RichText::new("Сбросить").size(12.5).color(MUTED))
@@ -468,7 +621,7 @@ impl L2NotifierApp {
             });
         });
         if pick {
-            self.open_region_editor(ui.ctx());
+            self.open_region_editor();
         }
         if reset {
             self.reset_region();
@@ -572,19 +725,34 @@ impl L2NotifierApp {
                 let ry = y0.min(y1);
                 let rw = (x0.max(x1) - rx).max(0);
                 let rh = (y0.max(y1) - ry).max(0);
-                if rw < 8 || rh < 6 {
+                // Минимальный размер области — 20×20 px: меньшее не сохраняем.
+                if rw < 20 || rh < 20 {
                     None
                 } else {
-                    Some(HudRegion {
-                        x: rx,
-                        y: ry,
-                        w: rw,
-                        h: rh,
-                    })
+                    Some((
+                        ScanRegion::from_px(
+                            ed.cw as i32,
+                            ed.ch as i32,
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            &ed.window_title,
+                        ),
+                        (rx, ry, rw, rh),
+                    ))
                 }
             });
             match candidate {
-                Some(region) => self.apply_region(region),
+                Some((region, rect)) => {
+                    // Миниатюра вырезанного фрагмента (≤100×100 px) — из
+                    // исходного кадра, до закрытия редактора.
+                    let thumb = self
+                        .region_editor
+                        .as_ref()
+                        .and_then(|ed| crop_thumb(&ed.src, rect));
+                    self.apply_region(region, thumb, ui.ctx());
+                }
                 None => {
                     let has_drag = self
                         .region_editor
@@ -592,7 +760,7 @@ impl L2NotifierApp {
                         .map(|ed| ed.start.is_some())
                         .unwrap_or(false);
                     let msg = if has_drag {
-                        "Выделите область побольше (минимум 8×6 px)."
+                        "Минимальный размер области — 20×20 px."
                     } else {
                         "Сначала выделите область мышью."
                     };
@@ -606,6 +774,7 @@ impl L2NotifierApp {
 
     fn start_test(&mut self, kind: TgKind) {
         self.validation_error = None;
+        self.test_notice = None;
         let token = self.token.trim().to_string();
         let chat_id = self.chat_id.trim().to_string();
 
@@ -622,11 +791,40 @@ impl L2NotifierApp {
             self.validation_error = Some("Введите Chat ID получателя.".into());
             return;
         }
-        let text = match kind {
-            TgKind::TestTelegram => telegram::msg_test_binding(),
-            TgKind::TestDeath => telegram::msg_test_death(),
-            TgKind::LiveAlert => return,
-        };
+
+        if kind == TgKind::TestDeath {
+            // Тест «смерти» идёт через боевой конвейер монитора: реальный
+            // скриншот области сканирования, детектор, кулдаун и отправка
+            // через ту же функцию, что и при реальной тревоге.
+            let event = TestDeathEvent {
+                window_title: "TEST WINDOW (симуляция)".into(),
+                requested_at: SystemTime::now(),
+                bypass_cooldown: self.test_bypass_cooldown,
+            };
+            match self.test_tx.send(event) {
+                Ok(()) => {
+                    self.pending_test = Some((kind, Instant::now()));
+                    self.test_outcome = Some(TestOutcome {
+                        ok: true,
+                        title: test_title(kind).to_string(),
+                        text: if self.test_bypass_cooldown {
+                            "Тестовое событие отправлено в монитор (кулдаун обходится). Ожидаем скриншот и доставку…".into()
+                        } else {
+                            "Тестовое событие отправлено в монитор. Ожидаем скриншот и доставку…".into()
+                        },
+                        hms: win::local_time_hms(),
+                    });
+                }
+                Err(_) => {
+                    self.validation_error =
+                        Some("Монитор недоступен. Перезапустите программу.".into());
+                }
+            }
+            return;
+        }
+
+        // «Проверить Telegram» — прямая проверка привязки (не симуляция смерти).
+        let text = telegram::msg_test_binding();
         let req = TelegramRequest {
             id: telegram::next_request_id(),
             kind,
@@ -946,6 +1144,7 @@ impl L2NotifierApp {
     fn actions_card(&mut self, ui: &mut egui::Ui) {
         let pending_kind = self.pending_test.map(|(k, _)| k);
         let mut clicked: Option<TgKind> = None;
+        let mut bypass_clicked = false;
 
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1038,6 +1237,16 @@ impl L2NotifierApp {
                 }
             });
 
+            ui.add_space(5.0);
+            let bypass_toggle =
+                autostart_toggle(ui, self.test_bypass_cooldown, "Игнорировать кулдаун (тест)")
+                    .on_hover_text(
+                        "Отправить тест смерти даже внутри 60-секундного окна кулдауна после последней доставки. В сообщении и логе будет пометка [TEST] cooldown bypassed.",
+                    );
+            if bypass_toggle.clicked() {
+                bypass_clicked = true;
+            }
+
             if let Some(err) = &self.validation_error {
                 ui.add_space(7.0);
                 notice_block(ui, false, "Проверьте поля", err);
@@ -1050,6 +1259,23 @@ impl L2NotifierApp {
                     &format!("{} • {}", out.title, out.hms),
                     &out.text,
                 );
+                // Детали последнего теста «смерти»: что показал детектор на
+                // реальном скриншоте, какая область/окно, приложено ли фото,
+                // соблюдён ли кулдаун.
+                if let Some(n) = &self.test_notice {
+                    let photo_line = if n.photo_attached {
+                        "📸 Скриншот приложен к сообщению".to_string()
+                    } else {
+                        "⚠️ Скриншот не приложен".to_string()
+                    };
+                    for line in [&n.detector, &n.region, &n.window, &photo_line, &n.cooldown] {
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(line.to_string()).size(11.0).color(DIM))
+                                .wrap(),
+                        );
+                    }
+                }
             }
             if let Some(live) = &self.live_outcome {
                 ui.add_space(7.0);
@@ -1062,6 +1288,9 @@ impl L2NotifierApp {
             }
         });
 
+        if bypass_clicked {
+            self.test_bypass_cooldown = !self.test_bypass_cooldown;
+        }
         if let Some(kind) = clicked {
             self.start_test(kind);
         }
@@ -1092,6 +1321,30 @@ impl eframe::App for L2NotifierApp {
         }
         self.drain_events();
         self.sync_config();
+
+        // Асинхронный захват окна для редактора области: забираем результат,
+        // когда фоновый поток его прислал; пока кадров нет — просим перерисовку.
+        if let Some(rx) = self.region_capture_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok((img, title))) => {
+                    self.open_region_editor_with_image(ctx, img, title);
+                }
+                Ok(Err(err)) => {
+                    self.region_feedback = Some(SaveOutcome { ok: false, text: err });
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Кадр ещё не готов: вернём приёмник и запросим перерисовку.
+                    self.region_capture_rx = Some(rx);
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.region_feedback = Some(SaveOutcome {
+                        ok: false,
+                        text: "Не удалось получить снимок окна.".to_string(),
+                    });
+                }
+            }
+        }
 
         if let Some(tray) = &self.tray {
             tray.set_info(tray::presentation(&self.token, &self.chat_id, &self.status));
@@ -1173,6 +1426,53 @@ fn test_title(kind: TgKind) -> &'static str {
         TgKind::TestDeath => "Тест смерти",
         TgKind::LiveAlert => "Тревога",
     }
+}
+
+/// Вырезает область (rx, ry, rw, rh) из исходного кадра и масштабирует в
+/// миниатюру ≤100×100 px (ближайший сосед — превью для глаза, не для детектора).
+fn crop_thumb(src: &win::CapturedImage, rect: (i32, i32, i32, i32)) -> Option<RegionThumb> {
+    let (rx, ry, rw, rh) = rect;
+    if rw <= 0 || rh <= 0 {
+        return None;
+    }
+    let sw = src.width as i32;
+    let sh = src.height as i32;
+    let x0 = rx.clamp(0, sw.saturating_sub(1));
+    let y0 = ry.clamp(0, sh.saturating_sub(1));
+    let x1 = (rx + rw).clamp(x0 + 1, sw);
+    let y1 = (ry + rh).clamp(y0 + 1, sh);
+    let cw = (x1 - x0).max(1) as usize;
+    let ch = (y1 - y0).max(1) as usize;
+    // Масштаб до ≤100×100 без увеличения.
+    let max_side = 100usize;
+    let scale =
+        (max_side as f64 / cw as f64).min(max_side as f64 / ch as f64).min(1.0);
+    let tw = ((cw as f64 * scale).round() as usize).max(1);
+    let th = ((ch as f64 * scale).round() as usize).max(1);
+    let mut out = vec![0u8; tw * th * 4];
+    for ty in 0..th {
+        let sy = y0 + (ty as i32 * ch as i32 / th as i32);
+        let row = sy as usize * sw as usize;
+        for tx in 0..tw {
+            let sx = x0 as usize + tx * cw / tw;
+            let src_idx = (row + sx) * 4;
+            let dst_idx = (ty * tw + tx) * 4;
+            if src_idx + 4 <= src.bgra.len() && dst_idx + 4 <= out.len() {
+                out[dst_idx..dst_idx + 4].copy_from_slice(&src.bgra[src_idx..src_idx + 4]);
+            }
+        }
+    }
+    Some(RegionThumb { bgra: out, w: tw, h: th })
+}
+
+/// Создаёт текстуру миниатюры области (BGRA → Color32).
+fn load_thumb_texture(ctx: &egui::Context, t: &RegionThumb) -> egui::TextureHandle {
+    let mut pixels: Vec<Color32> = Vec::with_capacity(t.w * t.h);
+    for px in t.bgra.chunks_exact(4) {
+        pixels.push(Color32::from_rgba_unmultiplied(px[2], px[1], px[0], 255));
+    }
+    let color = egui::ColorImage::new([t.w, t.h], pixels);
+    ctx.load_texture("region_thumb", color, egui::TextureOptions::LINEAR)
 }
 
 /// Переводит точку выделения из координат превью в пиксели клиентской области окна L2.

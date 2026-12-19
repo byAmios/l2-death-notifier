@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex};
 
 use l2_death_notifier::app::L2NotifierApp;
-use l2_death_notifier::monitor::{self, MonitorConfig, MonitorStatus, UiEvent};
+use l2_death_notifier::monitor::{self, MonitorConfig, MonitorStatus, TestDeathEvent, UiEvent};
 use l2_death_notifier::telegram::{self, TelegramRequest, TelegramResult};
 use l2_death_notifier::tray;
 use l2_death_notifier::{config, win};
@@ -28,12 +28,15 @@ fn main() {
     let shared = Arc::new(Mutex::new(MonitorConfig {
         token: startup.token.clone(),
         chat_id: startup.chat_id.clone(),
+        scan_region: startup.scan_region.clone(),
         hp_region: startup.hp_region,
     }));
 
     let (tg_tx, tg_rx) = mpsc::channel::<TelegramRequest>();
     let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
     let (ack_tx, ack_rx) = mpsc::channel::<TelegramResult>();
+    // Тестовые события «смерти»: кнопка UI → фоновый монитор (пайплайн как у реальной тревоги).
+    let (test_tx, test_rx) = mpsc::channel::<TestDeathEvent>();
     let stop = Arc::new(AtomicBool::new(false));
     let exit_requested = Arc::new(AtomicBool::new(false));
     let tg_tx_app = tg_tx.clone();
@@ -54,10 +57,43 @@ fn main() {
         options,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
-            let _telegram =
-                telegram::spawn_telegram_worker(tg_rx, ui_tx.clone(), ack_tx, ctx.clone());
-            let _monitor =
-                monitor::spawn_monitor(shared.clone(), tg_tx, ack_rx, ui_tx, ctx.clone(), stop.clone());
+            let _telegram = match telegram::spawn_telegram_worker(
+                tg_rx,
+                ui_tx.clone(),
+                ack_tx,
+                ctx.clone(),
+            ) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    eprintln!("Не удалось запустить поток telegram-worker: {err}");
+                    let boxed: Box<dyn std::error::Error + Send + Sync> =
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            format!("поток telegram-worker: {err}"),
+                        ));
+                    return Err(boxed);
+                }
+            };
+            let _monitor = match monitor::spawn_monitor(
+                shared.clone(),
+                tg_tx,
+                ack_rx,
+                ui_tx,
+                ctx.clone(),
+                stop.clone(),
+                test_rx,
+            ) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    eprintln!("Не удалось запустить поток l2-monitor: {err}");
+                    let boxed: Box<dyn std::error::Error + Send + Sync> =
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            format!("поток l2-monitor: {err}"),
+                        ));
+                    return Err(boxed);
+                }
+            };
 
             // Значок в трее: зелёный / оранжевый / синий / красный.
             let initial_tray =
@@ -75,6 +111,7 @@ fn main() {
                 startup,
                 shared,
                 tg_tx_app,
+                test_tx,
                 ui_rx,
                 stop,
                 tray,
@@ -128,7 +165,7 @@ fn run_check() -> i32 {
             w.origin_x,
             w.origin_y
         );
-        let scan = monitor::scan_window(w, startup.hp_region);
+        let scan = monitor::scan_window(w, startup.scan_region.as_ref(), startup.hp_region);
         if !scan.capture_ok {
             println!("  Захват области HUD не удался (окно вне экрана или GDI недоступен).");
             continue;

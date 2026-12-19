@@ -3,10 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-/// Ручная область сканирования HUD в пикселях клиентской области окна L2.
-/// Если задана, монитор захватывает и анализирует только эту область (вместо
-/// авто-поиска в левом верхнем углу). Координаты отсчитываются от левого
-/// верхнего угла клиентской области окна.
+/// Устаревшая ручная область сканирования: пиксели клиентской области окна L2
+/// отсчитываются от левого верхнего угла клиента. Используется только для
+/// совместимости со старыми config.json (ключ `"HpRegion"`); новые области
+/// сохраняются в [`ScanRegion`] (ключ `"scan_region"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudRegion {
     pub x: i32,
@@ -15,11 +15,74 @@ pub struct HudRegion {
     pub h: i32,
 }
 
+/// Ручная область сканирования, привязанная к окну игры: координаты — доли
+/// (0..1) от текущего размера клиентской области. В отличие от пиксельных
+/// координат, доли не «съезжают» при изменении размера окна или масштаба
+/// Windows (125%/150%): монитор пересчитывает их в пиксели при каждом скане.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanRegion {
+    /// Заголовок окна, на котором выбрана область (пустой = любое окно).
+    pub window_title: String,
+    /// Левый верхний угол области — доли ширины/высоты клиента.
+    pub rel_x: f64,
+    pub rel_y: f64,
+    /// Размер области — доли ширины/высоты клиента.
+    pub rel_w: f64,
+    pub rel_h: f64,
+}
+
+impl ScanRegion {
+    /// Собирает область из пикселей клиентской области (выделение в редакторе).
+    pub fn from_px(
+        client_w: i32,
+        client_h: i32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        window_title: &str,
+    ) -> ScanRegion {
+        let cw = client_w.max(1) as f64;
+        let ch = client_h.max(1) as f64;
+        ScanRegion {
+            window_title: window_title.to_string(),
+            rel_x: (x as f64 / cw).clamp(0.0, 1.0),
+            rel_y: (y as f64 / ch).clamp(0.0, 1.0),
+            rel_w: (w as f64 / cw).clamp(0.0, 1.0),
+            rel_h: (h as f64 / ch).clamp(0.0, 1.0),
+        }
+    }
+
+    /// Пересчитывает область в пиксели под данный размер клиента.
+    pub fn to_px(&self, client_w: i32, client_h: i32) -> (i32, i32, i32, i32) {
+        let cw = client_w.max(1) as f64;
+        let ch = client_h.max(1) as f64;
+        let x = (self.rel_x * cw).round() as i32;
+        let y = (self.rel_y * ch).round() as i32;
+        let w = (self.rel_w * cw).round() as i32;
+        let h = (self.rel_h * ch).round() as i32;
+        (x, y, w, h)
+    }
+
+    /// Структурная корректность долей из config (без знания размера окна).
+    pub fn fractions_valid(&self) -> bool {
+        let ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+        ok(self.rel_x)
+            && ok(self.rel_y)
+            && ok(self.rel_w)
+            && ok(self.rel_h)
+            && self.rel_w > 0.0
+            && self.rel_h > 0.0
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StartupConfig {
     pub token: String,
     pub chat_id: String,
-    /// Ручная область сканирования HP (None = авто-поиск полосок).
+    /// Ручная область сканирования, привязанная к окну (ключ `"scan_region"`).
+    pub scan_region: Option<ScanRegion>,
+    /// Устаревшая область в пикселях (ключ `"HpRegion"` старых config.json).
     pub hp_region: Option<HudRegion>,
     /// Путь, откуда реально загружены настройки (для подписи в интерфейсе).
     pub source: Option<PathBuf>,
@@ -41,13 +104,9 @@ pub fn load_startup_config() -> StartupConfig {
         }
     }
     for path in candidates {
-        if let Some((token, chat_id, hp_region)) = read_config(&path) {
-            return StartupConfig {
-                token,
-                chat_id,
-                hp_region,
-                source: Some(path),
-            };
+        if let Some(mut cfg) = read_config(&path) {
+            cfg.source = Some(path);
+            return cfg;
         }
     }
     StartupConfig::default()
@@ -85,6 +144,22 @@ pub fn save_hp_region(
         None => default_config_path()?,
     };
     write_hp_region(&path, region)
+        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Сохраняет (или убирает, если `region == None`) ручную область сканирования
+/// в ключ `"scan_region"` config.json, не трогая остальные ключи. При записи
+/// устаревший ключ `"HpRegion"` автоматически удаляется (миграция).
+pub fn save_scan_region(
+    region: Option<&ScanRegion>,
+    current_source: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let path = match current_source {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    write_scan_region(&path, region)
         .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -165,6 +240,54 @@ fn write_hp_region(path: &Path, region: Option<&HudRegion>) -> Result<(), String
     Ok(())
 }
 
+/// Записывает/убирает ключ `scan_region` (и устаревший `HpRegion`) в
+/// JSON-объект, сохраняя остальные ключи.
+fn write_scan_region(path: &Path, region: Option<&ScanRegion>) -> Result<(), String> {
+    let mut root = if path.exists() {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        match value {
+            serde_json::Value::Object(map) => map,
+            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    match region {
+        Some(r) => {
+            let frac = |v: f64| -> serde_json::Value {
+                serde_json::Number::from_f64(v)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::from(0.0))
+            };
+            let mut m = serde_json::Map::new();
+            m.insert(
+                "WindowTitle".to_string(),
+                serde_json::Value::String(r.window_title.clone()),
+            );
+            m.insert("RelX".to_string(), frac(r.rel_x));
+            m.insert("RelY".to_string(), frac(r.rel_y));
+            m.insert("RelW".to_string(), frac(r.rel_w));
+            m.insert("RelH".to_string(), frac(r.rel_h));
+            root.insert("scan_region".to_string(), serde_json::Value::Object(m));
+            // Миграция: новая область заменяет устаревший ключ.
+            root.remove("HpRegion");
+        }
+        None => {
+            root.remove("scan_region");
+            root.remove("HpRegion");
+        }
+    }
+
+    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
+    text.push('\n');
+    std::fs::write(path, text).map_err(|e| format!("ошибка записи: {e}"))?;
+    Ok(())
+}
+
 /// Разбирает ключ `HpRegion` из JSON-значения config.json.
 fn parse_hp_region(value: &serde_json::Value) -> Option<HudRegion> {
     let obj = value.get("HpRegion")?;
@@ -178,7 +301,29 @@ fn parse_hp_region(value: &serde_json::Value) -> Option<HudRegion> {
     Some(HudRegion { x, y, w, h })
 }
 
-fn read_config(path: &Path) -> Option<(String, String, Option<HudRegion>)> {
+/// Разбирает ключ `scan_region` из JSON-значения config.json. Некорректные
+/// доли (вне 0..1, NaN, нулевые размеры) — область не загружается.
+fn parse_scan_region(value: &serde_json::Value) -> Option<ScanRegion> {
+    let obj = value.get("scan_region")?;
+    let rel = |key: &str| obj.get(key).and_then(|v| v.as_f64());
+    let region = ScanRegion {
+        window_title: obj
+            .get("WindowTitle")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        rel_x: rel("RelX")?,
+        rel_y: rel("RelY")?,
+        rel_w: rel("RelW")?,
+        rel_h: rel("RelH")?,
+    };
+    if !region.fractions_valid() {
+        return None;
+    }
+    Some(region)
+}
+
+fn read_config(path: &Path) -> Option<StartupConfig> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
 
@@ -193,14 +338,25 @@ fn read_config(path: &Path) -> Option<(String, String, Option<HudRegion>)> {
         Some(serde_json::Value::Number(n)) => n.to_string(),
         _ => String::new(),
     };
+    let scan_region = parse_scan_region(&value);
     let hp_region = parse_hp_region(&value);
 
     let token = if token.starts_with("PUT_") { String::new() } else { token };
     let chat_id = if chat_id.starts_with("PUT_") { String::new() } else { chat_id };
-    if token.is_empty() && chat_id.is_empty() && hp_region.is_none() {
+    if token.is_empty()
+        && chat_id.is_empty()
+        && scan_region.is_none()
+        && hp_region.is_none()
+    {
         return None;
     }
-    Some((token, chat_id, hp_region))
+    Some(StartupConfig {
+        token,
+        chat_id,
+        scan_region,
+        hp_region,
+        source: None,
+    })
 }
 
 #[cfg(test)]
@@ -230,10 +386,11 @@ mod tests {
         assert!(!path.exists());
         write_config(&path, "123456:TEST", "987654321").unwrap();
         assert!(path.exists());
-        let (token, chat_id, region) = read_config(&path).unwrap();
-        assert_eq!(token, "123456:TEST");
-        assert_eq!(chat_id, "987654321");
-        assert!(region.is_none());
+        let cfg = read_config(&path).unwrap();
+        assert_eq!(cfg.token, "123456:TEST");
+        assert_eq!(cfg.chat_id, "987654321");
+        assert!(cfg.scan_region.is_none());
+        assert!(cfg.hp_region.is_none());
         cleanup(&path);
     }
 
@@ -256,10 +413,11 @@ mod tests {
         // Ручная область должна пережить сохранение учётных данных.
         assert_eq!(value["HpRegion"]["X"], 10);
         assert_eq!(value["HpRegion"]["W"], 200);
-        let (token, chat_id, region) = read_config(&path).unwrap();
-        assert_eq!(token, "999:NEW");
-        assert_eq!(chat_id, "-100777");
-        assert_eq!(region, Some(HudRegion { x: 10, y: 20, w: 200, h: 40 }));
+        let cfg = read_config(&path).unwrap();
+        assert_eq!(cfg.token, "999:NEW");
+        assert_eq!(cfg.chat_id, "-100777");
+        assert_eq!(cfg.hp_region, Some(HudRegion { x: 10, y: 20, w: 200, h: 40 }));
+        assert!(cfg.scan_region.is_none());
         cleanup(&path);
     }
 
@@ -268,15 +426,15 @@ mod tests {
         let path = temp_config("region");
         // Без области: файла нет -> создаётся только с HpRegion, учётные данные не теряются.
         write_hp_region(&path, Some(&HudRegion { x: 5, y: 7, w: 300, h: 50 })).unwrap();
-        let (token, chat_id, region) = read_config(&path).unwrap();
-        assert!(token.is_empty() && chat_id.is_empty());
-        assert_eq!(region, Some(HudRegion { x: 5, y: 7, w: 300, h: 50 }));
+        let cfg = read_config(&path).unwrap();
+        assert!(cfg.token.is_empty() && cfg.chat_id.is_empty());
+        assert_eq!(cfg.hp_region, Some(HudRegion { x: 5, y: 7, w: 300, h: 50 }));
 
         // Сохранение учётных данных не затирает область.
         write_config(&path, "42:QQ", "777").unwrap();
-        let (token, _, region) = read_config(&path).unwrap();
-        assert_eq!(token, "42:QQ");
-        assert_eq!(region, Some(HudRegion { x: 5, y: 7, w: 300, h: 50 }));
+        let cfg = read_config(&path).unwrap();
+        assert_eq!(cfg.token, "42:QQ");
+        assert_eq!(cfg.hp_region, Some(HudRegion { x: 5, y: 7, w: 300, h: 50 }));
 
         // Сброс области (None) убирает ключ, но оставляет остальное.
         write_hp_region(&path, None).unwrap();
@@ -284,8 +442,65 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(value.get("HpRegion").is_none());
         assert_eq!(value["BotToken"], "42:QQ");
-        let (_, _, region) = read_config(&path).unwrap();
-        assert!(region.is_none());
+        let cfg = read_config(&path).unwrap();
+        assert!(cfg.hp_region.is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn writes_and_reads_scan_region_with_migration() {
+        let path = temp_config("scan-region");
+        // Старый конфиг с устаревшей областью: новая запись мигрирует его.
+        std::fs::write(
+            &path,
+            r#"{"BotToken":"1:A","ChatId":"2","HpRegion":{"X":15,"Y":0,"W":308,"H":160}}"#,
+        )
+        .unwrap();
+        let region = ScanRegion {
+            window_title: "Lineage II".into(),
+            rel_x: 0.05,
+            rel_y: 0.02,
+            rel_w: 0.4,
+            rel_h: 0.3,
+        };
+        write_scan_region(&path, Some(&region)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // Устаревший ключ удалён, учётные данные целы.
+        assert!(value.get("HpRegion").is_none());
+        assert_eq!(value["BotToken"], "1:A");
+        assert_eq!(value["scan_region"]["WindowTitle"], "Lineage II");
+
+        let cfg = read_config(&path).unwrap();
+        let sr = cfg.scan_region.clone().expect("область должна загрузиться");
+        assert_eq!(sr.window_title, "Lineage II");
+        assert!((sr.rel_w - 0.4).abs() < 1e-9);
+
+        // Доли → пиксели типового окна.
+        let (x, y, w, h) = sr.to_px(1920, 1080);
+        assert_eq!((x, y, w, h), (96, 22, 768, 324));
+
+        // Сброс убирает оба ключа, остальное оставляет.
+        write_scan_region(&path, None).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(value.get("scan_region").is_none());
+        assert!(value.get("HpRegion").is_none());
+        assert_eq!(value["BotToken"], "1:A");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn invalid_scan_region_fractions_are_rejected() {
+        let path = temp_config("scan-invalid");
+        std::fs::write(
+            &path,
+            r#"{"scan_region":{"WindowTitle":"x","RelX":0.5,"RelY":0.5,"RelW":0,"RelH":0.2}}"#,
+        )
+        .unwrap();
+        // Некорректные доли: область не загружается, файл без учётных данных
+        // считается пустым.
+        assert!(read_config(&path).is_none());
         cleanup(&path);
     }
 
