@@ -1,0 +1,11 @@
+# Артефакты сборки
+/target/
+
+# Секреты: config.json содержит токен бота и Chat ID
+config.json
+
+# Готовые сборки и архивы (в репозитории только исходники)
+L2DeathNotifier.exe
+*.exe
+*.rar
+*.zip
