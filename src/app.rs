@@ -17,7 +17,7 @@ use eframe::egui::{
 };
 
 use crate::autostart;
-use crate::config::{self, StartupConfig};
+use crate::config::{self, HudRegion, StartupConfig};
 use crate::monitor::{MonitorConfig, MonitorStatus, Severity, UiEvent, HP_ALERT_PERCENT};
 use crate::telegram::{self, TelegramRequest, TelegramResult, TgKind};
 use crate::tray::{self, TrayHandle};
@@ -58,12 +58,31 @@ struct SaveOutcome {
     text: String,
 }
 
+/// Состояние редактора области HP: скриншот окна игры и выделяемый прямоугольник.
+struct RegionEditor {
+    tex: egui::TextureHandle,
+    /// Размер клиентской области (px) и масштаб превью (px превью на px клиента).
+    cw: usize,
+    ch: usize,
+    scale: f32,
+    /// Начало и конец выделения как смещения (px) от левого верхнего угла картинки.
+    start: Option<egui::Vec2>,
+    cur: Option<egui::Vec2>,
+    error: Option<String>,
+}
+
 pub struct L2NotifierApp {
     token: String,
     chat_id: String,
     show_token: bool,
     config_source: Option<PathBuf>,
     save_feedback: Option<SaveOutcome>,
+    /// Ручная область сканирования HP (None = авто-поиск полосок).
+    hp_region: Option<HudRegion>,
+    /// Состояние редактора области (Some, пока открыт «Выбрать область»).
+    region_editor: Option<RegionEditor>,
+    /// Результат операций сохранения/сброса области.
+    region_feedback: Option<SaveOutcome>,
     shared: Arc<Mutex<MonitorConfig>>,
     tg_tx: mpsc::Sender<TelegramRequest>,
     ui_rx: mpsc::Receiver<UiEvent>,
@@ -103,6 +122,9 @@ impl L2NotifierApp {
             show_token: false,
             config_source: startup.source,
             save_feedback: None,
+            hp_region: startup.hp_region,
+            region_editor: None,
+            region_feedback: None,
             shared,
             tg_tx,
             ui_rx,
@@ -275,6 +297,310 @@ impl L2NotifierApp {
                 text: "Не удалось подтвердить изменение автозапуска в реестре Windows."
                     .to_string(),
             });
+        }
+    }
+
+    /// Открывает редактор области: снимает окно L2 и грузит скриншот в текстуру.
+    fn open_region_editor(&mut self, ctx: &egui::Context) {
+        self.region_feedback = None;
+        let windows = win::find_l2_windows();
+        let Some(w) = windows.first() else {
+            self.region_feedback = Some(SaveOutcome {
+                ok: false,
+                text: "Окно Lineage II не найдено — запустите игру и попробуйте снова."
+                    .to_string(),
+            });
+            return;
+        };
+        let Some(img) = win::capture_screen_region(w.origin_x, w.origin_y, w.client_w, w.client_h)
+        else {
+            self.region_feedback = Some(SaveOutcome {
+                ok: false,
+                text: "Не удалось снять окно игры (окно вне экрана или GDI недоступен).".to_string(),
+            });
+            return;
+        };
+        // Порядок байтов снимка — BGRA; ColorImage в egui ждёт пиксели Color32 (R, G, B, A).
+        let mut pixels: Vec<Color32> = Vec::with_capacity(img.width * img.height);
+        for px in img.bgra.chunks_exact(4) {
+            pixels.push(Color32::from_rgba_unmultiplied(px[2], px[1], px[0], 255));
+        }
+        let color = egui::ColorImage::new([img.width, img.height], pixels);
+        let tex = ctx.load_texture("region_preview", color, egui::TextureOptions::LINEAR);
+        let cw = img.width;
+        let ch = img.height;
+        // Превью: максимум 560×420 px, без увеличения мелких окон.
+        let scale = (560.0 / cw.max(1) as f32)
+            .min(420.0 / ch.max(1) as f32)
+            .min(1.0)
+            .max(0.05);
+        self.region_editor = Some(RegionEditor {
+            tex,
+            cw,
+            ch,
+            scale,
+            start: None,
+            cur: None,
+            error: None,
+        });
+    }
+
+    /// Применяет выбранную область: пишет в config.json и в общую конфигурацию
+    /// монитора, закрывает редактор.
+    fn apply_region(&mut self, region: HudRegion) {
+        self.hp_region = Some(region);
+        if let Ok(mut cfg) = self.shared.lock() {
+            cfg.hp_region = Some(region);
+        }
+        match config::save_hp_region(Some(&region), self.config_source.as_deref()) {
+            Ok(path) => {
+                self.config_source = Some(path.clone());
+                self.region_feedback = Some(SaveOutcome {
+                    ok: true,
+                    text: format!(
+                        "Область {}×{} px в ({}, {}) сохранена в {}",
+                        region.w,
+                        region.h,
+                        region.x,
+                        region.y,
+                        path.display()
+                    ),
+                });
+            }
+            Err(e) => {
+                self.region_feedback = Some(SaveOutcome { ok: false, text: e });
+            }
+        }
+        self.region_editor = None;
+    }
+
+    /// Возврат к авто-поиску: убирает область и ключ HpRegion из config.json.
+    fn reset_region(&mut self) {
+        self.hp_region = None;
+        if let Ok(mut cfg) = self.shared.lock() {
+            cfg.hp_region = None;
+        }
+        match config::save_hp_region(None, self.config_source.as_deref()) {
+            Ok(path) => {
+                self.config_source = Some(path.clone());
+                self.region_feedback = Some(SaveOutcome {
+                    ok: true,
+                    text: format!("Область сброшена до авто-поиска (записано в {})", path.display()),
+                });
+            }
+            Err(e) => {
+                self.region_feedback = Some(SaveOutcome { ok: false, text: e });
+            }
+        }
+    }
+
+    /// Карточка «Область сканирования HP»: элементы управления или открытый редактор.
+    fn region_card(&mut self, ui: &mut egui::Ui) {
+        if self.region_editor.is_some() {
+            self.region_editor_card(ui);
+        } else {
+            self.region_controls_card(ui);
+        }
+    }
+
+    fn region_controls_card(&mut self, ui: &mut egui::Ui) {
+        let mut pick = false;
+        let mut reset = false;
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ОБЛАСТЬ СКАНИРОВАНИЯ HP")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let manual = self.hp_region.is_some();
+                    ui.label(
+                        RichText::new(if manual { "вручную" } else { "авто" })
+                            .size(11.0)
+                            .color(if manual { GOLD } else { DIM }),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            let desc = match self.hp_region {
+                Some(r) => format!(
+                    "Сканируется область {}×{} px в точке ({}, {}); внутри ищутся полоски CP/HP/MP.",
+                    r.w, r.h, r.x, r.y
+                ),
+                None => "Авто: поиск полосок в левом верхнем углу окна (приоритет у близкой к углу).".to_string(),
+            };
+            ui.add(egui::Label::new(RichText::new(desc).size(11.5).color(DIM)).wrap());
+            if let Some(fb) = &self.region_feedback {
+                let color = if fb.ok { GREEN } else { Color32::from_rgb(240, 126, 116) };
+                let prefix = if fb.ok { "✓" } else { "×" };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{prefix} {}", fb.text))
+                            .size(11.5)
+                            .color(color),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                let pick_resp = ui.add(
+                    egui::Button::new(RichText::new("Выбрать область…").size(12.5).color(TEXT))
+                        .fill(INPUT_BG)
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(1.0, INPUT_BORDER)),
+                );
+                if pick_resp.clicked() {
+                    pick = true;
+                }
+                if self.hp_region.is_some() {
+                    ui.add_space(6.0);
+                    let reset_resp = ui.add(
+                        egui::Button::new(RichText::new("Сбросить").size(12.5).color(MUTED))
+                            .frame(false),
+                    );
+                    if reset_resp.clicked() {
+                        reset = true;
+                    }
+                }
+            });
+        });
+        if pick {
+            self.open_region_editor(ui.ctx());
+        }
+        if reset {
+            self.reset_region();
+        }
+    }
+
+    fn region_editor_card(&mut self, ui: &mut egui::Ui) {
+        let mut cancel = false;
+        let mut do_apply = false;
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("ВЫБОР ОБЛАСТИ HP")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Протяните прямоугольник вокруг своих полосок HP/CP/MP.")
+                        .size(11.5)
+                        .color(DIM),
+                )
+                .wrap(),
+            );
+            ui.add_space(5.0);
+            if let Some(ed) = &mut self.region_editor {
+                let img_size = egui::vec2(ed.cw as f32 * ed.scale, ed.ch as f32 * ed.scale);
+                let (rect, resp) = ui.allocate_exact_size(img_size, egui::Sense::drag());
+                ui.put(
+                    rect,
+                    egui::Image::from_texture(&ed.tex).fit_to_exact_size(img_size),
+                );
+                if let Some(ptr) = resp.interact_pointer_pos() {
+                    let local = (ptr - rect.min).clamp(egui::vec2(0.0, 0.0), img_size);
+                    if resp.drag_started() {
+                        ed.start = Some(local);
+                        ed.cur = Some(local);
+                        ed.error = None;
+                    } else if resp.dragged() {
+                        ed.cur = Some(local);
+                    }
+                }
+                if let (Some(s), Some(c)) = (ed.start, ed.cur) {
+                    let painter = ui.painter_at(rect);
+                    let sel = egui::Rect::from_two_pos(rect.min + s, rect.min + c);
+                    painter.rect_filled(
+                        sel,
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(90, 190, 255, 46),
+                    );
+                    painter.rect_stroke(
+                        sel,
+                        CornerRadius::same(2),
+                        Stroke::new(1.5, Color32::from_rgb(96, 196, 255)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if let Some(e) = &ed.error {
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(e).size(11.0).color(RED));
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Отмена").size(12.5).color(MUTED))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    cancel = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let apply_resp = ui.add_sized(
+                        [132.0, 30.0],
+                        egui::Button::new(
+                            RichText::new("Применить")
+                                .size(13.0)
+                                .color(Color32::from_rgb(232, 250, 240)),
+                        )
+                        .fill(Color32::from_rgb(30, 102, 74))
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(72, 184, 132))),
+                    );
+                    if apply_resp.clicked() {
+                        do_apply = true;
+                    }
+                });
+            });
+        });
+        if cancel {
+            self.region_editor = None;
+        } else if do_apply {
+            let candidate = self.region_editor.as_ref().and_then(|ed| {
+                let (s, c) = (ed.start?, ed.cur?);
+                let (x0, y0) = to_client(ed, s);
+                let (x1, y1) = to_client(ed, c);
+                let rx = x0.min(x1);
+                let ry = y0.min(y1);
+                let rw = (x0.max(x1) - rx).max(0);
+                let rh = (y0.max(y1) - ry).max(0);
+                if rw < 8 || rh < 6 {
+                    None
+                } else {
+                    Some(HudRegion {
+                        x: rx,
+                        y: ry,
+                        w: rw,
+                        h: rh,
+                    })
+                }
+            });
+            match candidate {
+                Some(region) => self.apply_region(region),
+                None => {
+                    let has_drag = self
+                        .region_editor
+                        .as_ref()
+                        .map(|ed| ed.start.is_some())
+                        .unwrap_or(false);
+                    let msg = if has_drag {
+                        "Выделите область побольше (минимум 8×6 px)."
+                    } else {
+                        "Сначала выделите область мышью."
+                    };
+                    if let Some(ed) = &mut self.region_editor {
+                        ed.error = Some(msg.to_string());
+                    }
+                }
+            }
         }
     }
 
@@ -818,6 +1144,8 @@ impl eframe::App for L2NotifierApp {
                         ui.add_space(5.0);
                         self.hp_card(ui);
                         ui.add_space(5.0);
+                        self.region_card(ui);
+                        ui.add_space(5.0);
                         self.settings_card(ui);
                         ui.add_space(5.0);
                         self.actions_card(ui);
@@ -845,6 +1173,16 @@ fn test_title(kind: TgKind) -> &'static str {
         TgKind::TestDeath => "Тест смерти",
         TgKind::LiveAlert => "Тревога",
     }
+}
+
+/// Переводит точку выделения из координат превью в пиксели клиентской области окна L2.
+fn to_client(ed: &RegionEditor, p: egui::Vec2) -> (i32, i32) {
+    let cx = (p.x / ed.scale).round() as i32;
+    let cy = (p.y / ed.scale).round() as i32;
+    (
+        cx.clamp(0, ed.cw as i32),
+        cy.clamp(0, ed.ch as i32),
+    )
 }
 
 fn card_frame() -> egui::Frame {

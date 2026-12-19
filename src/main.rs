@@ -28,6 +28,7 @@ fn main() {
     let shared = Arc::new(Mutex::new(MonitorConfig {
         token: startup.token.clone(),
         chat_id: startup.chat_id.clone(),
+        hp_region: startup.hp_region,
     }));
 
     let (tg_tx, tg_rx) = mpsc::channel::<TelegramRequest>();
@@ -98,6 +99,15 @@ fn run_check() -> i32 {
     );
     println!("ОС: Windows, DPI-осведомлённость включена. На диск ничего не записывается.");
 
+    let startup = config::load_startup_config();
+    match startup.hp_region {
+        Some(r) => println!(
+            "Ручная область сканирования: {}×{} px в точке ({}, {}).",
+            r.w, r.h, r.x, r.y
+        ),
+        None => println!("Область сканирования: авто (левый верхний угол окна)."),
+    }
+
     let windows = win::find_l2_windows();
     if windows.is_empty() {
         println!("Окна Lineage II не найдены.");
@@ -118,7 +128,7 @@ fn run_check() -> i32 {
             w.origin_x,
             w.origin_y
         );
-        let scan = monitor::scan_window(w);
+        let scan = monitor::scan_window(w, startup.hp_region);
         if !scan.capture_ok {
             println!("  Захват области HUD не удался (окно вне экрана или GDI недоступен).");
             continue;

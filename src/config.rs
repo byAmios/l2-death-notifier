@@ -3,10 +3,24 @@
 
 use std::path::{Path, PathBuf};
 
+/// Ручная область сканирования HUD в пикселях клиентской области окна L2.
+/// Если задана, монитор захватывает и анализирует только эту область (вместо
+/// авто-поиска в левом верхнем углу). Координаты отсчитываются от левого
+/// верхнего угла клиентской области окна.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudRegion {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StartupConfig {
     pub token: String,
     pub chat_id: String,
+    /// Ручная область сканирования HP (None = авто-поиск полосок).
+    pub hp_region: Option<HudRegion>,
     /// Путь, откуда реально загружены настройки (для подписи в интерфейсе).
     pub source: Option<PathBuf>,
 }
@@ -27,10 +41,11 @@ pub fn load_startup_config() -> StartupConfig {
         }
     }
     for path in candidates {
-        if let Some((token, chat_id)) = read_config(&path) {
+        if let Some((token, chat_id, hp_region)) = read_config(&path) {
             return StartupConfig {
                 token,
                 chat_id,
+                hp_region,
                 source: Some(path),
             };
         }
@@ -55,6 +70,21 @@ pub fn save_settings(
         None => default_config_path()?,
     };
     write_config(&path, token.trim(), chat_id.trim())
+        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Сохраняет (или убирает, если `region == None`) ручную область сканирования HP
+/// в config.json, не трогая остальные ключи (BotToken, ChatId и прочее).
+pub fn save_hp_region(
+    region: Option<&HudRegion>,
+    current_source: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let path = match current_source {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    write_hp_region(&path, region)
         .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -100,7 +130,55 @@ fn write_config(path: &Path, token: &str, chat_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_config(path: &Path) -> Option<(String, String)> {
+/// Записывает/убирает ключ `HpRegion` в JSON-объект, сохраняя остальные ключи.
+fn write_hp_region(path: &Path, region: Option<&HudRegion>) -> Result<(), String> {
+    let mut root = if path.exists() {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        match value {
+            serde_json::Value::Object(map) => map,
+            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    match region {
+        Some(r) => {
+            let mut m = serde_json::Map::new();
+            m.insert("X".to_string(), serde_json::Value::from(r.x));
+            m.insert("Y".to_string(), serde_json::Value::from(r.y));
+            m.insert("W".to_string(), serde_json::Value::from(r.w));
+            m.insert("H".to_string(), serde_json::Value::from(r.h));
+            root.insert("HpRegion".to_string(), serde_json::Value::Object(m));
+        }
+        None => {
+            root.remove("HpRegion");
+        }
+    }
+
+    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
+    text.push('\n');
+    std::fs::write(path, text).map_err(|e| format!("ошибка записи: {e}"))?;
+    Ok(())
+}
+
+/// Разбирает ключ `HpRegion` из JSON-значения config.json.
+fn parse_hp_region(value: &serde_json::Value) -> Option<HudRegion> {
+    let obj = value.get("HpRegion")?;
+    let x = obj.get("X").and_then(|v| v.as_i64())? as i32;
+    let y = obj.get("Y").and_then(|v| v.as_i64())? as i32;
+    let w = obj.get("W").and_then(|v| v.as_i64())? as i32;
+    let h = obj.get("H").and_then(|v| v.as_i64())? as i32;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(HudRegion { x, y, w, h })
+}
+
+fn read_config(path: &Path) -> Option<(String, String, Option<HudRegion>)> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
 
@@ -115,13 +193,14 @@ fn read_config(path: &Path) -> Option<(String, String)> {
         Some(serde_json::Value::Number(n)) => n.to_string(),
         _ => String::new(),
     };
+    let hp_region = parse_hp_region(&value);
 
     let token = if token.starts_with("PUT_") { String::new() } else { token };
     let chat_id = if chat_id.starts_with("PUT_") { String::new() } else { chat_id };
-    if token.is_empty() && chat_id.is_empty() {
+    if token.is_empty() && chat_id.is_empty() && hp_region.is_none() {
         return None;
     }
-    Some((token, chat_id))
+    Some((token, chat_id, hp_region))
 }
 
 #[cfg(test)]
@@ -151,9 +230,10 @@ mod tests {
         assert!(!path.exists());
         write_config(&path, "123456:TEST", "987654321").unwrap();
         assert!(path.exists());
-        let (token, chat_id) = read_config(&path).unwrap();
+        let (token, chat_id, region) = read_config(&path).unwrap();
         assert_eq!(token, "123456:TEST");
         assert_eq!(chat_id, "987654321");
+        assert!(region.is_none());
         cleanup(&path);
     }
 
@@ -162,7 +242,7 @@ mod tests {
         let path = temp_config("update");
         std::fs::write(
             &path,
-            r#"{"Hud":{"HpLowPercent":15},"BotToken":"old","ChatId":"1","OcrLanguage":"ru"}"#,
+            r#"{"Hud":{"HpLowPercent":15},"BotToken":"old","ChatId":"1","OcrLanguage":"ru","HpRegion":{"X":10,"Y":20,"W":200,"H":40}}"#,
         )
         .unwrap();
         write_config(&path, "999:NEW", "-100777").unwrap();
@@ -173,9 +253,39 @@ mod tests {
         assert_eq!(value["OcrLanguage"], "ru");
         assert_eq!(value["BotToken"], "999:NEW");
         assert_eq!(value["ChatId"], "-100777");
-        let (token, chat_id) = read_config(&path).unwrap();
+        // Ручная область должна пережить сохранение учётных данных.
+        assert_eq!(value["HpRegion"]["X"], 10);
+        assert_eq!(value["HpRegion"]["W"], 200);
+        let (token, chat_id, region) = read_config(&path).unwrap();
         assert_eq!(token, "999:NEW");
         assert_eq!(chat_id, "-100777");
+        assert_eq!(region, Some(HudRegion { x: 10, y: 20, w: 200, h: 40 }));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn writes_and_removes_hp_region() {
+        let path = temp_config("region");
+        // Без области: файла нет -> создаётся только с HpRegion, учётные данные не теряются.
+        write_hp_region(&path, Some(&HudRegion { x: 5, y: 7, w: 300, h: 50 })).unwrap();
+        let (token, chat_id, region) = read_config(&path).unwrap();
+        assert!(token.is_empty() && chat_id.is_empty());
+        assert_eq!(region, Some(HudRegion { x: 5, y: 7, w: 300, h: 50 }));
+
+        // Сохранение учётных данных не затирает область.
+        write_config(&path, "42:QQ", "777").unwrap();
+        let (token, _, region) = read_config(&path).unwrap();
+        assert_eq!(token, "42:QQ");
+        assert_eq!(region, Some(HudRegion { x: 5, y: 7, w: 300, h: 50 }));
+
+        // Сброс области (None) убирает ключ, но оставляет остальное.
+        write_hp_region(&path, None).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(value.get("HpRegion").is_none());
+        assert_eq!(value["BotToken"], "42:QQ");
+        let (_, _, region) = read_config(&path).unwrap();
+        assert!(region.is_none());
         cleanup(&path);
     }
 

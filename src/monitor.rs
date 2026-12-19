@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::config::HudRegion;
 use crate::detector::{detect_hud, HudDetection};
 use crate::telegram::{self, RawFrame, TelegramRequest, TelegramResult, TgKind};
 use crate::win::{self, L2Window};
@@ -105,6 +106,8 @@ pub enum UiEvent {
 pub struct MonitorConfig {
     pub token: String,
     pub chat_id: String,
+    /// Ручная область сканирования HP (None = авто-поиск в левом верхнем углу).
+    pub hp_region: Option<HudRegion>,
 }
 
 /// Результат одного сканирования окна L2.
@@ -119,15 +122,32 @@ pub struct WindowScan {
     pub on_top: bool,
 }
 
-/// Снимает верхнюю левую область окна L2 и ищет HUD. Только чтение экрана.
-pub fn scan_window(w: &L2Window) -> WindowScan {
-    let cw = (w.client_w * CAPTURE_W_PERCENT / 100)
-        .max(120)
-        .min(w.client_w);
-    let ch = (w.client_h * CAPTURE_H_PERCENT / 100)
-        .max(60)
-        .min(w.client_h);
-    let Some(img) = win::capture_screen_region(w.origin_x, w.origin_y, cw, ch) else {
+/// Снимает область HUD окна L2 и ищет в ней полоски. Только чтение экрана.
+///
+/// Если задана `region` (пиксели клиентской области), снимается только она; иначе —
+/// верхний левый угол 60%×50%. Пороги `detect_hud` привязаны к `client_w`, поэтому
+/// вырезанная подобласть анализируется так же, как полный снимок.
+pub fn scan_window(w: &L2Window, region: Option<HudRegion>) -> WindowScan {
+    // Начало захвата (смещение от левого верхнего угла клиента) и размеры кадра.
+    let (ox, oy, cw, ch) = match region {
+        Some(r) => {
+            let x = r.x.clamp(0, w.client_w.saturating_sub(1));
+            let y = r.y.clamp(0, w.client_h.saturating_sub(1));
+            let cw = r.w.clamp(1, w.client_w - x);
+            let ch = r.h.clamp(1, w.client_h - y);
+            (x, y, cw, ch)
+        }
+        None => {
+            let cw = (w.client_w * CAPTURE_W_PERCENT / 100)
+                .max(120)
+                .min(w.client_w);
+            let ch = (w.client_h * CAPTURE_H_PERCENT / 100)
+                .max(60)
+                .min(w.client_h);
+            (0, 0, cw, ch)
+        }
+    };
+    let Some(img) = win::capture_screen_region(w.origin_x + ox, w.origin_y + oy, cw, ch) else {
         return WindowScan {
             capture_ok: false,
             capture_w: 0,
@@ -141,8 +161,8 @@ pub fn scan_window(w: &L2Window) -> WindowScan {
         Some(d) => {
             let (hx, hy) = d.hp_rect.center();
             let (mx, my) = d.mp_rect.center();
-            win::is_l2_on_top_at(w.hwnd, w.origin_x + hx, w.origin_y + hy)
-                && win::is_l2_on_top_at(w.hwnd, w.origin_x + mx, w.origin_y + my)
+            win::is_l2_on_top_at(w.hwnd, w.origin_x + ox + hx, w.origin_y + oy + hy)
+                && win::is_l2_on_top_at(w.hwnd, w.origin_x + ox + mx, w.origin_y + oy + my)
         }
         None => false,
     };
@@ -282,10 +302,16 @@ impl MonitorEngine {
 
     fn scan_once(&mut self, now: Instant) {
         let windows = win::find_l2_windows();
+        let cfg = self
+            .shared
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        let hp_region = cfg.hp_region;
 
         let mut detected: Vec<(L2Window, HudDetection)> = Vec::new();
         for w in &windows {
-            let scan = scan_window(w);
+            let scan = scan_window(w, hp_region);
             if let Some(d) = scan.detected {
                 if scan.on_top {
                     detected.push((w.clone(), d));
@@ -295,11 +321,6 @@ impl MonitorEngine {
 
         let detected_hwnds: HashSet<usize> = detected.iter().map(|(w, _)| w.hwnd).collect();
         let all_hwnds: HashSet<usize> = windows.iter().map(|w| w.hwnd).collect();
-        let cfg = self
-            .shared
-            .lock()
-            .map(|c| c.clone())
-            .unwrap_or_default();
 
         // Окна без видимого HUD: сбрасываем серии и перевзводим тревогу, только если окно
         // закрылось или HUD не виден долго. Кратковременное перекрытие/alt-tab не взводит
