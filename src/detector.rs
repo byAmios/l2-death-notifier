@@ -90,6 +90,29 @@ fn is_hp_any(r: i32, g: i32, b: i32) -> bool {
     is_red(r, g, b) || is_dark_red(r, g, b)
 }
 
+#[inline]
+fn is_green(r: i32, g: i32, b: i32) -> bool {
+    // Зелёная заливка VP-полоски кастомного HUD: g заметно выше r и b.
+    g >= 90 && g - r >= 25 && g - b >= 25
+}
+
+#[inline]
+fn is_bar_blue(r: i32, g: i32, b: i32) -> bool {
+    // Насыщенный синий заливки MP-полоски: ярче и насыщеннее фона полупрозрачной
+    // панели, который принимает цвет локации и проходит is_blue.
+    b >= 100 && b - r >= 60 && b - g >= 40 && r <= 90
+}
+
+#[inline]
+fn is_track(r: i32, g: i32, b: i32) -> bool {
+    // Тёмный незаполненный «жёлоб» (track) полоски кастомного HUD: серый,
+    // нейтральный, без синего сдвига. Отличает пустую часть полоски от
+    // полупрозрачного фона панели, который принимает цвет мира (в синих
+    // локациях фон панели синий и проходит is_blue, но здесь он светлее).
+    let mx = r.max(g).max(b);
+    mx < 78 && (b - r) < 28
+}
+
 /// Группирует подряд идущие строки, где значение >= threshold.
 /// Допускает пропуск до `bridge` строк между попаданиями (например, строка с текстом).
 fn group_rows(values: &[f32], base: usize, threshold: f32, bridge: usize) -> Vec<Group> {
@@ -142,13 +165,20 @@ fn group_rows(values: &[f32], base: usize, threshold: f32, bridge: usize) -> Vec
 /// углу экрана: это свой HUD игрока. Полоски панели группы и рамки цели лежат
 /// дальше от угла, поэтому не могут подменить свой HUD, когда игрок в группе.
 pub fn detect_hud(data: &[u8], width: usize, height: usize, client_w: usize) -> Option<HudDetection> {
-    pick_own_hud(&detect_candidates(data, width, height, client_w))
+    let mut cands = detect_candidates(data, width, height, client_w);
+    // Второй детектор (якорь на красную заливку HP) покрывает кастомные
+    // полупрозрачные HUD, где основной (синяя MP) ломается в синих локациях.
+    // Кандидаты объединяются, а pick_own_hud выбирает ближайший к левому
+    // верхнему углу — свой HUD прижат к углу, панель группы дальше.
+    cands.extend(detect_candidates_custom(data, width, height, client_w));
+    pick_own_hud(&cands)
 }
 
 /// Все подходящие кандидаты HUD, отсортированные по близости к левому
 /// верхнему углу (ближайшие первыми). Для диагностики и тестов на скриншотах.
 pub fn detect_hud_all(data: &[u8], width: usize, height: usize, client_w: usize) -> Vec<HudDetection> {
     let mut cands = detect_candidates(data, width, height, client_w);
+    cands.extend(detect_candidates_custom(data, width, height, client_w));
     cands.sort_by(|a, b| {
         corner_dist(a)
             .partial_cmp(&corner_dist(b))
@@ -185,7 +215,7 @@ fn detect_candidates(data: &[u8], width: usize, height: usize, client_w: usize) 
     let max_bar_w = (client_w * 16) / 100;
     let mut candidates: Vec<HudDetection> = Vec::new();
 
-    for band in bands {
+    for band in bands.iter() {
         let band_h = band.end - band.start + 1;
         if band_h < 3 {
             continue;
@@ -384,6 +414,568 @@ fn detect_candidates(data: &[u8], width: usize, height: usize, client_w: usize) 
     }
 
     candidates
+}
+
+/// Сканирует вправо от `x_start` по строкам `y0..=y1`, ища правый край тёмного
+/// «жёлоба» (track) полоски. Цифровой текст поверх track рвёт его на фрагменты,
+/// поэтому зазоры до `gap_limit` столбцов мостятся. Возвращает правый столбец
+/// track в пределах `x_end`.
+fn scan_channel_right(
+    data: &[u8],
+    width: usize,
+    y0: usize,
+    y1: usize,
+    x_start: usize,
+    gap_limit: usize,
+    x_end: usize,
+) -> Option<usize> {
+    let mut right: Option<usize> = None;
+    let mut gap = 0usize;
+    let x_end = x_end.min(width - 1);
+    if x_start >= x_end {
+        return None;
+    }
+    for x in (x_start + 1)..=x_end {
+        let mut track_count = 0usize;
+        for y in y0..=y1 {
+            let (r, g, b) = pixel(data, width, x, y);
+            if is_track(r, g, b) {
+                track_count += 1;
+            }
+        }
+        if track_count > 0 {
+            right = Some(x);
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > gap_limit {
+                break;
+            }
+        }
+    }
+    right
+}
+
+/// Непрерывно сканирует вправо от `x_start` по строкам `y0..=y1`, ища правый край
+/// заливки цвета `pred`. Зазоры до `gap_limit` (текст, швы сегментов) мостятся,
+/// поэтому правый край не «убегает» в одноцветный мир за пределы полоски.
+fn scan_color_right(
+    data: &[u8],
+    width: usize,
+    y0: usize,
+    y1: usize,
+    x_start: usize,
+    gap_limit: usize,
+    x_end: usize,
+    pred: fn(i32, i32, i32) -> bool,
+) -> Option<usize> {
+    let mut right: Option<usize> = None;
+    let mut gap = 0usize;
+    let x_end = x_end.min(width - 1);
+    if x_start >= x_end {
+        return None;
+    }
+    for x in (x_start + 1)..=x_end {
+        let mut hit = 0usize;
+        for y in y0..=y1 {
+            let (r, g, b) = pixel(data, width, x, y);
+            if pred(r, g, b) {
+                hit += 1;
+            }
+        }
+        if hit > 0 {
+            right = Some(x);
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > gap_limit {
+                break;
+            }
+        }
+    }
+    right
+}
+
+/// Возвращает y-полосу пикселей, удовлетворяющих `pred`, в пределах `x0..=x1` и
+/// `y0..=y1`, ближайшую к `near_y`. None, если полос нет.
+fn nearest_band(
+    data: &[u8],
+    width: usize,
+    y0: usize,
+    y1: usize,
+    x0: usize,
+    x1: usize,
+    near_y: usize,
+    min_row: f32,
+    pred: fn(i32, i32, i32) -> bool,
+) -> Option<Group> {
+    if y1 < y0 || x1 < x0 {
+        return None;
+    }
+    let mut counts = vec![0f32; y1 - y0 + 1];
+    for y in y0..=y1 {
+        let mut count = 0usize;
+        let row_start = y * width * 4;
+        let row = &data[row_start..row_start + width * 4];
+        for x in x0..=x1 {
+            let i = x * 4;
+            if pred(row[i + 2] as i32, row[i + 1] as i32, row[i] as i32) {
+                count += 1;
+            }
+        }
+        counts[y - y0] = count as f32;
+    }
+    let groups = group_rows(&counts, y0, min_row, 1);
+    groups
+        .into_iter()
+        .min_by_key(|g| ((g.start + g.end) / 2).abs_diff(near_y))
+}
+
+/// Столбцовый счётчик пикселей, проходящих `is_red`, в строках `y0..=y1`.
+fn col_red_over(data: &[u8], width: usize, y0: usize, y1: usize) -> Vec<u32> {
+    let mut col_red = vec![0u32; width];
+    for y in y0..=y1 {
+        let row_start = y * width * 4;
+        let row = &data[row_start..row_start + width * 4];
+        for x in 0..width {
+            let i = x * 4;
+            if is_red(row[i + 2] as i32, row[i + 1] as i32, row[i] as i32) {
+                col_red[x] += 1;
+            }
+        }
+    }
+    col_red
+}
+
+/// Непрерывные красные отрезки по столбцам: зазоры до `gap_contig` столбцов
+/// мостятся (подпись «HP», декоративные швы), остальное — границы отрезков.
+fn red_runs(col_red: &[u32], width: usize, gap_contig: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut run_last = 0usize;
+    for x in 0..width {
+        if col_red[x] > 0 {
+            if run_start.is_none() {
+                run_start = Some(x);
+            }
+            run_last = x;
+        } else if let Some(s) = run_start {
+            let look_end = (x + gap_contig).min(width - 1);
+            let has_next = col_red[(x + 1)..=look_end].iter().any(|&c| c > 0);
+            if !has_next {
+                runs.push((s, run_last));
+                run_start = None;
+            }
+        }
+    }
+    if let Some(s) = run_start {
+        runs.push((s, run_last));
+    }
+    runs
+}
+
+/// Альтернативный детектор для кастомных/полупрозрачных HUD приватных серверов.
+///
+/// Основной детектор якорится на синюю MP-полосу, но у полупрозрачной панели фон
+/// принимает цвет локации: в синих зонах фон панели сливается с MP-полоской в
+/// широкую полосу, и структура «MP снизу, HP/CP сверху» ломается. Этот детектор
+/// якорится на красную заливку HP (красного в игровых мирах мало, цвет локации
+/// не важен), а полную ширину полоски находит по тёмному «жёлобу» (track) справа
+/// от заливки. Заполнение = ширина заливки / ширина канала.
+fn detect_candidates_custom(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    client_w: usize,
+) -> Vec<HudDetection> {
+    if width < 120 || height < 60 || client_w < 320 || data.len() < width * height * 4 {
+        return Vec::new();
+    }
+
+    let min_bar_w = ((client_w * 32) / 1000).max(24);
+    let max_bar_w = (client_w * 16) / 100;
+
+    // 1. Строки с красной заливкой HP — якорь детектора. «Мягкий» красный
+    //    (верхняя подсветка заливки) считается позже в x-диапазоне якоря.
+    let mut red_rows = vec![0f32; height];
+    for y in 0..height {
+        let mut count = 0usize;
+        let row_start = y * width * 4;
+        let row = &data[row_start..row_start + width * 4];
+        for x in 0..width {
+            let i = x * 4;
+            let (r, g, b) = (row[i + 2] as i32, row[i + 1] as i32, row[i] as i32);
+            if is_red(r, g, b) {
+                count += 1;
+            }
+        }
+        red_rows[y] = count as f32;
+    }
+
+    let min_red_row = (((client_w as f32) * 0.002).round() as usize).max(4);
+    let bands = group_rows(&red_rows, 0, min_red_row as f32, 2);
+
+    let mut candidates: Vec<HudDetection> = Vec::new();
+    for band in bands {
+        // Отрезки заливки в сырой полосе: самый широкий — якорь.
+        let col_red_raw = col_red_over(data, width, band.start, band.end);
+        let gap_contig0 = ((band.end - band.start + 1) * 2).max(12);
+        let runs0 = red_runs(&col_red_raw, width, gap_contig0);
+        if runs0.is_empty() {
+            continue;
+        }
+        // Расширяем полосу на яркую подсветку заливки (верх полоски баров),
+        // но только в x-диапазоне якоря: подсветка соседних по ширине объектов
+        // (мир, инвентарь) не должна протягивать полосу на сотни строк.
+        let (ax0, ax1) = runs0
+            .iter()
+            .max_by_key(|&(a, b)| b - a)
+            .copied()
+            .unwrap_or((0, 0));
+        // Уточняем полосу по красным СТРОГО внутри x-диапазона якоря: мировые
+        // красные и иконки инвентаря рядом по ширине не должны растягивать
+        // полосу на чужие строки.
+        let mut tight_rows = vec![0f32; height];
+        for y in 0..height {
+            let row_start = y * width * 4;
+            let row = &data[row_start..row_start + width * 4];
+            let mut n = 0usize;
+            for x in ax0..=ax1 {
+                let i = x * 4;
+                let (r, g, b) = (row[i + 2] as i32, row[i + 1] as i32, row[i] as i32);
+                if is_red(r, g, b) {
+                    n += 1;
+                }
+            }
+            tight_rows[y] = n as f32;
+        }
+        let raw_center = (band.start + band.end) / 2;
+        let Some(tight) = group_rows(&tight_rows, 0, min_red_row as f32, 2)
+            .into_iter()
+            .min_by_key(|g| ((g.start + g.end) / 2).abs_diff(raw_center))
+        else {
+            continue;
+        };
+        let band = Group {
+            start: tight.start,
+            end: tight.end,
+            mean: tight.mean,
+        };
+        let loose_in = |y: usize| -> usize {
+            let row_start = y * width * 4;
+            let row = &data[row_start..row_start + width * 4];
+            let mut n = 0usize;
+            for x in ax0..=ax1 {
+                let i = x * 4;
+                let (r, g, b) = (row[i + 2] as i32, row[i + 1] as i32, row[i] as i32);
+                if r >= 85 && r - g >= 30 && r - b >= 25 {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let mut bs = band.start;
+        let mut miss = 0usize;
+        while bs > 0 && miss <= 2 {
+            if loose_in(bs - 1) >= min_red_row {
+                bs -= 1;
+                miss = 0;
+            } else {
+                miss += 1;
+            }
+        }
+        let mut be = band.end;
+        let mut miss = 0usize;
+        while be + 1 < height && miss <= 2 {
+            if loose_in(be + 1) >= min_red_row {
+                be += 1;
+                miss = 0;
+            } else {
+                miss += 1;
+            }
+        }
+        let band = Group {
+            start: bs,
+            end: be,
+            mean: band.mean,
+        };
+        let band_h = band.end - band.start + 1;
+        if band_h < 3 {
+            continue;
+        }
+        let col_red = col_red_over(data, width, band.start, band.end);
+        let gap_contig = (band_h * 2).max(12);
+        let runs = red_runs(&col_red, width, gap_contig);
+
+        for (fill_x0, fill_x1) in runs {
+            let fill_w = fill_x1 - fill_x0 + 1;
+            if fill_w < (min_bar_w / 5).max(6) || fill_w > max_bar_w {
+                continue;
+            }
+
+        // 3. Полная ширина канала. Если HP не полон, тёмный track справа от
+        //    заливки даёт правый край. Если HP полон (100%), track отсутствует и
+        //    скан убегает в мир за краем панели — ширину тогда берут соседние
+        //    полоски: CP/MP/VP делят тот же канал, что и HP.
+        let gap_limit = (band_h / 2).max(4).max(client_w / 150);
+        let x_cap = (fill_x0 + max_bar_w).min(width - 1);
+        let win_x0 = fill_x0.saturating_sub(8);
+        let cp_win = nearest_band(
+            data, width,
+            band.start.saturating_sub(band_h * 3),
+            band.start.saturating_sub(1),
+            win_x0, x_cap, band.start, 4.0, is_orange,
+        );
+        let mp_win = nearest_band(
+            data, width,
+            band.end + 1,
+            (band.end + 1 + band_h * 3).min(height - 1),
+            win_x0, x_cap, band.end, 4.0, is_bar_blue,
+        );
+        let vp_near = mp_win.map_or(band.end + band_h, |g| g.end);
+        let vp_win = nearest_band(
+            data, width,
+            (vp_near + 1).min(height - 1),
+            (vp_near + 1 + band_h * 3).min(height - 1),
+            win_x0, x_cap, vp_near, 4.0, is_green,
+        );
+        let mut comp_rights: Vec<usize> = Vec::new();
+        for (win, pred) in [
+            (cp_win, is_orange as fn(i32, i32, i32) -> bool),
+            (mp_win, is_bar_blue as fn(i32, i32, i32) -> bool),
+            (vp_win, is_green as fn(i32, i32, i32) -> bool),
+        ] {
+            if let Some(g) = win {
+                // Правый край заливки соседней полоски (зазоры текста и швов
+                // мостятся), затем track справа от него — правый край канала.
+                let cr =
+                    scan_color_right(data, width, g.start, g.end, fill_x0, 12, x_cap, pred)
+                        .unwrap_or(fill_x0);
+                let right =
+                    scan_channel_right(data, width, g.start, g.end, cr, 6, x_cap).unwrap_or(cr);
+                if right > fill_x1 {
+                    comp_rights.push(right);
+                }
+            }
+        }
+        let own =
+            scan_channel_right(data, width, band.start, band.end, fill_x1, gap_limit, x_cap);
+        let mut channel_right = fill_x1;
+        for c in comp_rights {
+            channel_right = channel_right.max(c);
+        }
+        if channel_right == fill_x1 {
+            // Соседних расширений канала нет — верим собственному скану track;
+            // если и его нет, ширина канала неизвестна и кандидат отклоняется.
+            match own {
+                Some(o) => channel_right = o,
+                None => continue,
+            }
+        }
+        let channel_w = channel_right - fill_x0 + 1;
+        if channel_w < min_bar_w || channel_w > max_bar_w {
+            continue;
+        }
+        let aspect = channel_w as f32 / band_h as f32;
+        if !(4.0..=40.0).contains(&aspect) {
+            continue;
+        }
+
+        let hp_percent = (fill_w as f32 / channel_w as f32 * 100.0).clamp(0.0, 100.0);
+
+        // 4. MP снизу и CP сверху в пределах канала — для mp_rect/cp_rect и
+        //    проверки структуры. Внутри x-диапазона канала синего фона панели нет.
+        let x0 = fill_x0;
+        let x1 = channel_right;
+        let (mp_y0, mp_y1r) = match mp_win {
+            Some(g) => (g.start, g.end),
+            None => (
+                (band.end + 1).min(height - 1),
+                (band.end + 1 + band_h).min(height - 1),
+            ),
+        };
+        let (cp_y0r, cp_y1r) = match cp_win {
+            Some(g) => (g.start, g.end),
+            None => (band.start.saturating_sub(band_h), band.start.saturating_sub(1)),
+        };
+
+        let score = 1.0 + aspect.clamp(0.0, 20.0) / 20.0;
+        candidates.push(HudDetection {
+            hp_percent,
+            bar_width: channel_w as i32,
+            bar_height: band_h as i32,
+            hp_rect: BarRect {
+                x0: fill_x0 as i32,
+                y0: band.start as i32,
+                x1: channel_right as i32,
+                y1: band.end as i32,
+            },
+            cp_rect: BarRect {
+                x0: x0 as i32,
+                y0: cp_y0r as i32,
+                x1: x1 as i32,
+                y1: cp_y1r as i32,
+            },
+            mp_rect: BarRect {
+                x0: x0 as i32,
+                y0: mp_y0 as i32,
+                x1: x1 as i32,
+                y1: mp_y1r as i32,
+            },
+            score,
+        });
+        }
+    }
+    if candidates.is_empty() {
+        // Красной заливки нет вовсе — вероятнее всего HP = 0: якорь на полосу
+        // CP→MP и тёмный track между ними.
+        candidates = detect_zero_hp(data, width, height, client_w);
+    }
+    candidates
+}
+
+/// Якорь для случая HP = 0: красной заливки уже нет, но стек «CP сверху —
+/// канал HP (тёмный track) — MP снизу» остаётся. Полосой HP служит тёмный track
+/// между полосами CP и MP; остаточная заливка (несколько пикселей при 1–2% HP)
+/// берётся красным отрезком внутри этой полосы.
+fn detect_zero_hp(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    client_w: usize,
+) -> Vec<HudDetection> {
+    let min_bar_w = ((client_w * 32) / 1000).max(24);
+    let max_bar_w = (client_w * 16) / 100;
+    let top = (height / 2).max(4);
+    let Some(cp) = nearest_band(data, width, 0, top, 0, width - 1, 0, 4.0, is_orange) else {
+        return Vec::new();
+    };
+    let cp_h = cp.end - cp.start + 1;
+    let Some(mp) = nearest_band(
+        data,
+        width,
+        cp.end + 1,
+        (cp.end + 1 + cp_h * 4).min(height - 1),
+        0,
+        width - 1,
+        cp.end,
+        4.0,
+        is_bar_blue,
+    ) else {
+        return Vec::new();
+    };
+    let gap_y0 = cp.end + 1;
+    let gap_y1 = mp.start.saturating_sub(1);
+    if gap_y1 < gap_y0 || gap_y1 - gap_y0 + 1 < 3 {
+        return Vec::new();
+    }
+    // Строки зазора: тёмный канал должен занимать почти всю строку, иначе это
+    // не стек полосок, а произвольный интерфейс.
+    let mut track_rows = vec![0f32; gap_y1 - gap_y0 + 1];
+    for (i, y) in (gap_y0..=gap_y1).enumerate() {
+        let mut count = 0usize;
+        let row_start = y * width * 4;
+        let row = &data[row_start..row_start + width * 4];
+        for x in 0..width {
+            let idx = x * 4;
+            if is_track(row[idx + 2] as i32, row[idx + 1] as i32, row[idx] as i32) {
+                count += 1;
+            }
+        }
+        track_rows[i] = count as f32;
+    }
+    let Some(tb) = group_rows(&track_rows, gap_y0, (min_bar_w / 2) as f32, 1)
+        .first()
+        .copied()
+    else {
+        return Vec::new();
+    };
+    let tb_h = tb.end - tb.start + 1;
+    // Левый край канала и его ширина по непрерывному track.
+    let mut tb_x0 = usize::MAX;
+    for y in tb.start..=tb.end {
+        let row_start = y * width * 4;
+        let row = &data[row_start..row_start + width * 4];
+        for x in 0..width {
+            let idx = x * 4;
+            if is_track(row[idx + 2] as i32, row[idx + 1] as i32, row[idx] as i32) {
+                tb_x0 = tb_x0.min(x);
+                break;
+            }
+        }
+    }
+    if tb_x0 == usize::MAX {
+        return Vec::new();
+    }
+    let gap_limit = (tb_h / 2).max(4).max(client_w / 150);
+    let x_cap = (tb_x0 + max_bar_w).min(width - 1);
+    let Some(channel_right) =
+        scan_channel_right(data, width, tb.start, tb.end, tb_x0, gap_limit, x_cap)
+    else {
+        return Vec::new();
+    };
+    let channel_w = channel_right - tb_x0 + 1;
+    if channel_w < min_bar_w || channel_w > max_bar_w {
+        return Vec::new();
+    }
+    let aspect = channel_w as f32 / tb_h as f32;
+    if !(4.0..=40.0).contains(&aspect) {
+        return Vec::new();
+    }
+    // Остаточная заливка: красный отрезок внутри полосы track.
+    let mut col_red = vec![0u32; width];
+    for y in tb.start..=tb.end {
+        let row_start = y * width * 4;
+        let row = &data[row_start..row_start + width * 4];
+        for x in 0..width {
+            let idx = x * 4;
+            if is_red(row[idx + 2] as i32, row[idx + 1] as i32, row[idx] as i32) {
+                col_red[x] += 1;
+            }
+        }
+    }
+    let gap_contig = (tb_h * 2).max(12);
+    let mut fill_w = 0usize;
+    let mut run = 0usize;
+    let mut miss = 0usize;
+    for x in 0..width {
+        if col_red[x] > 0 {
+            run += 1;
+            miss = 0;
+            fill_w = fill_w.max(run);
+        } else {
+            miss += 1;
+            if miss > gap_contig {
+                run = 0;
+            }
+        }
+    }
+    let hp_percent = (fill_w as f32 / channel_w as f32 * 100.0).clamp(0.0, 100.0);
+    let score = 1.0 + aspect.clamp(0.0, 20.0) / 20.0;
+    vec![HudDetection {
+        hp_percent,
+        bar_width: channel_w as i32,
+        bar_height: tb_h as i32,
+        hp_rect: BarRect {
+            x0: tb_x0 as i32,
+            y0: tb.start as i32,
+            x1: channel_right as i32,
+            y1: tb.end as i32,
+        },
+        cp_rect: BarRect {
+            x0: tb_x0 as i32,
+            y0: cp.start as i32,
+            x1: channel_right as i32,
+            y1: cp.end as i32,
+        },
+        mp_rect: BarRect {
+            x0: tb_x0 as i32,
+            y0: mp.start as i32,
+            x1: channel_right as i32,
+            y1: mp.end as i32,
+        },
+        score,
+    }]
 }
 
 /// Расстояние от верхнего левого края группы полосок (верх CP-полосы) до
@@ -760,6 +1352,69 @@ mod tests {
             det.mp_rect.y0 < 200,
             "выбрана не своя полоска MP (y={})",
             det.mp_rect.y0
+        );
+    }
+
+    /// HP = 0: красной заливки нет и якоря на красный отрезок тоже нет —
+    /// срабатывает якорь «CP сверху — тёмный track — MP снизу».
+    #[test]
+    fn zero_hp_detected_via_track_anchor() {
+        let (cw, ch) = (1920usize, 1080usize);
+        let rw = cw * 60 / 100;
+        let rh = ch * 50 / 100;
+        let mut data = dark_background(rw, rh);
+        // Нейтральный фон, НЕ проходящий is_track: иначе скан канала убежит
+        // за панель в тёмный бэкграунд.
+        for px in data.chunks_exact_mut(4) {
+            px[0] = 90;
+            px[1] = 90;
+            px[2] = 90;
+            px[3] = 255;
+        }
+        let bar_w = 135usize;
+        let bar_h = 8usize;
+        let x0 = 8usize;
+        let y_cp = 8usize;
+        let step = bar_h + 3;
+        let y_hp = y_cp + step;
+        let y_mp = y_hp + step;
+        // Панель вокруг полосок: цвет, не проходящий ни один предикат track,
+        // чтобы строки зазора не слились с фоном.
+        for y in (y_cp - 4)..(y_mp + bar_h + 4) {
+            for x in (x0 - 4)..(x0 + bar_w + 4) {
+                let i = (y * rw + x) * 4;
+                data[i] = 120; // B
+                data[i + 1] = 90; // G
+                data[i + 2] = 60; // R
+                data[i + 3] = 255;
+            }
+        }
+        for row in 0..bar_h {
+            for col in 0..bar_w {
+                let i = ((y_cp + row) * rw + x0 + col) * 4;
+                data[i] = 0; // CP золото
+                data[i + 1] = 100;
+                data[i + 2] = 160;
+                let i = ((y_hp + row) * rw + x0 + col) * 4;
+                data[i] = 43; // HP = 0: нейтральный серый track
+                data[i + 1] = 43;
+                data[i + 2] = 43;
+                let i = ((y_mp + row) * rw + x0 + col) * 4;
+                data[i] = 154; // MP насыщенная синь
+                data[i + 1] = 62;
+                data[i + 2] = 5;
+            }
+        }
+
+        let det = detect_hud(&data, rw, rh, cw).expect("HUD при HP=0 должен находиться");
+        assert!(
+            det.hp_percent < 15.0,
+            "HP=0 не должно превышать порог тревоги: {:.1}%",
+            det.hp_percent
+        );
+        assert_eq!(
+            det.bar_width as usize, bar_w,
+            "ширина канала должна совпадать с шириной полоски"
         );
     }
 
