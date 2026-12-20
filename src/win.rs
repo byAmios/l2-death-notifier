@@ -9,7 +9,7 @@ type HWND = *mut c_void;
 type HDC = *mut c_void;
 type HBITMAP = *mut c_void;
 type HGDIOBJ = *mut c_void;
-type HANDLE = *mut c_void;
+pub type HANDLE = *mut c_void;
 
 /// Win32 HGDI_ERROR = ((HGDIOBJ)-1): указатель со всеми единицами в битах.
 /// GDI-функции (например, SelectObject) возвращают его при сбое.
@@ -72,6 +72,10 @@ const CAPTUREBLT: u32 = 0x4000_0000;
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
 const GA_ROOT: u32 = 2;
+const SW_RESTORE: i32 = 9;
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+/// Win32 GetLastError == 183: именованный объект уже существует.
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
 const SM_XVIRTUALSCREEN: i32 = 76;
 const SM_YVIRTUALSCREEN: i32 = 77;
 const SM_CXVIRTUALSCREEN: i32 = 78;
@@ -97,6 +101,8 @@ unsafe extern "system" {
     fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
     fn SetProcessDpiAwarenessContext(value: isize) -> BOOL;
     fn SetProcessDPIAware() -> BOOL;
+    fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
+    fn SetForegroundWindow(hWnd: HWND) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -129,6 +135,81 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
+    fn CreateMutexW(lpMutexAttributes: *const c_void, bInitialOwner: BOOL, lpName: *const u16) -> HANDLE;
+    fn CloseHandle(hObject: HANDLE) -> BOOL;
+    fn GetLastError() -> u32;
+    fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> BOOL;
+}
+
+/// Создаёт или открывает именованный мьютекс (пространство имён `Local\`).
+/// Возвращает `(created, handle)`: `created == true` — мьютекс новый для
+/// сессии (этот процесс первый); `false` — `GetLastError() ==
+/// ERROR_ALREADY_EXISTS`, копия уже работает. Handle держится до закрытия
+/// guard'ом / выходом процесса (ОС освободит и при падении).
+pub fn create_named_mutex(name: &str) -> (bool, HANDLE) {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+        let created = GetLastError() != ERROR_ALREADY_EXISTS;
+        (created, handle)
+    }
+}
+
+/// Закрывает handle мьютекса. Не обязательно при выходе (ОС освободит сама),
+/// но аккуратно для guard'а.
+pub fn close_handle(handle: HANDLE) {
+    if !handle.is_null() {
+        unsafe { CloseHandle(handle) };
+    }
+}
+
+struct TitleCtx {
+    title: Vec<u16>,
+    found: HWND,
+}
+
+unsafe extern "system" fn find_title_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam as *mut TitleCtx);
+    let mut buf = [0u16; 256];
+    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len > 0 && buf[..len as usize] == ctx.title[..] {
+        ctx.found = hwnd;
+        return 0;
+    }
+    1
+}
+
+/// Находит верхнее окно по точному заголовку (включая скрытые — окно,
+/// свёрнутое в трей) и выводит его на передний план: SW_RESTORE +
+/// SetForegroundWindow. Возвращает true, если окно найдено и показано.
+pub fn activate_window_by_title(title: &str) -> bool {
+    let mut ctx = TitleCtx {
+        title: title.encode_utf16().collect(),
+        found: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(find_title_proc), &mut ctx as *mut TitleCtx as LPARAM);
+        if ctx.found.is_null() {
+            return false;
+        }
+        ShowWindow(ctx.found, SW_RESTORE);
+        SetForegroundWindow(ctx.found);
+        true
+    }
+}
+
+/// Заменяет целевой файл исходным (Windows): `MoveFileExW` с
+/// MOVEFILE_REPLACE_EXISTING — атомарная замена существующего config.json.
+/// Используется атомарной записью настроек.
+pub fn move_file_exw_replace(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    let wf: Vec<u16> = from.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let wt: Vec<u16> = to.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let ok = unsafe { MoveFileExW(wf.as_ptr(), wt.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(format!("MoveFileExW: код ошибки {}", unsafe { GetLastError() }))
+    }
 }
 
 /// Делает процесс DPI-осведомлённым, чтобы координаты окна и захват совпадали

@@ -16,7 +16,7 @@ use l2_death_notifier::monitor::{
 };
 use l2_death_notifier::telegram::{self, TelegramRequest, TelegramResult};
 use l2_death_notifier::tray;
-use l2_death_notifier::{config, win};
+use l2_death_notifier::{config, single_instance, win};
 
 fn main() {
     win::enable_dpi_awareness();
@@ -24,6 +24,25 @@ fn main() {
     if args.iter().any(|a| a == "--check") {
         std::process::exit(run_check());
     }
+
+    // Единственный экземпляр: именованный мьютекс. Вторая копия активирует
+    // окно работающей копии и выходит — без мониторов, Telegram и записи
+    // config.json. Guard держит handle мьютекса до конца жизни процесса:
+    // биндинг ОБЯЗАН жить на уровне тела main, а не арма match (иначе
+    // Drop закрывает handle сразу после match и мьютекс освобождается).
+    let _single_instance = match single_instance::SingleInstanceGuard::acquire(single_instance::MUTEX_NAME) {
+        single_instance::SingleInstance::Created(guard) => Some(guard),
+        single_instance::SingleInstance::AlreadyRunning => {
+            eprintln!("Обнаружен уже запущенный экземпляр — активирую окно и выхожу");
+            if win::activate_window_by_title(tray::MAIN_WINDOW_TITLE) {
+                eprintln!("Окно существующей копии активировано (развёрнуто с трея/фона).");
+            } else {
+                eprintln!("Окно существующей копии не найдено — просто выхожу.");
+            }
+            std::process::exit(0);
+        }
+    };
+
     let start_minimized = args.iter().any(|a| a == "--minimized");
 
     let startup = config::load_startup_config();

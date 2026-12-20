@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::win;
+
 /// Устаревшая ручная область сканирования: пиксели клиентской области окна L2
 /// отсчитываются от левого верхнего угла клиента. Используется только для
 /// совместимости со старыми config.json (ключ `"HpRegion"`); новые области
@@ -190,6 +192,36 @@ fn default_config_path() -> Result<PathBuf, String> {
     Ok(dir.join("config.json"))
 }
 
+/// Атомарная запись JSON: сначала временный файл `<target>.tmp` в той же
+/// папке, затем замена целевого файла. На Windows замена — `MoveFileExW` с
+/// MOVEFILE_REPLACE_EXISTING (`std::fs::rename` не гарантирует перезапись
+/// существующего файла); на прочих платформах — `std::fs::rename`. Даже если
+/// два процесса когда-нибудь одновременно сохранят настройки, config.json не
+/// останется повреждённым: читатели видят либо старый, либо новый файл.
+fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "не удалось определить папку config.json".to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp = parent.join(format!("{name}.tmp"));
+    std::fs::write(&tmp, text).map_err(|e| format!("ошибка записи временного файла: {e}"))?;
+    let replaced = if cfg!(windows) {
+        win::move_file_exw_replace(&tmp, path)
+    } else {
+        std::fs::rename(&tmp, path).map_err(|e| format!("ошибка замены файла: {e}"))
+    };
+    match replaced {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("ошибка записи: {e}"))
+        }
+    }
+}
+
 /// Записывает BotToken и ChatId в JSON-объект, сохраняя остальные ключи.
 /// Повреждённый (нечитаемый) существующий файл не перезаписывается.
 fn write_config(path: &Path, token: &str, chat_id: &str) -> Result<(), String> {
@@ -217,7 +249,7 @@ fn write_config(path: &Path, token: &str, chat_id: &str) -> Result<(), String> {
     let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
         .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
     text.push('\n');
-    std::fs::write(path, text).map_err(|e| format!("ошибка записи: {e}"))?;
+    write_json_atomic(path, &text)?;
     Ok(())
 }
 
@@ -252,7 +284,7 @@ fn write_hp_region(path: &Path, region: Option<&HudRegion>) -> Result<(), String
     let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
         .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
     text.push('\n');
-    std::fs::write(path, text).map_err(|e| format!("ошибка записи: {e}"))?;
+    write_json_atomic(path, &text)?;
     Ok(())
 }
 
@@ -300,7 +332,7 @@ fn write_scan_region(path: &Path, region: Option<&ScanRegion>) -> Result<(), Str
     let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
         .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
     text.push('\n');
-    std::fs::write(path, text).map_err(|e| format!("ошибка записи: {e}"))?;
+    write_json_atomic(path, &text)?;
     Ok(())
 }
 
