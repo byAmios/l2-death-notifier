@@ -23,10 +23,14 @@ pub fn next_request_id() -> u64 {
 pub enum TgKind {
     /// Реальная тревога от монитора (с фото, если удалось снять экран).
     LiveAlert,
+    /// Реальный дисконнект: окно «Переподключение» Lineage II.
+    Disconnect,
     /// Кнопка «Тест привязки к боту».
     TestTelegram,
     /// Кнопка «Тест смерти».
     TestDeath,
+    /// Кнопка «Тест дисконнекта».
+    TestDisconnect,
 }
 
 /// Полный кадр клиента L2 в BGRA (top-down), находящийся только в памяти.
@@ -363,4 +367,46 @@ pub fn msg_live_alert(hp_percent: f32, pid: u32) -> String {
             "⚠️ L2: HP персонажа ниже 15%!\nHP: {hp} (порог 15%)\nКлиент L2 PID {pid} • {now}"
         )
     }
+}
+
+/// Реальные данные для подписи уведомления о дисконнекте: окно, область
+/// сканирования и приложенный кадр.
+pub struct DisconnectInfo {
+    pub window: String,
+    pub region: String,
+    pub photo: String,
+}
+
+/// Подпись реального дисконнекта (окно «Переподключение» Lineage II).
+pub fn msg_disconnect(info: &DisconnectInfo) -> String {
+    format!(
+        "🔌 [DISCONNECT] L2: обнаружено окно переподключения\nОбнаружен дисконнект / окно переподключения Lineage II\n{}\n{}\n{}\nНажмите «Переподключение» в игре (автоматическое нажатие не выполняется).\nВремя: {}",
+        info.window,
+        info.region,
+        info.photo,
+        win::local_time_hms()
+    )
+}
+
+/// Реальные данные для подписи тестового дисконнекта: детектор, область,
+/// окно, фото и кулдаун.
+pub struct TestDisconnectInfo {
+    pub detector: String,
+    pub region: String,
+    pub window: String,
+    pub photo: String,
+    pub cooldown: String,
+}
+
+/// Подпись тестового дисконнекта, прошедшего боевой конвейер монитора.
+pub fn msg_test_disconnect_caption(info: &TestDisconnectInfo) -> String {
+    format!(
+        "🧪 [ТЕСТ] [TEST] Дисконнект распознан (симуляция)\n{}\n{}\n{}\n{}\n{}\nВремя: {}",
+        info.detector,
+        info.region,
+        info.window,
+        info.photo,
+        info.cooldown,
+        win::local_time_hms()
+    )
 }

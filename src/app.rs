@@ -19,8 +19,8 @@ use eframe::egui::{
 use crate::autostart;
 use crate::config::{self, HudRegion, ScanRegion, StartupConfig};
 use crate::monitor::{
-    MonitorConfig, MonitorStatus, Severity, TestDeathEvent, TestDeathNotice, UiEvent,
-    HP_ALERT_PERCENT,
+    MonitorConfig, MonitorStatus, Severity, TestDeathEvent, TestDeathNotice,
+    TestDisconnectEvent, UiEvent, HP_ALERT_PERCENT,
 };
 use crate::telegram::{self, TelegramRequest, TelegramResult, TgKind};
 use crate::tray::{self, TrayHandle};
@@ -109,6 +109,8 @@ pub struct L2NotifierApp {
     tg_tx: mpsc::Sender<TelegramRequest>,
     /// Канал тестовых событий «смерти» в фоновый монитор.
     test_tx: mpsc::Sender<TestDeathEvent>,
+    /// Канал тестовых событий «дисконнекта» в фоновый монитор.
+    test_disc_tx: mpsc::Sender<TestDisconnectEvent>,
     /// Галочка «игнорировать кулдаун» для теста смерти.
     test_bypass_cooldown: bool,
     /// Детали последнего запущенного теста «смерти» (статус «последний тест»).
@@ -136,6 +138,7 @@ impl L2NotifierApp {
         shared: Arc<Mutex<MonitorConfig>>,
         tg_tx: mpsc::Sender<TelegramRequest>,
         test_tx: mpsc::Sender<TestDeathEvent>,
+        test_disc_tx: mpsc::Sender<TestDisconnectEvent>,
         ui_rx: mpsc::Receiver<UiEvent>,
         stop: Arc<AtomicBool>,
         tray: Option<TrayHandle>,
@@ -161,6 +164,7 @@ impl L2NotifierApp {
             shared,
             tg_tx,
             test_tx,
+            test_disc_tx,
             test_bypass_cooldown: false,
             test_notice: None,
             ui_rx,
@@ -208,6 +212,30 @@ impl L2NotifierApp {
                         });
                     }
                 }
+                UiEvent::TestDisconnectRejected(text) => {
+                    // Монитор отклонил тест дисконнекта (кулдаун, нет окна/настроек).
+                    self.test_outcome = Some(TestOutcome {
+                        ok: false,
+                        title: test_title(TgKind::TestDisconnect).to_string(),
+                        text,
+                        hms: win::local_time_hms(),
+                    });
+                    if matches!(self.pending_test, Some((TgKind::TestDisconnect, _))) {
+                        self.pending_test = None;
+                    }
+                }
+                UiEvent::TestDisconnectFired(notice) => {
+                    // Тест дисконнекта запущен монитором.
+                    self.test_notice = Some(notice);
+                    if matches!(self.pending_test, Some((TgKind::TestDisconnect, _))) {
+                        self.test_outcome = Some(TestOutcome {
+                            ok: true,
+                            title: test_title(TgKind::TestDisconnect).to_string(),
+                            text: "Тест дисконнекта запущен: скриншот снят, детектор прогнан, отправлено в очередь Telegram…".into(),
+                            hms: win::local_time_hms(),
+                        });
+                    }
+                }
             }
         }
         if let Some((kind, started)) = self.pending_test {
@@ -227,14 +255,19 @@ impl L2NotifierApp {
     fn handle_telegram(&mut self, res: TelegramResult) {
         let hms = win::local_time_hms();
         match res.kind {
-            TgKind::TestTelegram | TgKind::TestDeath => {
+            TgKind::TestTelegram | TgKind::TestDeath | TgKind::TestDisconnect => {
                 let title = test_title(res.kind).to_string();
                 if res.ok {
-                    let text = if res.kind == TgKind::TestTelegram {
-                        "Сообщение доставлено. Привязка к боту работает.".to_string()
-                    } else {
-                        "Тестовая смерть прошла через монитор и доставлена в Telegram."
-                            .to_string()
+                    let text = match res.kind {
+                        TgKind::TestTelegram => {
+                            "Сообщение доставлено. Привязка к боту работает.".to_string()
+                        }
+                        TgKind::TestDeath => {
+                            "Тестовая смерть прошла через монитор и доставлена в Telegram."
+                                .to_string()
+                        }
+                        _ => "Тест дисконнекта прошёл через монитор и доставлен в Telegram."
+                            .to_string(),
                     };
                     self.test_outcome = Some(TestOutcome {
                         ok: true,
@@ -255,6 +288,10 @@ impl L2NotifierApp {
                 if matches!(self.pending_test, Some((k, _)) if k == res.kind) {
                     self.pending_test = None;
                 }
+            }
+            TgKind::Disconnect => {
+                // Реальный дисконнект: состоянием окна и повторами доставки
+                // управляет фоновый монитор; в UI отдельный статус не выводим.
             }
             TgKind::LiveAlert => {
                 let out = if res.ok {
@@ -823,6 +860,37 @@ impl L2NotifierApp {
             return;
         }
 
+        if kind == TgKind::TestDisconnect {
+            // Тест «дисконнекта» идёт через боевой конвейер монитора: реальный
+            // скриншот области, имитация окна «Переподключение», детектор,
+            // кулдаун и отправка через ту же функцию, что и реальную тревогу.
+            let event = TestDisconnectEvent {
+                window_title: "TEST WINDOW (симуляция)".into(),
+                requested_at: SystemTime::now(),
+                bypass_cooldown: self.test_bypass_cooldown,
+            };
+            match self.test_disc_tx.send(event) {
+                Ok(()) => {
+                    self.pending_test = Some((kind, Instant::now()));
+                    self.test_outcome = Some(TestOutcome {
+                        ok: true,
+                        title: test_title(kind).to_string(),
+                        text: if self.test_bypass_cooldown {
+                            "Тестовое событие отправлено в монитор (кулдаун обходится). Ожидаем скриншот и доставку…".into()
+                        } else {
+                            "Тестовое событие отправлено в монитор. Ожидаем скриншот и доставку…".into()
+                        },
+                        hms: win::local_time_hms(),
+                    });
+                }
+                Err(_) => {
+                    self.validation_error =
+                        Some("Монитор недоступен. Перезапустите программу.".into());
+                }
+            }
+            return;
+        }
+
         // «Проверить Telegram» — прямая проверка привязки (не симуляция смерти).
         let text = telegram::msg_test_binding();
         let req = TelegramRequest {
@@ -1237,6 +1305,53 @@ impl L2NotifierApp {
                 }
             });
 
+            ui.add_space(6.0);
+            // Кнопка 3: тест дисконнекта (окно «Переподключение»).
+            let disc_busy = pending_kind == Some(TgKind::TestDisconnect);
+            let disc_enabled = idle;
+            let disc_label = if disc_busy {
+                "Отправка…"
+            } else {
+                "Тест дисконнекта"
+            };
+            let disc_resp = ui.add_sized(
+                [ui.available_width(), 40.0],
+                egui::Button::new(
+                    RichText::new(disc_label)
+                        .size(14.5)
+                        .color(if disc_enabled {
+                            Color32::from_rgb(200, 240, 210)
+                        } else {
+                            Color32::from_rgb(150, 170, 155)
+                        }),
+                )
+                .fill(if disc_enabled {
+                    Color32::from_rgb(28, 82, 48)
+                } else {
+                    Color32::from_rgb(30, 44, 36)
+                })
+                .corner_radius(CornerRadius::same(9))
+                .stroke(Stroke::new(
+                    1.0,
+                    if disc_enabled {
+                        Color32::from_rgb(72, 170, 110)
+                    } else {
+                        Color32::from_rgb(52, 72, 58)
+                    },
+                )),
+            );
+            if disc_enabled {
+                let clicked_disc = disc_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Отправить в Telegram тестовое уведомление о дисконнекте (окно «Переподключение»)")
+                    .clicked();
+                if clicked_disc {
+                    clicked = Some(TgKind::TestDisconnect);
+                }
+            } else {
+                let _ = disc_resp.on_hover_text("Дождитесь завершения отправки");
+            }
+
             ui.add_space(5.0);
             let bypass_toggle =
                 autostart_toggle(ui, self.test_bypass_cooldown, "Игнорировать кулдаун (тест)")
@@ -1424,6 +1539,8 @@ fn test_title(kind: TgKind) -> &'static str {
     match kind {
         TgKind::TestTelegram => "Проверка связи с Telegram",
         TgKind::TestDeath => "Тест смерти",
+        TgKind::TestDisconnect => "Тест дисконнекта",
+        TgKind::Disconnect => "Дисконнект",
         TgKind::LiveAlert => "Тревога",
     }
 }

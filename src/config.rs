@@ -76,7 +76,7 @@ impl ScanRegion {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StartupConfig {
     pub token: String,
     pub chat_id: String,
@@ -84,8 +84,24 @@ pub struct StartupConfig {
     pub scan_region: Option<ScanRegion>,
     /// Устаревшая область в пикселях (ключ `"HpRegion"` старых config.json).
     pub hp_region: Option<HudRegion>,
+    /// Детектор окна «Переподключение» (ключ `"EnableDisconnectDetection"`,
+    /// по умолчанию true).
+    pub enable_disconnect_detection: bool,
     /// Путь, откуда реально загружены настройки (для подписи в интерфейсе).
     pub source: Option<PathBuf>,
+}
+
+impl Default for StartupConfig {
+    fn default() -> Self {
+        Self {
+            token: String::new(),
+            chat_id: String::new(),
+            scan_region: None,
+            hp_region: None,
+            enable_disconnect_detection: true,
+            source: None,
+        }
+    }
 }
 
 /// Ищет config.json рядом с exe, затем в текущей рабочей папке.
@@ -340,6 +356,11 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
     };
     let scan_region = parse_scan_region(&value);
     let hp_region = parse_hp_region(&value);
+    // Флаг детектора дисконнекта: отсутствует или не-bool — по умолчанию true.
+    let enable_disconnect_detection = value
+        .get("EnableDisconnectDetection")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     let token = if token.starts_with("PUT_") { String::new() } else { token };
     let chat_id = if chat_id.starts_with("PUT_") { String::new() } else { chat_id };
@@ -355,6 +376,7 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
         chat_id,
         scan_region,
         hp_region,
+        enable_disconnect_detection,
         source: None,
     })
 }

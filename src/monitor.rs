@@ -13,7 +13,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{HudRegion, ScanRegion};
-use crate::detector::{detect_hud, simulate_death_hp_zero, HudDetection};
+use crate::detector::{
+    detect_disconnect, detect_hud, simulate_death_hp_zero, simulate_disconnect_dialog, HudDetection,
+};
 use crate::telegram::{self, RawFrame, TelegramRequest, TelegramResult, TgKind};
 use crate::win::{self, L2Window};
 
@@ -38,6 +40,13 @@ const TEST_SENTINEL: usize = 0;
 /// повторными тестами. В окне TEST_COOLDOWN новое нажатие отклоняется (если
 /// не включена галочка «игнорировать кулдаун»).
 const TEST_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Кулдаун тестового дисконнекта после успешной доставки (как TEST_COOLDOWN).
+const TEST_DISCONNECT_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Сколько сканов окно переподключения должно исчезнуть, чтобы состояние
+/// сбросилось и следующее появление снова вызвало уведомление.
+const DISCONNECT_REARM_SCANS: u32 = 2;
 
 /// Захватываемая часть клиента: 60% ширины и 50% высоты (верхний левый угол).
 const CAPTURE_W_PERCENT: i32 = 60;
@@ -113,6 +122,11 @@ pub enum UiEvent {
     /// Тестовая «смерть» запущена: снят реальный скриншот, прогнан детектор,
     /// запрос поставлен в очередь Telegram.
     TestDeathFired(TestDeathNotice),
+    /// Тестовый дисконнект отклонён (кулдаун, нет окна, нет настроек).
+    TestDisconnectRejected(String),
+    /// Тестовый дисконнект запущен: имитация нарисована на копии кадра,
+    /// детектор распознал её сам, запрос поставлен в очередь Telegram.
+    TestDisconnectFired(TestDeathNotice),
 }
 
 /// Детали запущенной тестовой «смерти» — для статуса «последний тест» в UI.
@@ -144,8 +158,21 @@ pub struct TestDeathEvent {
     pub bypass_cooldown: bool,
 }
 
+/// Тестовое событие «дисконнекта» от интерфейса: монитор рисует имитацию окна
+/// «Переподключение» на копии кадра области сканирования, прогоняет настоящий
+/// детектор (без force) и отправляет через общий конвейер Telegram.
+#[derive(Clone, Debug)]
+pub struct TestDisconnectEvent {
+    /// Название окна для лога.
+    pub window_title: String,
+    /// Время нажатия кнопки в интерфейсе.
+    pub requested_at: SystemTime,
+    /// Обойти кулдаун (галочка «игнорировать кулдаун»).
+    pub bypass_cooldown: bool,
+}
+
 /// Актуальные данные подключения (общие для GUI и фонового монитора).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct MonitorConfig {
     pub token: String,
     pub chat_id: String,
@@ -154,6 +181,20 @@ pub struct MonitorConfig {
     pub scan_region: Option<ScanRegion>,
     /// Устаревшая область в пикселях (ключ `"HpRegion"` старых config.json).
     pub hp_region: Option<HudRegion>,
+    /// Детектор окна «Переподключение» (включён по умолчанию).
+    pub enable_disconnect_detection: bool,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            token: String::new(),
+            chat_id: String::new(),
+            scan_region: None,
+            hp_region: None,
+            enable_disconnect_detection: true,
+        }
+    }
 }
 
 /// Результат одного сканирования окна L2.
@@ -212,6 +253,18 @@ fn resolve_scan_rect(
             (0, 0, cw, ch)
         }
     }
+}
+
+/// Центральный кроп клиентской области для детектора дисконнекта: 60% ширины
+/// и 60% высоты по центру (отступ 20% слева и сверху). Окно «Переподключение»
+/// появляется в центре клиента, поэтому детектор не зависит от ручной области
+/// HUD (она может быть в углу). Захват отдельный от `scan_window`/области HUD.
+fn disconnect_crop_rect(client_w: i32, client_h: i32) -> (i32, i32, i32, i32) {
+    let ox = client_w * 20 / 100;
+    let oy = client_h * 20 / 100;
+    let cw = (client_w * 60 / 100).max(1);
+    let ch = (client_h * 60 / 100).max(1);
+    (ox, oy, cw, ch)
 }
 
 /// Снимает область HUD окна L2 и ищет в ней полоски. Только чтение экрана.
@@ -278,6 +331,21 @@ fn make_simulated_death_frame(
     ))
 }
 
+/// Симулирует окно «Переподключение» на копии реального кадра области
+/// сканирования (в памяти): рисует имитацию тёмного диалога с зелёной и
+/// тёмно-красной кнопками. Реальный экран, окно игры и состояние монитора не
+/// затрагиваются — копия живёт только в рамках теста. Распознавание имитации
+/// настоящим детектором (`detect_disconnect`) выполняет вызывающий код.
+fn make_simulated_disconnect_frame(real_crop: &RawFrame) -> Result<RawFrame, String> {
+    let mut data = real_crop.bgra.clone();
+    simulate_disconnect_dialog(&mut data, real_crop.width, real_crop.height)?;
+    Ok(RawFrame {
+        width: real_crop.width,
+        height: real_crop.height,
+        bgra: data,
+    })
+}
+
 /// Состояние тревоги для одного клиента L2 (по HWND).
 struct ClientState {
     low_streak: u32,
@@ -294,6 +362,19 @@ struct ClientState {
     last_ack_ok: Option<bool>,
     last_error: Option<String>,
     last_alert_hms: Option<String>,
+    // --- Дисконнект (окно «Переподключение») — отдельное состояние, не
+    // --- смешивается с тревогой смерти.
+    /// Сколько сканов подряд окно переподключения не видно (для сброса взвода).
+    disconnect_missing: u32,
+    /// Уведомление о дисконнекте взведено: при появлении окна можно отправлять.
+    disconnect_armed: bool,
+    /// Уведомление о дисконнекте отправлено в очередь и ждёт ответа.
+    disconnect_awaiting: bool,
+    /// Повторная отправка дисконнекта не удалась — нужен повтор, пока окно висит.
+    disconnect_retry_pending: bool,
+    disconnect_attempts: u32,
+    disconnect_next_retry: Option<Instant>,
+    disconnect_last_error: Option<String>,
 }
 
 impl ClientState {
@@ -310,6 +391,13 @@ impl ClientState {
             last_ack_ok: None,
             last_error: None,
             last_alert_hms: None,
+            disconnect_missing: 0,
+            disconnect_armed: true,
+            disconnect_awaiting: false,
+            disconnect_retry_pending: false,
+            disconnect_attempts: 0,
+            disconnect_next_retry: None,
+            disconnect_last_error: None,
         }
     }
 
@@ -321,6 +409,16 @@ impl ClientState {
         self.last_error = None;
         self.last_ack_ok = None;
         self.last_alert_hms = None;
+    }
+
+    /// Сбрасывает взвод уведомления о дисконнекте (окно исчезло — следующее
+    /// появление снова вызовёт уведомление).
+    fn rearm_disconnect(&mut self) {
+        self.disconnect_armed = true;
+        self.disconnect_retry_pending = false;
+        self.disconnect_attempts = 0;
+        self.disconnect_next_retry = None;
+        self.disconnect_last_error = None;
     }
 }
 
@@ -370,6 +468,51 @@ fn reject_test(ui_tx: &mpsc::Sender<UiEvent>, text: &str) {
     let _ = ui_tx.send(UiEvent::TestDeathRejected(text.to_string()));
 }
 
+/// Боевой пайплайн «выстрела» дисконнекта — зеркало `fire_alert`, но пишет
+/// только disconnect-поля состояния (тревога смерти не затрагивается).
+/// `kind` — `Disconnect` (реальная тревога) или `TestDisconnect` (тест).
+fn fire_disconnect(
+    tg_tx: &mpsc::Sender<TelegramRequest>,
+    st: &mut ClientState,
+    kind: TgKind,
+    client_key: usize,
+    token: String,
+    chat_id: String,
+    text: String,
+    photo: Option<Arc<RawFrame>>,
+    now: Instant,
+) -> bool {
+    let req = TelegramRequest {
+        id: telegram::next_request_id(),
+        kind,
+        token,
+        chat_id,
+        text,
+        notify_monitor: true,
+        client_key: Some(client_key),
+        photo,
+    };
+    let sent = tg_tx.send(req).is_ok();
+    st.disconnect_attempts = st.disconnect_attempts.saturating_add(1);
+    st.disconnect_last_error = None;
+    if sent {
+        st.disconnect_armed = false;
+        st.disconnect_awaiting = true;
+        st.disconnect_retry_pending = false;
+        st.disconnect_next_retry = None;
+    } else {
+        st.disconnect_retry_pending = true;
+        st.disconnect_next_retry = Some(now + Duration::from_secs(5));
+        st.disconnect_last_error = Some("Очередь Telegram недоступна".into());
+    }
+    sent
+}
+
+/// Сообщает интерфейсу об отклонении теста дисконнекта.
+fn reject_test_discord(ui_tx: &mpsc::Sender<UiEvent>, text: &str) {
+    let _ = ui_tx.send(UiEvent::TestDisconnectRejected(text.to_string()));
+}
+
 struct MonitorEngine {
     states: HashMap<usize, ClientState>,
     /// Кулдаун тестовой «смерти»: отдельное состояние, не смешивается с окнами.
@@ -379,6 +522,12 @@ struct MonitorEngine {
     test_cooldown_until: Option<Instant>,
     /// Последнее тестовое событие — для автоповтора неудачной доставки.
     last_test_event: Option<TestDeathEvent>,
+    /// Отдельное состояние теста дисконнекта (не смешивается со смертью).
+    test_disc_state: Option<ClientState>,
+    /// Кулдаун теста дисконнекта после успешной доставки.
+    test_disc_cooldown_until: Option<Instant>,
+    /// Последнее тестовое событие дисконнекта — для автоповтора доставки.
+    last_test_disc_event: Option<TestDisconnectEvent>,
     shared: Arc<Mutex<MonitorConfig>>,
     tg_tx: mpsc::Sender<TelegramRequest>,
     ack_rx: mpsc::Receiver<TelegramResult>,
@@ -386,6 +535,8 @@ struct MonitorEngine {
     ctx: eframe::egui::Context,
     /// Канал тестовых событий из интерфейса (кнопка «Тест смерти»).
     test_rx: mpsc::Receiver<TestDeathEvent>,
+    /// Канал тестовых событий дисконнекта из интерфейса (кнопка «Тест дисконнекта»).
+    test_disc_rx: mpsc::Receiver<TestDisconnectEvent>,
 }
 
 /// Запускает фоновый поток мониторинга. Поток живёт до установки `stop` в true.
@@ -397,6 +548,7 @@ pub fn spawn_monitor(
     ctx: eframe::egui::Context,
     stop: Arc<AtomicBool>,
     test_rx: mpsc::Receiver<TestDeathEvent>,
+    test_disc_rx: mpsc::Receiver<TestDisconnectEvent>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("l2-monitor".into())
@@ -406,18 +558,23 @@ pub fn spawn_monitor(
                 test_state: None,
                 test_cooldown_until: None,
                 last_test_event: None,
+                test_disc_state: None,
+                test_disc_cooldown_until: None,
+                last_test_disc_event: None,
                 shared,
                 tg_tx,
                 ack_rx,
                 ui_tx,
                 ctx,
                 test_rx,
+                test_disc_rx,
             };
             let mut next_tick = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
                 engine.handle_acks(now);
                 engine.poll_test_event(now);
+                engine.poll_test_disc_event(now);
                 if now >= next_tick {
                     engine.scan_once(now);
                     next_tick = Instant::now() + SCAN_INTERVAL;
@@ -488,6 +645,62 @@ impl MonitorEngine {
                         self.test_cooldown_until = Some(now + TEST_COOLDOWN);
                     }
                 }
+                (TgKind::Disconnect, Some(hwnd)) => {
+                    // Результат доставки реального дисконнекта: ретраи только
+                    // по disconnect-полям (тревога смерти не затрагивается).
+                    let st = self.states.entry(hwnd).or_insert_with(ClientState::new);
+                    st.disconnect_awaiting = false;
+                    if res.ok {
+                        st.disconnect_retry_pending = false;
+                        st.disconnect_attempts = 0;
+                        st.disconnect_next_retry = None;
+                        st.disconnect_last_error = None;
+                        eprintln!("[DISCONNECT] delivered (hwnd 0x{:X})", hwnd);
+                    } else {
+                        st.disconnect_retry_pending = true;
+                        let attempts = st.disconnect_attempts.max(1);
+                        let secs = (3 * attempts).min(15) as u64;
+                        let err =
+                            res.error.clone().unwrap_or_else(|| "неизвестная ошибка Telegram".into());
+                        st.disconnect_next_retry = Some(now + Duration::from_secs(secs));
+                        st.disconnect_last_error = Some(err.clone());
+                        eprintln!(
+                            "[DISCONNECT] delivery failed (hwnd 0x{:X}): {err} — retry in {secs}s",
+                            hwnd
+                        );
+                    }
+                }
+                (TgKind::TestDisconnect, Some(TEST_SENTINEL)) => {
+                    // Результат доставки теста дисконнекта: логика ретраев как у
+                    // реальной тревоги. После успеха — кулдаун на
+                    // TEST_DISCONNECT_COOLDOWN.
+                    let ok = res.ok;
+                    {
+                        let Some(st) = self.test_disc_state.as_mut() else {
+                            continue;
+                        };
+                        st.disconnect_awaiting = false;
+                        if ok {
+                            st.disconnect_retry_pending = false;
+                            st.disconnect_attempts = 0;
+                            st.disconnect_next_retry = None;
+                            st.disconnect_last_error = None;
+                        } else {
+                            st.disconnect_retry_pending = true;
+                            let attempts = st.disconnect_attempts.max(1);
+                            let secs = (3 * attempts).min(15) as u64;
+                            st.disconnect_next_retry = Some(now + Duration::from_secs(secs));
+                            st.disconnect_last_error = Some(
+                                res.error
+                                    .clone()
+                                    .unwrap_or_else(|| "неизвестная ошибка Telegram".into()),
+                            );
+                        }
+                    }
+                    if ok {
+                        self.test_disc_cooldown_until = Some(now + TEST_DISCONNECT_COOLDOWN);
+                    }
+                }
                 _ => {}
             }
         }
@@ -514,6 +727,30 @@ impl MonitorEngine {
 
         while let Ok(event) = self.test_rx.try_recv() {
             self.run_test_death(event, now, false);
+        }
+    }
+
+    /// Забирает тестовые события дисконнекта из интерфейса и повторяет
+    /// неудачную доставку (тот же бэкофф, что у смерти): повтор прогоняет
+    /// конвейер заново со свежим скриншотом.
+    fn poll_test_disc_event(&mut self, now: Instant) {
+        let retry_due = self
+            .test_disc_state
+            .as_ref()
+            .map(|st| {
+                st.disconnect_retry_pending
+                    && !st.disconnect_awaiting
+                    && st.disconnect_next_retry.is_none_or(|t| now >= t)
+            })
+            .unwrap_or(false);
+        if retry_due {
+            if let Some(event) = self.last_test_disc_event.clone() {
+                self.run_test_disconnect(event, now, true);
+            }
+        }
+
+        while let Ok(event) = self.test_disc_rx.try_recv() {
+            self.run_test_disconnect(event, now, false);
         }
     }
 
@@ -722,6 +959,194 @@ impl MonitorEngine {
         self.ctx.request_repaint();
     }
 
+    /// Тестовый дисконнект через боевой конвейер: реальный скриншот центра
+    /// клиентской области (тот же кадр, что видит боевой детектор), имитация
+    /// окна «Переподключение» на копии кадра, настоящий детектор (без force),
+    /// честная проверка кулдауна и отправка через общий пайплайн. Состояние
+    /// теста отдельное от тестовой «смерти».
+    ///
+    /// `retry` — автоповтор неудачной доставки: кулдаун не перепроверяется, но
+    /// скриншот и детектор выполняются заново.
+    fn run_test_disconnect(&mut self, event: TestDisconnectEvent, now: Instant, retry: bool) {
+        // 1. Кулдаун — честная проверка (кроме автоповтора уже согласованной
+        //    отправки).
+        let mut cooldown_line = "не применялся (первый запуск)".to_string();
+        let mut cooldown_bypassed = false;
+        if !retry {
+            if let Some(st) = self.test_disc_state.as_ref() {
+                if st.disconnect_awaiting {
+                    reject_test_discord(
+                        &self.ui_tx,
+                        "Предыдущий тест ещё доставляется — дождитесь ответа Telegram.",
+                    );
+                    return;
+                }
+                if st.disconnect_retry_pending {
+                    reject_test_discord(
+                        &self.ui_tx,
+                        "Предыдущий тест не доставлен — монитор повторит отправку автоматически. Подождите.",
+                    );
+                    return;
+                }
+            }
+            if let Some(until) = self.test_disc_cooldown_until {
+                if now < until {
+                    if !event.bypass_cooldown {
+                        let left = until.saturating_duration_since(now).as_secs().max(1);
+                        reject_test_discord(
+                            &self.ui_tx,
+                            &format!(
+                                "Кулдаун: тест заблокирован ещё на {left} с (окно {} с после доставки). Чтобы обойти — включите галочку «Игнорировать кулдаун».",
+                                TEST_DISCONNECT_COOLDOWN.as_secs()
+                            ),
+                        );
+                        return;
+                    }
+                    cooldown_bypassed = true;
+                    cooldown_line = "обойдён ([TEST] cooldown bypassed)".to_string();
+                } else {
+                    cooldown_line = "соблюдён (окно после доставки истекло)".to_string();
+                }
+            }
+        }
+
+        // 2. Настройки Telegram.
+        let cfg = self
+            .shared
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        let token = cfg.token.trim().to_string();
+        let chat_id = cfg.chat_id.trim().to_string();
+        if !retry && (token.is_empty() || chat_id.is_empty()) {
+            reject_test_discord(
+                &self.ui_tx,
+                "Не заданы токен бота или Chat ID — заполните поля и нажмите тест ещё раз.",
+            );
+            return;
+        }
+
+        // 3. Реальный захват ЦЕНТРА клиентской области — того же кадра, что
+        //    видит боевой детектор дисконнекта (независимо от области HUD).
+        //    Экран только читаем: имитация ниже живёт на копии кадра.
+        let windows = win::find_l2_windows();
+        let Some(w) = windows.first() else {
+            if retry {
+                if let Some(st) = self.test_disc_state.as_mut() {
+                    st.disconnect_next_retry = Some(now + Duration::from_secs(5));
+                }
+            }
+            reject_test_discord(
+                &self.ui_tx,
+                "Окно Lineage II не найдено — тесту нужен реальный скриншот окна игры. Запустите игру и попробуйте снова.",
+            );
+            return;
+        };
+        let (cox, coy, ccw, cch) = disconnect_crop_rect(w.client_w, w.client_h);
+        let Some(crop) = win::capture_screen_region(w.origin_x + cox, w.origin_y + coy, ccw, cch)
+        else {
+            if retry {
+                if let Some(st) = self.test_disc_state.as_mut() {
+                    st.disconnect_next_retry = Some(now + Duration::from_secs(5));
+                }
+            }
+            reject_test_discord(
+                &self.ui_tx,
+                "Не удалось снять центр окна (окно вне экрана или GDI недоступен) — тест не отправлен.",
+            );
+            return;
+        };
+
+        // 4. Имитация окна «Переподключение» на копии кадра + НАСТОЯЩИЙ
+        //    детектор на изменённом кадре. Никаких force-флагов: если
+        //    детектор не распознал имитацию — честная ошибка, а не подмена.
+        let crop_frame = RawFrame {
+            width: crop.width,
+            height: crop.height,
+            bgra: crop.bgra,
+        };
+        let sim_frame = match make_simulated_disconnect_frame(&crop_frame) {
+            Ok(f) => f,
+            Err(e) => {
+                if retry {
+                    if let Some(st) = self.test_disc_state.as_mut() {
+                        st.disconnect_next_retry = Some(now + Duration::from_secs(5));
+                    }
+                }
+                reject_test_discord(&self.ui_tx, &format!("Симуляция не сработала: {e}"));
+                return;
+            }
+        };
+        if !detect_disconnect(&sim_frame.bgra, sim_frame.width, sim_frame.height) {
+            if retry {
+                if let Some(st) = self.test_disc_state.as_mut() {
+                    st.disconnect_next_retry = Some(now + Duration::from_secs(5));
+                }
+            }
+            reject_test_discord(
+                &self.ui_tx,
+                "Симуляция не сработала: детектор не распознал окно переподключения на изменённом кадре.",
+            );
+            return;
+        }
+
+        // 5. Фото — изменённый кадр центра клиента (с имитацией окна), а не весь экран.
+        let photo = Arc::new(sim_frame);
+
+        // 6. Честные данные для подписи, лога и статуса в интерфейсе.
+        let detector_line =
+            "Детектор: окно переподключения распознано на изменённом кадре (без force)".to_string();
+        let region_line = format!(
+            "Область: {}×{} @ ({}, {}) — центр клиента (60%×60%), отправлено фото этой области",
+            ccw, cch, cox, coy
+        );
+        let window_line = format!("Окно: {}×{} px, PID {}", w.client_w, w.client_h, w.pid);
+        let photo_line =
+            format!("Фото: изменённый кадр центра клиента {}×{} (имитация окна)", ccw, cch);
+
+        // 7. Лог: тест явно отличим от реальной смерти и от боевого дисконнекта.
+        eprintln!(
+            "[TEST] Disconnect simulated for window \"{}\" — detector: {}, cooldown: {}, photo: изменённый кадр центра клиента {}×{}",
+            event.window_title, detector_line, cooldown_line, ccw, cch
+        );
+        if cooldown_bypassed {
+            eprintln!("[TEST] cooldown bypassed");
+        }
+
+        // 8. Отправка через общий пайплайн (disconnect-поля состояния теста).
+        let st = self.test_disc_state.get_or_insert_with(ClientState::new);
+        let caption = telegram::msg_test_disconnect_caption(&telegram::TestDisconnectInfo {
+            detector: detector_line.clone(),
+            region: region_line.clone(),
+            window: window_line.clone(),
+            photo: photo_line,
+            cooldown: cooldown_line.clone(),
+        });
+        let sent = fire_disconnect(
+            &self.tg_tx,
+            st,
+            TgKind::TestDisconnect,
+            TEST_SENTINEL,
+            token,
+            chat_id,
+            caption,
+            Some(photo),
+            now,
+        );
+        if !sent {
+            eprintln!("[TEST] disconnect queue unavailable — retry in 5s");
+        }
+        self.last_test_disc_event = Some(event);
+        let _ = self.ui_tx.send(UiEvent::TestDisconnectFired(TestDeathNotice {
+            detector: detector_line,
+            region: region_line,
+            window: window_line,
+            photo_attached: true,
+            cooldown: cooldown_line,
+        }));
+        self.ctx.request_repaint();
+    }
+
     fn scan_once(&mut self, now: Instant) {
         let windows = win::find_l2_windows();
         let cfg = self
@@ -732,11 +1157,95 @@ impl MonitorEngine {
         let (scan_region, legacy_region) = (cfg.scan_region, cfg.hp_region);
 
         let mut detected: Vec<(L2Window, HudDetection)> = Vec::new();
+        let enable_disc = cfg.enable_disconnect_detection;
         for w in &windows {
             let scan = scan_window(w, scan_region.as_ref(), legacy_region);
             if let Some(d) = scan.detected {
                 if scan.on_top {
                     detected.push((w.clone(), d));
+                }
+            }
+            // Детектор дисконнекта (окно «Переподключение») — ОТДЕЛЬНЫЙ захват
+            // центра клиентской области (60%×60%), НЕ зависящий от ручной
+            // области HUD: диалог появляется по центру окна, а маленькая
+            // область в углу его не видит. Состояние отдельно от тревоги
+            // смерти (disconnect_* поля ClientState), свой кулдаун и сброс взвода.
+            if enable_disc {
+                let (cox, coy, ccw, cch) = disconnect_crop_rect(w.client_w, w.client_h);
+                // Диалог рисуется самой игрой в центре клиента: если это окно
+                // не верхнее в этой точке (игра свёрнута или перекрыта),
+                // захват пропускаем — чужие пиксели детектору не отдаём.
+                let on_top_center = win::is_l2_on_top_at(
+                    w.hwnd,
+                    w.origin_x + cox + ccw / 2,
+                    w.origin_y + coy + cch / 2,
+                );
+                let img = if on_top_center {
+                    win::capture_screen_region(w.origin_x + cox, w.origin_y + coy, ccw, cch)
+                } else {
+                    None
+                };
+                let seen = img
+                    .as_ref()
+                    .is_some_and(|i| detect_disconnect(&i.bgra, i.width, i.height));
+                let st = self.states.entry(w.hwnd).or_insert_with(ClientState::new);
+                if seen {
+                    st.disconnect_missing = 0;
+                    let retry_due = st.disconnect_retry_pending
+                        && st.disconnect_next_retry.is_none_or(|t| now >= t);
+                    if !st.disconnect_awaiting && (st.disconnect_armed || retry_due) {
+                        let token = cfg.token.trim().to_string();
+                        let chat_id = cfg.chat_id.trim().to_string();
+                        if token.is_empty() || chat_id.is_empty() {
+                            // Настройки ещё не введены: не «сжигаем» взвод.
+                            st.disconnect_armed = false;
+                            st.disconnect_retry_pending = true;
+                            st.disconnect_next_retry = Some(now + Duration::from_secs(5));
+                            st.disconnect_last_error = Some(
+                                "Не заданы токен бота или Chat ID — уведомление не отправлено"
+                                    .into(),
+                            );
+                        } else if let Some(img) = img {
+                            let text = telegram::msg_disconnect(&telegram::DisconnectInfo {
+                                window: format!(
+                                    "Окно: {}×{} px, PID {}",
+                                    w.client_w, w.client_h, w.pid
+                                ),
+                                region: format!(
+                                    "Область: {}×{} px (центр клиента 60%×60%)",
+                                    ccw, cch
+                                ),
+                                photo: "Фото: кадр центра клиента с окном переподключения приложен".to_string(),
+                            });
+                            let photo = Arc::new(RawFrame {
+                                width: img.width,
+                                height: img.height,
+                                bgra: img.bgra,
+                            });
+                            fire_disconnect(
+                                &self.tg_tx,
+                                st,
+                                TgKind::Disconnect,
+                                w.hwnd,
+                                token,
+                                chat_id,
+                                text,
+                                Some(photo),
+                                now,
+                            );
+                        }
+                    }
+                } else {
+                    // Окно перекрыто/свёрнуто, захват не удался или диалог
+                    // исчез: через DISCONNECT_REARM_SCANS сканов взводим
+                    // триггер, чтобы следующее появление снова вызвало
+                    // уведомление.
+                    st.disconnect_missing = st.disconnect_missing.saturating_add(1);
+                    if st.disconnect_missing >= DISCONNECT_REARM_SCANS
+                        && !st.disconnect_awaiting
+                    {
+                        st.rearm_disconnect();
+                    }
                 }
             }
         }

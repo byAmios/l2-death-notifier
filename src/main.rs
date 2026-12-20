@@ -11,7 +11,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex};
 
 use l2_death_notifier::app::L2NotifierApp;
-use l2_death_notifier::monitor::{self, MonitorConfig, MonitorStatus, TestDeathEvent, UiEvent};
+use l2_death_notifier::monitor::{
+    self, MonitorConfig, MonitorStatus, TestDeathEvent, TestDisconnectEvent, UiEvent,
+};
 use l2_death_notifier::telegram::{self, TelegramRequest, TelegramResult};
 use l2_death_notifier::tray;
 use l2_death_notifier::{config, win};
@@ -30,6 +32,7 @@ fn main() {
         chat_id: startup.chat_id.clone(),
         scan_region: startup.scan_region.clone(),
         hp_region: startup.hp_region,
+        enable_disconnect_detection: startup.enable_disconnect_detection,
     }));
 
     let (tg_tx, tg_rx) = mpsc::channel::<TelegramRequest>();
@@ -37,6 +40,8 @@ fn main() {
     let (ack_tx, ack_rx) = mpsc::channel::<TelegramResult>();
     // Тестовые события «смерти»: кнопка UI → фоновый монитор (пайплайн как у реальной тревоги).
     let (test_tx, test_rx) = mpsc::channel::<TestDeathEvent>();
+    // Тестовые события «дисконнекта»: кнопка UI → фоновый монитор.
+    let (test_disc_tx, test_disc_rx) = mpsc::channel::<TestDisconnectEvent>();
     let stop = Arc::new(AtomicBool::new(false));
     let exit_requested = Arc::new(AtomicBool::new(false));
     let tg_tx_app = tg_tx.clone();
@@ -82,6 +87,7 @@ fn main() {
                 ctx.clone(),
                 stop.clone(),
                 test_rx,
+                test_disc_rx,
             ) {
                 Ok(handle) => handle,
                 Err(err) => {
@@ -112,6 +118,7 @@ fn main() {
                 shared,
                 tg_tx_app,
                 test_tx,
+                test_disc_tx,
                 ui_rx,
                 stop,
                 tray,

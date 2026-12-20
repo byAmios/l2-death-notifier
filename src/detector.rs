@@ -1190,6 +1190,270 @@ pub fn simulate_death_hp_zero(
     Ok(det2)
 }
 
+/// Непрерывные отрезки, где `pred` истинна: `(x0, x1)` включительно.
+fn color_runs(counts: &[usize], pred: impl Fn(&usize) -> bool) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut start: Option<usize> = None;
+    for (x, c) in counts.iter().enumerate() {
+        if pred(c) {
+            if start.is_none() {
+                start = Some(x);
+            }
+        } else if let Some(s) = start.take() {
+            runs.push((s, x - 1));
+        }
+    }
+    if let Some(s) = start {
+        runs.push((s, counts.len() - 1));
+    }
+    runs
+}
+
+/// Тёмный фон диалога «Переподключение»: полосы под рядом кнопок (дно диалога)
+/// и над ним (тело диалога) в x-диапазоне кнопок преимущественно тёмные.
+/// Отсекает ложные срабатывания на ярком игровом фоне.
+fn dialog_background_dark(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+) -> bool {
+    if x1 <= x0 {
+        return false;
+    }
+    let x1 = x1.min(width.saturating_sub(1));
+    let strip = |ya: usize, yb: usize| -> f32 {
+        let ya = ya.min(height);
+        let yb = yb.min(height);
+        if yb <= ya {
+            return 0.0;
+        }
+        let mut dark = 0usize;
+        let mut total = 0usize;
+        for y in ya..yb {
+            for x in x0..=x1 {
+                let i = (y * width + x) * 4;
+                let (r, g, b) = (data[i + 2] as i32, data[i + 1] as i32, data[i] as i32);
+                total += 1;
+                if r.max(g).max(b) <= 75 {
+                    dark += 1;
+                }
+            }
+        }
+        if total == 0 {
+            0.0
+        } else {
+            dark as f32 / total as f32
+        }
+    };
+    let below = strip(y1 + 1, y1 + 1 + 14);
+    let above = strip(y0.saturating_sub(14), y0);
+    below >= 0.5 && above >= 0.3
+}
+
+/// Светлый текст на кнопке: доля пикселей с яркостью (r+g+b)/3 >= 140 внутри
+/// прямоугольника кнопки хотя бы 2%. На однотонной кнопке надписи нет — отбраковка.
+fn button_has_text(data: &[u8], width: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> bool {
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let x1 = x1.min(width.saturating_sub(1));
+    let mut bright = 0usize;
+    let mut total = 0usize;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let i = (y * width + x) * 4;
+            let (r, g, b) = (data[i + 2] as i32, data[i + 1] as i32, data[i] as i32);
+            total += 1;
+            if (r + g + b) / 3 >= 140 {
+                bright += 1;
+            }
+        }
+    }
+    total > 0 && (bright as f32 / total as f32) >= 0.02
+}
+
+/// Детектор окна «Переподключение» Lineage II (дисконнект).
+///
+/// Ищет узнаваемую раскладку диалога: тёмный фон, две кнопки в одну строку —
+/// зелёная «Переподключение» слева и тёмно-красная «Выход» справа, светлый
+/// текст на кнопках, тёмный фон диалога вокруг. Детектор чисто цветовой и
+/// геометрический: не зависит от разрешения/DPI (относительные размеры и
+/// взаимное расположение), работает без внешних шаблонов и OCR. Пороги
+/// выставлены с запасом под тусклые реальные цвета L2 (оливково-зелёная
+/// кнопка, бордовая «Выход») — не теряем тусклые кнопки.
+///
+/// Ложные срабатывания отсекаются: полоски HUD — вертикальный стек (красная HP
+/// над зелёной VP, в одной строке их нет), а диалог отличается тёмным фоном.
+/// Возвращает `true`, если окно переподключения распознано.
+pub fn detect_disconnect(data: &[u8], width: usize, height: usize) -> bool {
+    if width < 160 || height < 80 || data.len() < width * height * 4 {
+        return false;
+    }
+    // Пороги с запасом под тусклые реальные цвета L2: оливково-зелёная кнопка
+    // «Переподключение» и бордовая «Выход» могут быть темнее и менее насыщенными,
+    // чем идеальные — мягкие границы (g 45..190, r 60..210) и малые различия
+    // (g ≥ r+5, r ≥ g+18) не дают пропустить тусклые кнопки.
+    let green_btn = |r: i32, g: i32, b: i32| g >= 45 && g <= 190 && g >= r + 5 && g >= b + 12;
+    let red_btn = |r: i32, g: i32, b: i32| r >= 60 && r <= 210 && r - g >= 18 && r - b >= 18;
+
+    // 1. Построчные счётчики зелёных и красных пикселей.
+    let mut row_green = vec![0usize; height];
+    let mut row_red = vec![0usize; height];
+    for y in 0..height {
+        let row_start = y * width * 4;
+        let row = &data[row_start..row_start + width * 4];
+        for x in 0..width {
+            let i = x * 4;
+            let (r, g, b) = (row[i + 2] as i32, row[i + 1] as i32, row[i] as i32);
+            if green_btn(r, g, b) {
+                row_green[y] += 1;
+            }
+            if red_btn(r, g, b) {
+                row_red[y] += 1;
+            }
+        }
+    }
+
+    // 2. Полосы строк, где в одной строке есть и зелёная, и красная кнопка.
+    let min_green = 15usize;
+    let min_red = 10usize;
+    let mut bands: Vec<(usize, usize)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for y in 0..height {
+        let both = row_green[y] >= min_green && row_red[y] >= min_red;
+        if both {
+            if start.is_none() {
+                start = Some(y);
+            }
+        } else if let Some(s) = start.take() {
+            bands.push((s, y - 1));
+        }
+    }
+    if let Some(s) = start {
+        bands.push((s, height - 1));
+    }
+
+    // 3. Для каждой полосы: зелёный отрезок слева + красный справа в одну строку.
+    for (y0, y1) in bands {
+        let band_h = y1 - y0 + 1;
+        if band_h < 6 || band_h > 50 {
+            continue;
+        }
+        let mut col_green = vec![0usize; width];
+        let mut col_red = vec![0usize; width];
+        for y in y0..=y1 {
+            let row_start = y * width * 4;
+            let row = &data[row_start..row_start + width * 4];
+            for x in 0..width {
+                let i = x * 4;
+                let (r, g, b) = (row[i + 2] as i32, row[i + 1] as i32, row[i] as i32);
+                if green_btn(r, g, b) {
+                    col_green[x] += 1;
+                }
+                if red_btn(r, g, b) {
+                    col_red[x] += 1;
+                }
+            }
+        }
+        let need = (band_h / 3).max(2);
+        let g_runs = color_runs(&col_green, |c| *c >= need);
+        let r_runs = color_runs(&col_red, |c| *c >= need);
+        for &(gx0, gx1) in &g_runs {
+            let gw = gx1 - gx0 + 1;
+            if gw < 30 || gw > 400 || (gw as f32 / band_h as f32) < 2.0 {
+                continue;
+            }
+            for &(rx0, rx1) in &r_runs {
+                let rw = rx1 - rx0 + 1;
+                if rw < 30 || rw > 400 || (rw as f32 / band_h as f32) < 2.0 {
+                    continue;
+                }
+                if rx0 <= gx1 || rx0 - gx1 - 1 > 20 {
+                    continue;
+                }
+                if dialog_background_dark(data, width, height, gx0, rx1, y0, y1)
+                    && button_has_text(data, width, gx0, gx1, y0, y1)
+                    && button_has_text(data, width, rx0, rx1, y0, y1)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Рисует на копии кадра имитацию окна «Переподключение» — для кнопки
+/// «Тест дисконнекта». Реальный экран и окно игры не трогаются: работа идёт
+/// на переданном буфере (копии кадра области сканирования).
+///
+/// Цвета — реалистичные тусклые цвета L2 (оливково-зелёная «Переподключение»,
+/// бордовая «Выход»), чуть в стороне от порогов `detect_disconnect`: тест
+/// проверяет запас по допуску, а не идеальное совпадение. Геометрия совпадает
+/// с раскладкой диалога (тёмный диалог, две кнопки в одну строку, светлый
+/// текст), поэтому детектор распознаёт имитацию сам — без force-флага.
+pub fn simulate_disconnect_dialog(
+    data: &mut [u8],
+    width: usize,
+    height: usize,
+) -> Result<(), String> {
+    if width < 200 || height < 120 || data.len() < width * height * 4 {
+        return Err("кадр центра клиента слишком мал для имитации окна переподключения".into());
+    }
+    let mut put = |x: usize, y: usize, r: i32, g: i32, b: i32| {
+        if x < width && y < height {
+            let i = (y * width + x) * 4;
+            data[i] = b.clamp(0, 255) as u8;
+            data[i + 1] = g.clamp(0, 255) as u8;
+            data[i + 2] = r.clamp(0, 255) as u8;
+            data[i + 3] = 255;
+        }
+    };
+    let mut fill = |x0: usize, y0: usize, w: usize, h: usize, r: i32, g: i32, b: i32| {
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                put(x, y, r, g, b);
+            }
+        }
+    };
+
+    // Тёмный диалог по центру кадра.
+    let dw = (width * 70 / 100).clamp(160, width - 8);
+    let dh = (height * 62 / 100).clamp(90, height - 8);
+    let dx = (width - dw) / 2;
+    let dy = (height - dh) / 2;
+    fill(dx, dy, dw, dh, 30, 32, 38);
+
+    // Кнопки внизу диалога, в одну строку: оливково-зелёная слева, бордовая справа.
+    let btn_h = (dh / 6).clamp(16, 30);
+    let margin = (dw / 14).clamp(8, 24);
+    let gap = margin.min(18);
+    let btn_w = ((dw - 2 * margin - gap) / 2).max(30);
+    let bottom = (dh / 8).clamp(10, 18); // тёмное дно диалога под кнопками
+    let by = dy + dh - btn_h - bottom;
+
+    fill(dx + margin, by, btn_w, btn_h, 94, 108, 60); // «Переподключение» — тусклый оливковый
+    fill(dx + margin + btn_w + gap, by, btn_w, btn_h, 122, 58, 55); // «Выход» — бордовый
+
+    // Светлый текст на кнопках (надписи) и строка текста диалога сверху.
+    let text_w = (btn_w * 3 / 5).max(10);
+    for bx in [dx + margin, dx + margin + btn_w + gap] {
+        let ty = by + btn_h / 2 - 2;
+        fill(bx + (btn_w - text_w) / 2, ty, text_w, 2, 205, 205, 205);
+        fill(bx + (btn_w - text_w) / 2, ty + 4, text_w, 2, 205, 205, 205);
+    }
+    // Строка текста диалога над кнопками (редкая, чтобы фон сверху оставался тёмным).
+    let line_w = (dw * 2 / 3).max(20);
+    let ly = dy + (dh / 6).max(8);
+    fill(dx + (dw - line_w) / 2, ly, line_w, 2, 180, 180, 185);
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,6 +1665,115 @@ mod tests {
             det.hp_percent < 15.0,
             "после симуляции детектор должен видеть смерть: {:.2}%",
             det.hp_percent
+        );
+    }
+
+    #[test]
+    fn simulated_disconnect_dialog_is_detected() {
+        // Кадр области сканирования (как при кнопке «Тест дисконнекта»):
+        // имитация окна переподключения должна распознаваться детектором сама.
+        let (w, h) = (400usize, 200usize);
+        let mut data = dark_background(w, h);
+        simulate_disconnect_dialog(&mut data, w, h).expect("имитация должна рисоваться");
+        assert!(
+            detect_disconnect(&data, w, h),
+            "детектор должен распознать имитацию окна переподключения"
+        );
+    }
+
+    #[test]
+    fn plain_frame_has_no_disconnect() {
+        let (w, h) = (400usize, 200usize);
+        let data = dark_background(w, h);
+        assert!(!detect_disconnect(&data, w, h));
+    }
+
+    #[test]
+    fn stacked_hud_bars_are_not_disconnect() {
+        // Вертикальный стек полосок (как HUD): зелёная VP над красной HP — это
+        // не две кнопки в одну строку, дисконнект распознаваться не должен.
+        let (w, h) = (400usize, 200usize);
+        let mut data = dark_background(w, h);
+        for x in 40..240 {
+            for y in 40..56 {
+                put_px(&mut data, w, h, x, y, 58, 138, 58);
+            }
+            for y in 70..86 {
+                put_px(&mut data, w, h, x, y, 120, 40, 35);
+            }
+        }
+        assert!(
+            !detect_disconnect(&data, w, h),
+            "вертикальный стек полосок не должен считаться дисконнектом"
+        );
+    }
+
+    #[test]
+    fn buttons_without_dark_background_are_not_disconnect() {
+        // Кнопки в одну строку, но на ярком фоне: тёмный фон диалога отсутствует.
+        let (w, h) = (400usize, 200usize);
+        let mut data = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                data[i] = 150; // B
+                data[i + 1] = 160; // G
+                data[i + 2] = 170; // R — яркий фон
+                data[i + 3] = 255;
+            }
+        }
+        for x in 40..160 {
+            for y in 90..110 {
+                put_px(&mut data, w, h, x, y, 58, 138, 58);
+            }
+        }
+        for x in 180..300 {
+            for y in 90..110 {
+                put_px(&mut data, w, h, x, y, 120, 40, 35);
+            }
+        }
+        for x in 60..140 {
+            put_px(&mut data, w, h, x, 99, 205, 205, 205);
+            put_px(&mut data, w, h, x, 100, 205, 205, 205);
+        }
+        for x in 200..280 {
+            put_px(&mut data, w, h, x, 99, 205, 205, 205);
+            put_px(&mut data, w, h, x, 100, 205, 205, 205);
+        }
+        assert!(
+            !detect_disconnect(&data, w, h),
+            "яркий фон не должен считаться тёмным диалогом"
+        );
+    }
+
+    #[test]
+    fn dull_realistic_l2_buttons_are_detected() {
+        // Реалистичные тусклые цвета L2: оливково-зелёная «Переподключение» и
+        // бордовая «Выход» — чуть в стороне от порогов детектора (не идеальные
+        // (0,200,0)/(200,0,0)). Тест проверяет запас по допуску порогов.
+        let (w, h) = (400usize, 200usize);
+        let mut data = dark_background(w, h);
+        for x in 40..160 {
+            for y in 90..110 {
+                put_px(&mut data, w, h, x, y, 94, 108, 60); // оливково-зелёная
+            }
+        }
+        for x in 180..300 {
+            for y in 90..110 {
+                put_px(&mut data, w, h, x, y, 122, 58, 55); // бордовая
+            }
+        }
+        for x in 60..140 {
+            put_px(&mut data, w, h, x, 99, 205, 205, 205);
+            put_px(&mut data, w, h, x, 100, 205, 205, 205);
+        }
+        for x in 200..280 {
+            put_px(&mut data, w, h, x, 99, 205, 205, 205);
+            put_px(&mut data, w, h, x, 100, 205, 205, 205);
+        }
+        assert!(
+            detect_disconnect(&data, w, h),
+            "детектор должен ловить реалистичные тусклые цвета кнопок L2"
         );
     }
 
