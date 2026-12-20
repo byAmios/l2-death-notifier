@@ -63,9 +63,10 @@ use std::time::Duration;
 const OCR_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Шаблоны строк чата L2 о смерти (проверка без учёта регистра).
-const KILLER_PATTERNS: [&str; 5] = [
+const KILLER_PATTERNS: [&str; 6] = [
     "you have been slain by ",
     "вы погибли от ",
+    "вы проиграли персонажу ",
     "slain by ",
     "killed by ",
     "убит ",
@@ -491,7 +492,11 @@ try {
             Write-Diag ("diag bad-status task=$($task.Status)")
             exit 4
         }
-        $txtOut = $task.Result.Text
+        # Строки OcrResult.Lines идут сверху вниз (хронология чата L2: нижняя
+        # строка — последняя). Склеиваем ИХ по порядку через "\n", а не берём
+        # OcrResult.Text: так границы строк и порядок гарантированно сохраняются.
+        $txtLines = @($task.Result.Lines | ForEach-Object { $_.Text })
+        $txtOut = $txtLines -join "`n"
         $sb.Dispose()
         Write-Diag ("diag engine=$label status=1(Completed) lang=$($engine.RecognizerLanguage.LanguageTag) text-len=$($txtOut.Length)")
         return $txtOut
@@ -1418,10 +1423,21 @@ fn is_service_word(core: &str) -> bool {
     false
 }
 
-/// Фраза «получает от цели» с homoglyph fold и нечётким сравнением: токены
-/// сравниваются по одному (ник возвращается в исходном написании).
-fn parse_damage_phrase(text: &str) -> Option<String> {
+/// Одна строка урона чата L2 в хронологическом порядке (сверху вниз):
+/// «<Victim> получает от цели <Attacker> <число> ед. урона».
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DamageLine {
+    victim: Option<String>,
+    attacker: String,
+}
+
+/// Все строки урона вида «<Victim> получает от цели <Attacker> …» в порядке
+/// строк OCR (сверху вниз) с homoglyph fold и нечётким сравнением служебной
+/// фразы (покрывает «nonyqaeT OT qenTv»). Ники возвращаются в исходном
+/// написании.
+fn parse_damage_lines(text: &str) -> Vec<DamageLine> {
     const PHRASE: [&str; 3] = ["получает", "от", "цели"];
+    let mut out = Vec::new();
     for line in text.lines() {
         let toks: Vec<&str> = line.split_whitespace().collect();
         if toks.len() < 4 {
@@ -1431,30 +1447,108 @@ fn parse_damage_phrase(text: &str) -> Option<String> {
             let f0 = fold_word(toks[i]);
             let f1 = fold_word(toks[i + 1]);
             let f2 = fold_word(toks[i + 2]);
-            if word_close(&f0, PHRASE[0])
+            if !(word_close(&f0, PHRASE[0])
                 && word_close(&f1, PHRASE[1])
-                && word_close(&f2, PHRASE[2])
+                && word_close(&f2, PHRASE[2]))
             {
-                for tok in toks.iter().skip(i + 3) {
-                    let core = strip_token_punct(tok);
-                    if core.is_empty() {
-                        continue;
-                    }
-                    if is_damage_number(core) || is_number_token(core) {
-                        break;
-                    }
-                    if is_service_word(core) {
-                        continue;
-                    }
-                    if let Some(name) = first_token_name(core) {
-                        return Some(name);
-                    }
+                continue;
+            }
+            // Жертва — ближайший осмысленный токен перед «получает».
+            let victim = toks[..i].iter().rev().find_map(|tok| {
+                let core = strip_token_punct(tok);
+                if core.is_empty()
+                    || is_number_token(core)
+                    || is_damage_number(core)
+                    || is_service_word(core)
+                    || !core.chars().any(|c| c.is_alphabetic())
+                {
+                    return None;
+                }
+                let name = clean_name(core);
+                (name.chars().count() >= 2).then_some(name)
+            });
+            // Атакующий — первый ник после «от цели» до числа урона.
+            let mut attacker: Option<String> = None;
+            for tok in toks.iter().skip(i + 3) {
+                let core = strip_token_punct(tok);
+                if core.is_empty() {
+                    continue;
+                }
+                if is_damage_number(core) || is_number_token(core) {
                     break;
                 }
+                if is_service_word(core) || is_damage_marker(core) {
+                    continue;
+                }
+                if let Some(name) = first_token_name(core) {
+                    attacker = Some(name);
+                }
+                break;
             }
+            if let Some(attacker) = attacker {
+                out.push(DamageLine { victim, attacker });
+            }
+            break;
         }
     }
-    None
+    out
+}
+
+/// Ключ сравнения ников: без регистра/пунктуации/подчёркиваний, с homoglyph
+/// fold (латинские двойники → кириллица), чтобы один и тот же ник в строках
+/// урона и плашке считался одним именем даже при OCR-разнобое регистра.
+fn name_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(fold_char)
+        .collect()
+}
+
+fn names_equal(a: &str, b: &str) -> bool {
+    let ka = name_key(a);
+    !ka.is_empty() && ka == name_key(b)
+}
+
+/// Выбирает убийцу по строкам урона (сверху вниз, последняя = нижняя).
+///
+/// 1. Последний удар в чате — нижняя строка урона; её жертва и есть игрок
+///    (если нижняя строка — самоурон, жертва всё равно игрок). Идём СНИЗУ
+///    ВВЕРХ до ближайшей строки, где жертва — игрок, а атакующий — другой ник
+///    (self-damage пропускаем). Ник убийцы берётся из низа после «от цели».
+/// 2. Если строк с распознанной жертвой нет (шум/числа) — атакующий нижней
+///    строки урона.
+/// 3. `hint` (плашка «Вы проиграли персонажу X» / «Вы погибли от X») —
+///    подтверждение и последний резерв, если по строкам урона убийца не найден.
+fn killer_from_damage_lines(lines: &[DamageLine], hint: Option<&str>) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    // Жертва самой нижней строки урона — мёртвый игрок (хронология чата L2:
+    // сверху вниз; последняя строка — последний удар по игроку).
+    let player_key = lines
+        .iter()
+        .rev()
+        .find_map(|l| l.victim.as_ref().map(|v| name_key(v)).filter(|k| !k.is_empty()));
+    if let Some(pk) = player_key {
+        for l in lines.iter().rev() {
+            let Some(v) = &l.victim else { continue };
+            if name_key(v) != pk {
+                continue; // жертва — враг, игнорируем (игрок сам бил врага)
+            }
+            if names_equal(v, &l.attacker) {
+                continue; // self-damage/отражение — идём выше
+            }
+            return Some(l.attacker.clone());
+        }
+        // У игрока только self-damage — убийца по строкам не определён.
+        return hint.map(str::to_string);
+    }
+    // Жертвы не распознаны (числа/шум) — атакующий нижней строки урона.
+    lines
+        .iter()
+        .rev()
+        .find_map(|l| l.victim.is_none().then(|| l.attacker.clone()))
+        .or_else(|| hint.map(str::to_string))
 }
 
 /// Строки смерти L2 («You have been slain by …», «Вы погибли от …» и т.п.).
@@ -1464,6 +1558,9 @@ fn parse_kill_patterns(text: &str) -> Option<String> {
         if let Some(pos) = lower.find(pat) {
             let rest = text.get(pos + pat.len()..)?;
             let line = rest.lines().next().unwrap_or("");
+            // Плашка «Вы проиграли персонажу X и теряете N ед. жизни!»:
+            // имя убийцы — до « и теряете».
+            let line = line.split(" и теряете").next().unwrap_or(line);
             let name = clean_name(line);
             if name.chars().count() >= 2 {
                 return Some(name);
@@ -1523,15 +1620,20 @@ fn parse_damage_structural(text: &str) -> Option<String> {
 }
 
 /// Имя убийцы из распознанного текста ОДНОГО движка (None — не найден).
-/// Порядок: очистка мусора → фраза «получает от цели» (fold/нечётко) →
-/// строки смерти («slain by»/«погибли от») → структурный fallback по числу
-/// урона.
+/// Порядок: очистка мусора → строки урона «<Victim> получает от цели
+/// <Attacker> …» (берётся нижняя строка, где жертва — игрок, а атакующий —
+/// другой ник; плашка/строка смерти служит подтверждением) → строки смерти
+/// («slain by»/«погибли от»/«проиграли персонажу») → структурный fallback по
+/// числу урона. Строки урона, если они распознаны, приоритетнее и не
+/// подменяются structural-разбором (self-damage не должен стать «убийцей»).
 pub fn parse_killer(text: &str) -> Option<String> {
     let cleaned = clean_ocr_text(text);
-    if let Some(name) = parse_damage_phrase(&cleaned) {
-        return Some(name);
+    let hinted = parse_kill_patterns(&cleaned);
+    let damage_lines = parse_damage_lines(&cleaned);
+    if !damage_lines.is_empty() {
+        return killer_from_damage_lines(&damage_lines, hinted.as_deref()).or(hinted);
     }
-    if let Some(name) = parse_kill_patterns(&cleaned) {
+    if let Some(name) = hinted {
         return Some(name);
     }
     parse_damage_structural(&cleaned)
@@ -1708,6 +1810,44 @@ mod tests {
             parse_killer("375 получает от цели 1,354,945 ед. урона."),
             None
         );
+    }
+
+    #[test]
+    fn parse_killer_uses_bottom_damage_line_against_player() {
+        // Хронология чата L2: строки сверху вниз, нижняя — последний удар.
+        // Сначала игрок gavgrav_27 бил врага (жертва — враг), затем погиб от
+        // него. Убийца — атакующий НИЖНЕЙ строки, а не сам игрок.
+        let chat = "PaaRizTpaBmaя_45 получает от цели gavgrav_27 50000 ед. урона.\n\
+                    gavgrav_27 получает от цели PaaRizTpaBmaя_45 1,480,960 ед. урона.\n\
+                    gavgrav_27 получает от цели PaaRizTpaBmaя_45 -2,147,483,648 ед. урона.";
+        assert_eq!(parse_killer(chat).as_deref(), Some("PaaRizTpaBmaя_45"));
+        assert_ne!(parse_killer(chat).as_deref(), Some("gavgrav_27"));
+        // Плашка «Вы проиграли персонажу …» подтверждает того же убийцу.
+        let with_banner = format!(
+            "Вы проиграли персонажу PaaRizTpaBmaя_45 и теряете 1 ед. жизни!\n{chat}"
+        );
+        assert_eq!(
+            parse_killer(&with_banner).as_deref(),
+            Some("PaaRizTpaBmaя_45")
+        );
+        // OCR-искажения служебной фразы («nonyqaeT OT qenTv»): порядок строк
+        // и выбор нижней строки сохраняются.
+        let ocr = "PaaRizTpaBmaя_45 nonyqaeT OT qenTv gavgrav_27 50,000 ea. YPHA.\n\
+                   gavgrav_27 nonyqaeT OT qenTv PaaRizTpaBmaя_45 -2,147,483,648 ea. YPHA.";
+        assert_eq!(parse_killer(ocr).as_deref(), Some("PaaRizTpaBmaя_45"));
+    }
+
+    #[test]
+    fn parse_killer_skips_bottom_self_damage_and_goes_up() {
+        // Нижняя строка — самоурон игрока; идём вверх до ближайшей строки,
+        // где жертва — игрок gavgrav_27, а атакующий — другой ник.
+        let chat = "PaaRizTpaBmaя_45 получает от цели gavgrav_27 50000 ед. урона.\n\
+                    gavgrav_27 получает от цели PaaRizTpaBmaя_45 1,480,960 ед. урона.\n\
+                    gavgrav_27 получает от цели gavgrav_27 500 ед. урона.";
+        assert_eq!(parse_killer(chat).as_deref(), Some("PaaRizTpaBmaя_45"));
+        // Если выше тоже только самоурон — убийца не определён (не сам игрок).
+        let self_only = "gavgrav_27 получает от цели gavgrav_27 500 ед. урона.";
+        assert_eq!(parse_killer(self_only), None);
     }
 
     #[test]
