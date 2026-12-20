@@ -4,11 +4,14 @@
 //! Движок: дочерний PowerShell с WinRT-проекцией Windows PowerShell 5.1
 //! (Windows.Storage.Streams → BitmapDecoder → OcrEngine.RecognizeAsync).
 //! Кадр чата ПРЕДОБРАБАТЫВАЕТСЯ ЦЕЛИКОМ в Rust ([`preprocess_bgra`] +
-//! [`upscale_and_pad`]): grayscale, авто-инверсия (тёмный фон -> светлый,
-//! текст тёмный), растяжка контраста, alpha=255 каждому пикселю, апскейл
-//! мелкого текста в 2-3 раза (пропорции сохраняются, лимит ~2600 px) и белое
-//! поле (padding 16 px). Это быстро (единицы мс); посимвольный цикл в
-//! PowerShell давал ~5 с на кроп ~1 млн px и ловил таймаут 6 с. Готовый BMP
+//! [`upscale_and_pad`]): grayscale по B,G,R (alpha не учитывается, на выходе
+//! alpha=255), авто-инверсия по медиане (тёмный фон -> светлый, текст
+//! тёмный), растяжка контраста по перцентилям p0.1..медиана на 0..255,
+//! апскейл мелкого текста в 2-3 раза (пропорции сохраняются, лимит ~2600 px)
+//! и белое поле (padding 16 px). Если после предобработки не-белых пикселей
+//! <1% — кадр в OCR не отдаётся, возвращается ошибка «Предобработка стёрла
+//! текст». Это быстро (единицы мс); посимвольный цикл в PowerShell давал ~5 с
+//! на кроп ~1 млн px и ловил таймаут 6 с. Готовый BMP
 //! пишется во временный файл, PowerShell-скрипт запускается через `-File`
 //! (не `-Command`: встроенные кавычки ломались при разборе аргументов),
 //! WinRT-декодер (WIC) читает BMP напрямую → OcrEngine.RecognizeAsync →
@@ -102,93 +105,143 @@ pub fn write_bmp(path: &Path, bgra: &[u8], w: usize, h: usize) -> Result<(), Str
     std::fs::write(path, out).map_err(|e| format!("запись BMP чата: {e}"))
 }
 
-/// Предобработка кадра ПЕРЕД Windows OCR: grayscale + авто-инверсия (тёмный
-/// фон -> светлый, текст тёмный) + растяжка контраста вокруг 128.
+/// Предобработка кадра ПЕРЕД Windows OCR: grayscale (по B,G,R; alpha не
+/// учитывается) → авто-инверсия (тёмный фон -> светлый, текст тёмный) →
+/// растяжка контраста по перцентилям (p1..медиана) на весь диапазон 0..255.
 ///
 /// Делается в Rust, а не в PowerShell: посимвольный цикл на кропе ~1 млн px
-/// в PS 5.1 занимал ~5 с и ловил таймаут 6 с (замер на 900×300 -> 1832×632).
-/// В Rust тот же объём — единицы миллисекунд. Жёсткая бинаризация порогом
-/// замерами ВРЕДИЛА распознаванию мелкого текста (терлись сглаженные края
-/// букв), поэтому основной режим — плавная растяжка контраста; жёсткий порог
-/// применяется только как спасение, если кадр вырожден (нет чёрных или белых
-/// пикселей).
+/// в PS 5.1 занимал ~5 с и ловил таймаут 6 с. В Rust тот же объём — единицы
+/// миллисекунд.
 ///
-/// Возвращает [`Prep`] (BGRA, флаги/статистика для diag-строки). Инверсия
-/// включается, когда средняя яркость кадра < 128 (тёмный полупрозрачный фон
-/// L2-чата). Alpha каждого пикселя принудительно 255.
+/// Почему перцентили, а не фиксированный порог/бинаризация: замеры показали,
+/// что жёсткий порог теряет сглаженные края мелких букв, а фиксированная
+/// растяжка вокруг 128 + «аварийный» порог по среднему исходного кадра
+/// схлопывали тёмный фон L2-чата в сплошной белый (текст стирался). Здесь
+/// гистограмма: медиана — это фон (его в кадре чата большинство), p1 —
+/// самые тёмные пиксели текста. Фон (медиана) отображается в 255, текст
+/// (p1) — в 0, промежуточные (сглаживание букв) линейно между ними.
+///
+/// Возвращает [`Prep`] (BGRA, alpha=255, статистика для diag-строки и
+/// валидации: доля тёмных пикселей должна быть ≥1%, иначе текст стёрт).
 struct Prep {
     pixels: Vec<u8>,
     invert: bool,
-    mean: i32,
-    white: usize,
-    black: usize,
+    dark_pct: f64,
+    nonwhite_pct: f64,
+    stats: String,
 }
 
 fn preprocess_bgra(bgra: &[u8], w: usize, h: usize) -> Prep {
     let n = w.saturating_mul(h);
-    // Средняя яркость (люминанс Rec.601) для решения об инверсии.
-    let mut sum = 0.0f64;
+    let n = if n == 0 { 1 } else { n };
+    // 1) Grayscale по B,G,R — 4-й байт (alpha=0 в GDI-буфере) НЕ участвует.
+    let mut lum = Vec::with_capacity(n);
+    let mut hist = [0u32; 256];
+    let mut sum0 = 0.0f64;
+    let mut min0 = 255u8;
+    let mut max0 = 0u8;
     for px in bgra.chunks_exact(4) {
-        sum += 0.299 * px[2] as f64 + 0.587 * px[1] as f64 + 0.114 * px[0] as f64;
+        let l = 0.299 * px[2] as f64 + 0.587 * px[1] as f64 + 0.114 * px[0] as f64;
+        let v = l.round().clamp(0.0, 255.0) as u8;
+        hist[v as usize] += 1;
+        sum0 += l;
+        if v < min0 {
+            min0 = v;
+        }
+        if v > max0 {
+            max0 = v;
+        }
+        lum.push(v);
     }
-    let mean = if n > 0 { sum / n as f64 } else { 0.0 };
-    let invert = mean < 128.0;
-    let mut out = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
-        let mut lum = 0.299 * px[2] as f64 + 0.587 * px[1] as f64 + 0.114 * px[0] as f64;
-        if invert {
-            lum = 255.0 - lum;
+    let mean0 = sum0 / n as f64;
+    // 2) Медиана = фон (большинство пикселей кадра чата). Тёмный фон
+    //    инвертируем ОДИН раз: текст станет тёмным, фон светлым.
+    let median = {
+        let half = (n as u32) / 2;
+        let mut acc = 0u32;
+        let mut m = 255u8;
+        for (v, &c) in hist.iter().enumerate() {
+            acc += c;
+            if acc >= half {
+                m = v as u8;
+                break;
+            }
         }
-        // Растяжка контраста вокруг 128 (коэффициент 1.8), с клампом 0..255.
-        let mut v = (lum - 128.0) * 1.8 + 128.0;
-        if v < 0.0 {
-            v = 0.0;
+        m
+    };
+    let invert = median < 128;
+    let inv = |v: u8| -> u8 { if invert { 255 - v } else { v } };
+    // Гистограмма после инверсии.
+    let mut hist_inv = [0u32; 256];
+    for (v, &c) in hist.iter().enumerate() {
+        hist_inv[inv(v as u8) as usize] += c;
+    }
+    // 3) Перцентили: lo = p1 (текст), hi = медиана (фон) — после инверсии.
+    let pct = |p: f64| -> u8 {
+        let target = ((n as f64) * p).ceil().max(1.0) as u32;
+        let mut acc = 0u32;
+        for (v, &c) in hist_inv.iter().enumerate() {
+            acc += c;
+            if acc >= target {
+                return v as u8;
+            }
         }
-        if v > 255.0 {
-            v = 255.0;
+        255
+    };
+    let lo = pct(0.001);
+    let hi = pct(0.50);
+    // Вырожденный/однотонный кадр: hi==lo — растягивать нечего, всё
+    // отображаем в белый (доля тёмных ~0% → валидация вернёт «стёрла текст»).
+    let uniform = hi <= lo;
+    let scale = if uniform {
+        0.0
+    } else {
+        255.0 / (hi as f64 - lo as f64)
+    };
+    // 4) Растяжка: фон (hi) -> 255, текст (lo) -> 0, сглаживание линейно.
+    let mut out = Vec::with_capacity(n * 4);
+    let mut dark = 0usize;
+    let mut nonwhite = 0usize;
+    let mut sum1 = 0.0f64;
+    let mut min1 = 255u8;
+    let mut max1 = 0u8;
+    for &l in &lum {
+        let li = inv(l);
+        let v = if uniform {
+            255
+        } else {
+            ((li as f64 - lo as f64) * scale).round().clamp(0.0, 255.0) as u8
+        };
+        sum1 += v as f64;
+        if v < min1 {
+            min1 = v;
         }
-        let v = v as u8;
+        if v > max1 {
+            max1 = v;
+        }
+        if v < 128 {
+            dark += 1;
+        }
+        if v < 240 {
+            nonwhite += 1;
+        }
         out.push(v); // R
         out.push(v); // G
         out.push(v); // B
-        out.push(255); // A — GDI-буфер часто с alpha=0; OCR с alpha=0 видит пустоту
+        out.push(255); // A — всегда 255 (OCR с alpha=0 видит пустоту)
     }
-    // Проверка, что после предобработки есть и белые, и чёрные пиксели
-    // (не сплошной фон). Если кадр вырожден — жёсткая бинаризация по среднему
-    // как спасение (основной режим — плавный контраст, он читается лучше).
-    let mut white = 0usize;
-    let mut black = 0usize;
-    for px in out.chunks_exact(4) {
-        if px[0] >= 250 {
-            white += 1;
-        } else if px[0] <= 5 {
-            black += 1;
-        }
-    }
-    if white == 0 || black == 0 {
-        let thr = mean.round().clamp(0.0, 255.0) as u8;
-        for px in out.chunks_exact_mut(4) {
-            let v = if px[0] >= thr { 255 } else { 0 };
-            px[0] = v;
-            px[1] = v;
-            px[2] = v;
-        }
-        white = 0;
-        black = 0;
-        for px in out.chunks_exact(4) {
-            if px[0] >= 250 {
-                white += 1;
-            } else if px[0] <= 5 {
-                black += 1;
-            }
-        }
-    }
+    let mean1 = sum1 / n as f64;
+    let dark_pct = 100.0 * dark as f64 / n as f64;
+    let nonwhite_pct = 100.0 * nonwhite as f64 / n as f64;
+    let stats = format!(
+        "до: min={min0} max={max0} mean={mean0:.0}; после: min={min1} max={max1} mean={mean1:.0}; тёмных(<128)={dark_pct:.1}% не-белых(<240)={nonwhite_pct:.1}% (lo={lo} hi={hi})"
+    );
     Prep {
         pixels: out,
         invert,
-        mean: mean.round() as i32,
-        white,
-        black,
+        dark_pct,
+        nonwhite_pct,
+        stats,
     }
 }
 
@@ -275,7 +328,7 @@ try {
     $srcH = __SRCH__
     $procW = __PROCW__
     $procH = __PROCH__
-    [Console]::Error.WriteLine("diag prep invert=__INVERT__ mean=__MEAN__ white=__WHITE__ black=__BLACK__ (в Rust)")
+    [Console]::Error.WriteLine("diag prep invert=__INVERT__ __STATS__ (в Rust)")
     [Console]::Error.WriteLine("diag frame src=${srcW}x${srcH} proc=${procW}x${procH} pad=16 factor=__FACTOR__")
     $bytes = [System.IO.File]::ReadAllBytes('__PATH__')
     $null = [Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
@@ -476,6 +529,8 @@ pub struct OcrOutcome {
     /// Кадр, который реально ушёл в OCR (BGRA: grayscale/инверсия/контраст +
     /// апскейл + белое поле) — для мини-превью в «Тест OCR».
     pub preview: (Vec<u8>, usize, usize),
+    /// Статистика яркости до/после предобработки и доля тёмных пикселей.
+    pub stats: String,
 }
 
 /// Распознаёт текст кадра чата встроенным Windows OCR (с жёстким таймаутом).
@@ -512,6 +567,21 @@ pub fn recognize_text(
     // Посимвольный цикл в PowerShell давал ~5 с на кроп ~1 млн px и ловил
     // таймаут 6 с — в Rust тот же шаг занимает единицы миллисекунд.
     let prep = preprocess_bgra(bgra, w, h);
+    // Валидация: если предобработка стёрла текст (не-белых пикселей <1%) —
+    // кадр в OCR НЕ отдаём, возвращаем понятную ошибку со статистикой.
+    if prep.nonwhite_pct < 1.0 {
+        return Err(format!(
+            "Предобработка стёрла текст (порог/инверсия): не-белых пикселей {:.2}% (нужно ≥1%). {}",
+            prep.nonwhite_pct, prep.stats
+        ));
+    }
+    if prep.dark_pct > 90.0 {
+        return Err(format!(
+            "Предобработка инвертировала кадр неверно: тёмных пикселей {:.1}% (>90%). {}",
+            prep.dark_pct, prep.stats
+        ));
+    }
+    let stats = prep.stats.clone();
     let (frame, proc_w, proc_h, factor) = upscale_and_pad(&prep.pixels, w, h);
     write_bmp(&path, &frame, proc_w, proc_h)?;
     let preview = (frame, proc_w, proc_h);
@@ -521,9 +591,7 @@ pub fn recognize_text(
         .replace("__PATH__", &path.to_string_lossy().replace('\'', ""))
         .replace("__LANG__", norm_lang_pref(lang))
         .replace("__INVERT__", &prep.invert.to_string())
-        .replace("__MEAN__", &prep.mean.to_string())
-        .replace("__WHITE__", &prep.white.to_string())
-        .replace("__BLACK__", &prep.black.to_string())
+        .replace("__STATS__", &prep.stats)
         .replace("__SRCW__", &w.to_string())
         .replace("__SRCH__", &h.to_string())
         .replace("__PROCW__", &proc_w.to_string())
@@ -569,6 +637,7 @@ pub fn recognize_text(
                 frame_src,
                 frame_proc,
                 preview: preview.clone(),
+                stats: stats.clone(),
             })
         } else {
             Err(format_ocr_error(
@@ -602,6 +671,7 @@ pub fn recognize_text(
                     frame_src: format!("{w}x{h}"),
                     frame_proc: format!("{proc_w}x{proc_h}"),
                     preview,
+                    stats,
                 }),
                 Err(t_err) => Err(format!("{win_err} | fallback Tesseract: {t_err}")),
             }
@@ -1258,9 +1328,64 @@ mod tests {
         }
         let p = preprocess_bgra(&bgra, w, h);
         assert!(p.invert, "тёмный фон должен инвертироваться");
-        assert!(p.mean < 128);
-        assert!(p.white > 0 && p.black > 0, "должны быть и белые, и чёрные");
+        assert!(p.stats.contains("до: min="));
+        // Текст (полоса) занимает ~33% кадра → тёмных пикселей заметно больше 1%.
+        assert!(p.dark_pct > 1.0, "тёмных {}%", p.dark_pct);
+        assert!(p.dark_pct < 90.0, "тёмных {}%", p.dark_pct);
         assert!(p.pixels.chunks_exact(4).all(|px| px[3] == 255));
+        // Фон (тёмный в исходнике) после инверсии/растяжки — белый (255),
+        // текст (светлый в исходнике) — чёрный (0), а не наоборот.
+        let bg = (0 * w + 0) * 4;
+        let txt = (5 * w + 10) * 4;
+        assert!(p.pixels[bg] >= 250, "фон должен быть белым, а не {}", p.pixels[bg]);
+        assert!(p.pixels[txt] <= 5, "текст должен быть чёрным, а не {}", p.pixels[txt]);
+    }
+
+    #[test]
+    fn preprocess_keeps_sparse_text_on_colored_chat_bg() {
+        // Реалистичный L2-чат: тёмно-зелёный фон, редкие строки цветного
+        // текста (жёлтый/бирюзовый) — ~2% пикселей. Проверяем, что текст не
+        // стирается (тёмных ≥1%), а фон белый.
+        let (w, h) = (744usize, 371usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let (r, g, b) = (20u8, 42u8, 26u8); // тёмно-зелёный фон L2
+                let on_text = (y % 40 < 12) && (x % 6 < 4) && (x > 40) && (x < 700) && (y < 300);
+                let (r, g, b) = if on_text {
+                    if (y / 40) % 2 == 0 { (230, 210, 120) } else { (110, 220, 215) }
+                } else {
+                    (r, g, b)
+                };
+                bgra[i] = b;
+                bgra[i + 1] = g;
+                bgra[i + 2] = r;
+                bgra[i + 3] = 0;
+            }
+        }
+        let p = preprocess_bgra(&bgra, w, h);
+        assert!(p.invert);
+        assert!(p.dark_pct >= 1.0, "тёмных {}% — текст стёрт", p.dark_pct);
+        assert!(p.dark_pct <= 60.0, "тёмных {}% — подозрительно много", p.dark_pct);
+        // Угол кадра (фон) — белый.
+        assert!(p.pixels[0] >= 250, "фон {} — должен быть белым", p.pixels[0]);
+    }
+
+    #[test]
+    fn recognize_text_rejects_wiped_frame() {
+        // Однотонный кадр (нет текста): предобработка даёт 0% тёмных —
+        // кадр в OCR не отдаётся, возвращается понятная ошибка.
+        let (w, h) = (64usize, 32usize);
+        let bgra = vec![0u8; w * h * 4];
+        let err = match recognize_text(&bgra, w, h, "auto") {
+            Ok(_) => panic!("однотонный кадр не должен проходить в OCR"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("Предобработка стёрла текст"),
+            "ожидалась ошибка о стёртом тексте, получено: {err}"
+        );
     }
 
     #[test]

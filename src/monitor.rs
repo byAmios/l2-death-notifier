@@ -171,7 +171,7 @@ pub enum UiEvent {
     /// (BGRA-байты, ширина, высота) для мини-превью + время распознавания
     /// в миллисекундах + выбранные теги языков OCR + размер кадра
     /// до/после предобработки («WxH → WxH», пусто если нет).
-    TestOcrResult(String, Option<(Vec<u8>, usize, usize)>, u128, String, String),
+    TestOcrResult(String, Option<(Vec<u8>, usize, usize)>, u128, String, String, String),
 }
 
 /// Детали запущенной тестовой «смерти» — для статуса «последний тест» в UI.
@@ -701,8 +701,11 @@ fn send_test_ocr(
     millis: u128,
     langs: String,
     frame: String,
+    stats: String,
 ) {
-    let _ = ui_tx.send(UiEvent::TestOcrResult(text, preview, millis, langs, frame));
+    let _ = ui_tx.send(UiEvent::TestOcrResult(
+        text, preview, millis, langs, frame, stats,
+    ));
 }
 
 struct MonitorEngine {
@@ -984,7 +987,7 @@ impl MonitorEngine {
             .map(|c| c.clone())
             .unwrap_or_default();
         let Some(region) = cfg.chat_region.clone() else {
-            send_test_ocr(&self.ui_tx, "Область чата не выбрана".to_string(), None, 0, String::new(), String::new());
+            send_test_ocr(&self.ui_tx, "Область чата не выбрана".to_string(), None, 0, String::new(), String::new(), String::new());
             self.ctx.request_repaint();
             return;
         };
@@ -997,6 +1000,7 @@ impl MonitorEngine {
                 0,
                 String::new(),
                 String::new(),
+                String::new(),
             );
             self.ctx.request_repaint();
             return;
@@ -1007,6 +1011,7 @@ impl MonitorEngine {
                 "Область чата слишком мала (<8×8 px) — увеличьте область.".to_string(),
                 None,
                 0,
+                String::new(),
                 String::new(),
                 String::new(),
             );
@@ -1022,6 +1027,7 @@ impl MonitorEngine {
                 0,
                 String::new(),
                 String::new(),
+                String::new(),
             );
             self.ctx.request_repaint();
             return;
@@ -1035,6 +1041,7 @@ impl MonitorEngine {
                 frame_src,
                 frame_proc,
                 preview,
+                stats,
             }) => {
                 let millis = started.elapsed().as_millis();
                 eprintln!(
@@ -1085,6 +1092,7 @@ impl MonitorEngine {
                     millis,
                     langs,
                     frame,
+                    stats,
                 );
             }
             Err(e) => {
@@ -1104,6 +1112,7 @@ impl MonitorEngine {
                     None,
                     millis,
                     langs,
+                    String::new(),
                     String::new(),
                 );
             }

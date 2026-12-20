@@ -307,11 +307,12 @@ impl L2NotifierApp {
                         });
                     }
                 }
-                UiEvent::TestOcrResult(text, preview, millis, langs, frame) => {
+                UiEvent::TestOcrResult(text, preview, millis, langs, frame, stats) => {
                     // Результат «Тест OCR»: язык + размер кадра до/после
-                    // предобработки + время + сырой распознанный текст (или
-                    // причина) + итоговая строка убийцы/причины; при наличии
-                    // кропа — мини-превью области чата (BGRA→RGBA).
+                    // предобработки + время + статистика яркости + сырой
+                    // распознанный текст (или причина) + итоговая строка
+                    // убийцы/причины; при наличии кропа — мини-превью того
+                    // кадра, что реально ушёл в OCR (BGRA→RGBA).
                     // Успех — когда монитор прислал кадр области (preview Some).
                     self.ocr_test_error = preview.is_none();
                     let mut display = text;
@@ -321,6 +322,9 @@ impl L2NotifierApp {
                         display = format!(
                             "Язык: {lang_part} • Кадр: {frame_part} px • Время: {millis} мс\n{display}"
                         );
+                    }
+                    if !stats.is_empty() {
+                        display = format!("Кадр {stats}\n{display}");
                     }
                     self.ocr_test_text = display;
                     self.ocr_preview = preview;
