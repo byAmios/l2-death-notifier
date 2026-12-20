@@ -1065,12 +1065,20 @@ impl MonitorEngine {
             Err(e) => {
                 let millis = started.elapsed().as_millis();
                 eprintln!("[OCR] Тест: ошибка распознавания: {e}");
+                // Доступные языки OCR из диагностики — в строку «Язык: …»,
+                // чтобы в UI было видно и список, и что движок не создан.
+                let avail = crate::ocr::available_langs_from_error(&e);
+                let langs = if avail.is_empty() {
+                    "движок не создан".to_string()
+                } else {
+                    format!("движок не создан; доступны: {avail}")
+                };
                 send_test_ocr(
                     &self.ui_tx,
                     format!("Ошибка OCR: {e}"),
                     None,
                     millis,
-                    String::new(),
+                    langs,
                 );
             }
         }
