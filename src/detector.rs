@@ -1279,6 +1279,64 @@ fn button_has_text(data: &[u8], width: usize, x0: usize, x1: usize, y0: usize, y
     total > 0 && (bright as f32 / total as f32) >= 0.02
 }
 
+/// Доля светлых пикселей внутри прямоугольника кнопки — для диагностики.
+fn button_text_share(data: &[u8], width: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> f32 {
+    let x1 = x1.min(width.saturating_sub(1));
+    let mut bright = 0usize;
+    let mut total = 0usize;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let i = (y * width + x) * 4;
+            let (r, g, b) = (data[i + 2] as i32, data[i + 1] as i32, data[i] as i32);
+            total += 1;
+            if (r + g + b) / 3 >= 125 {
+                bright += 1;
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        bright as f32 / total as f32
+    }
+}
+
+/// Эффективные ворота детектора дисконнекта: масштабируются от высоты
+/// центрального кропа (референс 4K 2294×1123 — реальный диалог: кнопки ~189 px,
+/// полоса ~48 px, зазор 21-22 px). На меньших кропах (1080p, 720p, маленькое
+/// окно) всё уменьшается пропорционально, защита от ложных срабатываний
+/// остаётся: максимальная ширина абсолютная (400), aspect, тёмный фон и
+/// доля света в % не зависят от разрешения.
+#[derive(Debug, Clone, Copy)]
+pub struct DisconnectGates {
+    pub min_btn_w: usize,
+    pub max_btn_w: usize,
+    pub band_min_h: usize,
+    pub band_max_h: usize,
+    pub min_green_row: usize,
+    pub min_red_row: usize,
+}
+
+impl DisconnectGates {
+    pub fn for_crop(crop_h: usize) -> DisconnectGates {
+        let min_btn_w = (crop_h / 40).max(12);
+        DisconnectGates {
+            min_btn_w,
+            max_btn_w: 400,
+            band_min_h: 4,
+            band_max_h: (crop_h / 12).max(12),
+            min_green_row: (min_btn_w / 2).max(6),
+            min_red_row: (min_btn_w / 2).max(4),
+        }
+    }
+
+    /// Максимальный зазор между кнопками: пропорционален высоте полосы
+    /// (у реального диалога зазор ≈ 0.44 высоты полосы).
+    pub fn gap_max(&self, band_h: usize) -> usize {
+        (band_h * 3 / 5).max(4)
+    }
+}
+
 /// Итоги анализа кадра детектором дисконнекта — для диагностики теста:
 /// размер кропа, счётчики цветов, есть ли строка с обоими цветами, прошёл ли
 /// кандидат зазор/ширина/aspect, есть ли тёмный фон и светлый текст.
@@ -1289,7 +1347,7 @@ pub struct DisconnectReport {
     pub red_px: usize,
     /// Первая полоса строк, где в одной строке есть и зелёный, и красный цвет.
     pub band: Option<(usize, usize)>,
-    /// Высота первой полосы (ворота детектора — 6..50 px).
+    /// Высота первой полосы (динамические ворота — см. `DisconnectGates`).
     pub band_h: Option<usize>,
     /// Первый кандидат-пара: зелёный отрезок слева, красный справа.
     pub green_run: Option<(usize, usize)>,
@@ -1297,6 +1355,10 @@ pub struct DisconnectReport {
     pub widths_ok: Option<bool>,
     pub aspect_ok: Option<bool>,
     pub gap_ok: Option<bool>,
+    /// Фактический зазор между кандидатами (px), если красный справа.
+    pub gap_px: Option<usize>,
+    /// Доли светлого текста на зелёной/красной кнопке (0..1).
+    pub text_share: Option<(f32, f32)>,
     pub dark_bg: bool,
     pub text_ok: bool,
     pub detected: bool,
@@ -1310,10 +1372,13 @@ impl DisconnectReport {
             Some(false) => "нет",
             None => "— (кандидат не найден)",
         };
+        let gates = DisconnectGates::for_crop(self.crop.1);
+        let gap_max = gates.gap_max(self.band_h.unwrap_or(0));
         let band_line = match (self.band, self.band_h) {
-            (Some((y0, y1)), Some(h)) => {
-                format!("есть (строки {y0}..{y1}, высота {h} px, нужно 6..50)")
-            }
+            (Some((y0, y1)), Some(h)) => format!(
+                "есть (строки {y0}..{y1}, высота {h} px, нужно {}..{})",
+                gates.band_min_h, gates.band_max_h
+            ),
             (Some((y0, y1)), None) => format!("есть (строки {y0}..{y1})"),
             (None, _) => "нет".to_string(),
         };
@@ -1325,17 +1390,32 @@ impl DisconnectReport {
             ),
             _ => "кандидаты не найдены".to_string(),
         };
+        let gap_line = match self.gap_px {
+            Some(g) => format!("{} px (порог ≤ {})", g, gap_max),
+            None => "— (красный не справа)".to_string(),
+        };
+        let text_line = match self.text_share {
+            Some((gs, rs)) => format!(
+                "зелёная {:.1}%, красная {:.1}% (порог ≥ 2%)",
+                gs * 100.0,
+                rs * 100.0
+            ),
+            None => "— (кандидат не найден)".to_string(),
+        };
         format!(
-            "кроп {}×{} px; зелёных px: {}, красных px: {}\nстрока с обоими цветами: {}\n{}\nширина 30..400: {}; aspect ≥ 2.0: {}; зазор ≤ 25 px: {}\nтёмный фон вокруг кнопок: {}; светлый текст на кнопках: {}",
+            "кроп {}×{} px; зелёных px: {}, красных px: {}\nстрока с обоими цветами: {}\n{}\nширина кнопки {}..{}: {}; aspect ≥ 2.0: {}; зазор: {}\nдоля светлого текста: {}\nтёмный фон вокруг кнопок: {}; светлый текст на кнопках: {}",
             self.crop.0,
             self.crop.1,
             self.green_px,
             self.red_px,
             band_line,
             runs_line,
+            gates.min_btn_w,
+            gates.max_btn_w,
             flag(self.widths_ok),
             flag(self.aspect_ok),
-            flag(self.gap_ok),
+            gap_line,
+            text_line,
             if self.dark_bg { "да" } else { "нет" },
             if self.text_ok { "да" } else { "нет" },
         )
@@ -1372,6 +1452,8 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
         widths_ok: None,
         aspect_ok: None,
         gap_ok: None,
+        gap_px: None,
+        text_share: None,
         dark_bg: false,
         text_ok: false,
         detected: false,
@@ -1379,6 +1461,7 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
     if width < 160 || height < 80 || data.len() < width * height * 4 {
         return rep;
     }
+    let gates = DisconnectGates::for_crop(height);
     // Пороги с запасом под тусклые реальные цвета L2: оливково-зелёная кнопка
     // «Переподключение» и бордовая «Выход» могут быть темнее и менее
     // насыщенными, чем идеальные — мягкие границы (g 45..195, r 55..215) и
@@ -1410,8 +1493,9 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
     }
 
     // 2. Полосы строк, где в одной строке есть и зелёная, и красная кнопка.
-    let min_green = 15usize;
-    let min_red = 10usize;
+    // Пороги строк пропорциональны минимальной ширине кнопки (масштаб кропа).
+    let min_green = gates.min_green_row;
+    let min_red = gates.min_red_row;
     let mut bands: Vec<(usize, usize)> = Vec::new();
     let mut start: Option<usize> = None;
     for y in 0..height {
@@ -1435,7 +1519,7 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
         if rep.band == Some((y0, y1)) {
             rep.band_h = Some(band_h);
         }
-        if band_h < 6 || band_h > 50 {
+        if band_h < gates.band_min_h || band_h > gates.band_max_h {
             continue;
         }
         let mut col_green = vec![0usize; width];
@@ -1459,7 +1543,7 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
         let r_runs = color_runs(&col_red, |c| *c >= need);
         for &(gx0, gx1) in &g_runs {
             let gw = gx1 - gx0 + 1;
-            if gw < 30 || gw > 400 || (gw as f32 / band_h as f32) < 2.0 {
+            if gw < gates.min_btn_w || gw > gates.max_btn_w || (gw as f32 / band_h as f32) < 2.0 {
                 continue;
             }
             for &(rx0, rx1) in &r_runs {
@@ -1468,24 +1552,35 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
                 if rep.green_run.is_none() {
                     rep.green_run = Some((gx0, gx1));
                     rep.red_run = Some((rx0, rx1));
-                    rep.widths_ok = Some(gw >= 30 && gw <= 400 && rw >= 30 && rw <= 400);
+                    rep.widths_ok = Some(
+                        gw >= gates.min_btn_w
+                            && gw <= gates.max_btn_w
+                            && rw >= gates.min_btn_w
+                            && rw <= gates.max_btn_w,
+                    );
                     rep.aspect_ok = Some(
                         (gw as f32 / band_h as f32) >= 2.0 && (rw as f32 / band_h as f32) >= 2.0,
                     );
-                    rep.gap_ok = Some(rx0 > gx1 && rx0 - gx1 - 1 <= 25);
+                    rep.gap_ok = Some(rx0 > gx1 && rx0 - gx1 - 1 <= gates.gap_max(band_h));
                     if rx0 > gx1 {
+                        rep.gap_px = Some(rx0 - gx1 - 1);
                         rep.dark_bg = dialog_background_dark(data, width, height, gx0, rx1, y0, y1);
-                        rep.text_ok = button_has_text(data, width, gx0, gx1, y0, y1)
-                            && button_has_text(data, width, rx0, rx1, y0, y1);
+                        rep.text_share = Some((
+                            button_text_share(data, width, gx0, gx1, y0, y1),
+                            button_text_share(data, width, rx0, rx1, y0, y1),
+                        ));
+                        rep.text_ok = rep.text_share.unwrap().0 >= 0.02
+                            && rep.text_share.unwrap().1 >= 0.02;
                     }
                 }
-                if rw < 30 || rw > 400 || (rw as f32 / band_h as f32) < 2.0 {
+                if rw < gates.min_btn_w || rw > gates.max_btn_w || (rw as f32 / band_h as f32) < 2.0
+                {
                     continue;
                 }
-                // Зазор ≤ 25 px: у реального диалога L2 на 4K кнопки разделены
-                // зазором 21-22 px (замер живого кадра), порог ≤ 20 отбраковывал
-                // настоящий диалог. Кнопки по-прежнему «в одной строке рядом».
-                if rx0 <= gx1 || rx0 - gx1 - 1 > 25 {
+                // Зазор пропорционален высоте полосы кнопок (у реального
+                // диалога L2 зазор ≈ 0.44 полосы: на 4K 21-22 px при полосе
+                // 48 px). На меньших кропах зазор уменьшается пропорционально.
+                if rx0 <= gx1 || rx0 - gx1 - 1 > gates.gap_max(band_h) {
                     continue;
                 }
                 if dialog_background_dark(data, width, height, gx0, rx1, y0, y1)
@@ -1508,9 +1603,10 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
 /// Цвета — реалистичные приглушённые цвета L2 (оливково-зелёная «Переподключение»
 /// и тёмно-бордовая «Выход»), чуть в стороне от порогов `detect_disconnect`:
 /// тест проверяет запас по допуску, а не идеальное совпадение. Геометрия
-/// ФИКСИРОВАННАЯ — диалог и кнопки не масштабируются с размером кропа: на
-/// большом кропе 4K кнопки не становятся шире 400 px и не выше 50 px, поэтому
-/// детектор распознаёт имитацию на любом размере кропа — без force-флага.
+/// ПРОПОРЦИОНАЛЬНАЯ: диалог занимает ~30% ширины и ~20% высоты кропа, кнопки
+/// и зазор масштабируются вместе с кропом — имитация соответствует реальному
+/// диалогу на 4K, 1080p, 720p и маленьких окнах, поэтому детектор (с
+/// масштабируемыми воротами `DisconnectGates`) распознаёт её на любом размере.
 pub fn simulate_disconnect_dialog(
     data: &mut [u8],
     width: usize,
@@ -1536,34 +1632,34 @@ pub fn simulate_disconnect_dialog(
         }
     };
 
-    // Тёмный диалог по центру кадра (RGB ~25..40 — как настоящий диалог L2).
-    let dw = (width / 2).clamp(240, 560).min(width.saturating_sub(8));
-    let dh = (height / 2).clamp(120, 240).min(height.saturating_sub(8));
+    // Тёмный диалог по центру кадра (RGB ~25..40 — как настоящий диалог L2),
+    // размер пропорционален кропу.
+    let dw = (width * 30 / 100).clamp(120, width.saturating_sub(8));
+    let dh = (height * 20 / 100).clamp(40, height.saturating_sub(8));
     let dx = (width - dw) / 2;
     let dy = (height - dh) / 2;
     fill(dx, dy, dw, dh, 32, 34, 40);
 
     // Кнопки внизу диалога, в одну строку: приглушённая оливково-зелёная слева,
-    // приглушённая тёмно-бордовая справа. Всё в воротах детектора: ширина
-    // 60..380 px (ворота 30..400), высота 20..30 (полоса 6..50), зазор 14
-    // (ворота ≤ 25), aspect ≥ 2.0.
-    let gap = 14usize;
-    let margin = (dw / 10).clamp(8, 40);
-    let btn_w = ((dw - 2 * margin - gap) / 2).clamp(60, 380);
-    let btn_h = (dh / 8).clamp(20, 30);
-    let bottom = (dh / 10).clamp(16, 24); // тёмное дно диалога под кнопками (≥ 14 px)
+    // приглушённая тёмно-бордовая справа. Всё в воротах детектора при любом
+    // размере кропа: ширина/высота/зазор пропорциональны диалогу.
+    let btn_h = (dh / 6).clamp(8, 40);
+    let bottom = (dh / 3).clamp(10, 30); // тёмное дно диалога под кнопками
+    let gap = (btn_h * 2 / 5).max(4);
+    let margin = (dw / 8).clamp(6, 48);
+    let btn_w = ((dw - 2 * margin - gap) / 2).clamp(20, 380);
     let by = dy + dh - btn_h - bottom;
 
     fill(dx + margin, by, btn_w, btn_h, 95, 115, 55); // «Переподключение» — оливковый
     fill(dx + margin + btn_w + gap, by, btn_w, btn_h, 120, 45, 45); // «Выход» — бордовый
 
-    // Светлый текст на кнопках (надписи, RGB ~210, luma ≥ 140) и строка
+    // Светлый текст на кнопках (надписи, RGB ~210, luma ≥ 125) и строка
     // текста диалога сверху.
-    let text_w = (btn_w * 3 / 5).max(20);
+    let text_w = (btn_w * 3 / 5).max(12);
     for bx in [dx + margin, dx + margin + btn_w + gap] {
         let ty = by + btn_h / 2 - 3;
         fill(bx + (btn_w - text_w) / 2, ty, text_w, 2, 210, 210, 210);
-        fill(bx + (btn_w - text_w) / 2, ty + 5, text_w, 2, 210, 210, 210);
+        fill(bx + (btn_w - text_w) / 2, (ty + 5).min(by + btn_h - 1), text_w, 2, 210, 210, 210);
     }
     // Строка текста диалога над кнопками (редкая, чтобы фон сверху оставался тёмным).
     let line_w = (dw * 2 / 3).max(40);
@@ -1862,12 +1958,12 @@ mod tests {
             }
         }
         for x in 40..160 {
-            for y in 90..110 {
+            for y in 94..106 {
                 put_px(&mut data, w, h, x, y, 58, 138, 58);
             }
         }
-        for x in 180..300 {
-            for y in 90..110 {
+        for x in 167..288 {
+            for y in 94..106 {
                 put_px(&mut data, w, h, x, y, 120, 40, 35);
             }
         }
@@ -1893,12 +1989,12 @@ mod tests {
         let (w, h) = (400usize, 200usize);
         let mut data = dark_background(w, h);
         for x in 40..160 {
-            for y in 90..110 {
+            for y in 94..106 {
                 put_px(&mut data, w, h, x, y, 94, 108, 60); // оливково-зелёная
             }
         }
-        for x in 180..300 {
-            for y in 90..110 {
+        for x in 167..288 {
+            for y in 94..106 {
                 put_px(&mut data, w, h, x, y, 122, 58, 55); // бордовая
             }
         }
@@ -1918,10 +2014,9 @@ mod tests {
 
     #[test]
     fn simulated_disconnect_dialog_is_detected_on_large_crop() {
-        // Регрессия 4K: раньше имитация рисовала кнопки, масштабируя их с
-        // размером кропа — на кропе центра 4K-клиента кнопки выходили шире
-        // отбраковочного порога 400 px, и детектор отказывал. Фиксированная
-        // геометрия имитации должна распознаваться на любом размере кропа.
+        // Регрессия 4K: имитация нарисована ПРОПОРЦИОНАЛЬНО кропу, а ворота
+        // детектора масштабируются от высоты кропа (DisconnectGates) — на
+        // большом кропе 4K имитация всё равно проходит без force-флага.
         let (w, h) = (2304usize, 1296usize); // ~центральный кроп 4K-клиента
         let mut data = dark_background(w, h);
         simulate_disconnect_dialog(&mut data, w, h).expect("имитация должна рисоваться");
@@ -1939,12 +2034,12 @@ mod tests {
         let (w, h) = (400usize, 200usize);
         let mut data = dark_background(w, h);
         for x in 100..220 {
-            for y in 90..112 {
+            for y in 94..106 {
                 put_px(&mut data, w, h, x, y, 95, 115, 55);
             }
         }
-        for x in 234..300 {
-            for y in 90..112 {
+        for x in 227..294 {
+            for y in 94..106 {
                 put_px(&mut data, w, h, x, y, 120, 45, 45);
             }
         }
@@ -1958,22 +2053,71 @@ mod tests {
     fn real_l2_disconnect_buttons_are_detected() {
         // Регрессия под РЕАЛЬНЫЙ диалог «Переподключение» L2 (замер живого
         // кадра 4K, клиент 3823×2042): оливковая кнопка ~(36,48,29), бордовая
-        // ~(71,33,33), фон диалога ~(20,17,14), кнопки шириной ~189 px,
-        // полоса ~48 px, зазор 21-22 px, светлые надписи luma ~125-140.
-        // Реальные цвета тусклее имитации — пороги должны ловить именно их.
-        let (w, h) = (400usize, 200usize);
+        // ~(71,33,33), фон диалога ~(20,17,14), светлые надписи luma ~125-140.
+        // Геометрия пропорциональна кропу 1080p (1152×594): при 4K-замере
+        // кнопки 189 px при полосе 48 px и кропе 1123 px — здесь те же доли:
+        // кнопки ~95 px, полоса ~25 px, зазор ~10 px.
+        let (w, h) = (1152usize, 594usize);
         let mut data = dark_background(w, h);
-        fill_rect(&mut data, w, h, 40, 60, 228, 107, 36, 48, 29); // «Переподключение»
-        fill_rect(&mut data, w, h, 250, 60, 438, 107, 71, 33, 33); // «Выход»
-        // Светлые надписи на кнопках (luma ~138/140, доля ~5% — ворота ≥ 2%).
-        fill_rect(&mut data, w, h, 70, 78, 198, 79, 150, 145, 120);
-        fill_rect(&mut data, w, h, 70, 83, 198, 84, 150, 145, 120);
-        fill_rect(&mut data, w, h, 280, 78, 408, 79, 160, 140, 120);
-        fill_rect(&mut data, w, h, 280, 83, 408, 84, 160, 140, 120);
+        fill_rect(&mut data, w, h, 200, 100, 294, 124, 36, 48, 29); // «Переподключение»
+        fill_rect(&mut data, w, h, 305, 100, 399, 124, 71, 33, 33); // «Выход»
+        // Светлые надписи на кнопках (luma ~138/140, доля ~9% — ворота ≥ 2%).
+        fill_rect(&mut data, w, h, 220, 110, 274, 111, 150, 145, 120);
+        fill_rect(&mut data, w, h, 220, 114, 274, 115, 150, 145, 120);
+        fill_rect(&mut data, w, h, 325, 110, 379, 111, 160, 140, 120);
+        fill_rect(&mut data, w, h, 325, 114, 379, 115, 160, 140, 120);
         assert!(
             detect_disconnect(&data, w, h),
             "детектор должен распознавать реальные тусклые кнопки L2 (регрессия калибровки)"
         );
+    }
+
+    #[test]
+    fn disconnect_detected_on_4k_reference_crop() {
+        // Кроп центра 4K-клиента (2294×1123 — реальный замер живого окна):
+        // пропорциональная имитация должна распознаваться.
+        let (w, h) = (2294usize, 1123usize);
+        let mut data = dark_background(w, h);
+        simulate_disconnect_dialog(&mut data, w, h).expect("имитация должна рисоваться");
+        assert!(detect_disconnect(&data, w, h), "4K-референс кроп должен проходить");
+    }
+
+    #[test]
+    fn disconnect_detected_on_720p_crop() {
+        // Кроп центра 1280×720 клиента: диалог и кнопки уменьшены
+        // пропорционально, ворота масштабируются от высоты кропа.
+        let (w, h) = (768usize, 396usize);
+        let mut data = dark_background(w, h);
+        simulate_disconnect_dialog(&mut data, w, h).expect("имитация должна рисоваться");
+        assert!(detect_disconnect(&data, w, h), "720p-кроп должен проходить");
+    }
+
+    #[test]
+    fn disconnect_detected_on_small_crop() {
+        // Маленький кроп 400×300 с маленьким диалогом (кнопки ~43 px):
+        // физически соответствует интерфейсу — должен проходить.
+        let (w, h) = (400usize, 300usize);
+        let mut data = dark_background(w, h);
+        simulate_disconnect_dialog(&mut data, w, h).expect("имитация должна рисоваться");
+        assert!(detect_disconnect(&data, w, h), "маленький кроп должен проходить");
+    }
+
+    #[test]
+    fn clean_1080p_frame_has_no_disconnect() {
+        // Чистый игровой кадр 1080p без диалога: шумные цвета, но ни полосы
+        // «зелёный+красный в строке», ни кнопок — детектор молчит.
+        let (w, h) = (1152usize, 594usize);
+        let mut data = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                data[i] = (30 + (x % 29)) as u8;
+                data[i + 1] = (40 + (y % 23)) as u8;
+                data[i + 2] = (25 + ((x + y) % 19)) as u8;
+                data[i + 3] = 255;
+            }
+        }
+        assert!(!detect_disconnect(&data, w, h), "чистый кадр 1080p без диалога — false");
     }
 
     #[test]

@@ -84,6 +84,38 @@ pub enum MonitorState {
     Monitoring,
 }
 
+/// Кадр полностью чёрный/почти однотонный (exclusive fullscreen: GDI-захват
+/// даёт чёрный буфер)? Средняя яркость < 3 и разброс яркости ≤ 8 — детектору
+/// такой кадр ничего не скажет, не крутим вхолостую и предупреждаем UI.
+fn is_black_frame(img: &win::CapturedImage) -> bool {
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    let mut min = 255i32;
+    let mut max = 0i32;
+    let mut y = 0usize;
+    while y < img.height {
+        let mut x = 0usize;
+        while x < img.width {
+            let i = (y * img.width + x) * 4;
+            let l = (img.bgra[i + 2] as i32 + img.bgra[i + 1] as i32 + img.bgra[i] as i32) / 3;
+            sum += l as u64;
+            n += 1;
+            if l < min {
+                min = l;
+            }
+            if l > max {
+                max = l;
+            }
+            x += 4;
+        }
+        y += 4;
+    }
+    if n == 0 {
+        return false;
+    }
+    (sum as f32 / n as f32) < 3.0 && (max - min) <= 8
+}
+
 /// Состояние мониторинга для отображения в интерфейсе.
 #[derive(Clone, Debug)]
 pub struct MonitorStatus {
@@ -547,6 +579,9 @@ struct MonitorEngine {
     test_rx: mpsc::Receiver<TestDeathEvent>,
     /// Канал тестовых событий дисконнекта из интерфейса (кнопка «Тест дисконнекта»).
     test_disc_rx: mpsc::Receiver<TestDisconnectEvent>,
+    /// Чёрный кадр (exclusive fullscreen): предупреждение отправлено при
+    /// ПОЯВЛении состояния и снято при возврате к обычному кадру — не спамим.
+    black_frame_warned: bool,
 }
 
 /// Запускает фоновый поток мониторинга. Поток живёт до установки `stop` в true.
@@ -578,6 +613,7 @@ pub fn spawn_monitor(
                 ctx,
                 test_rx,
                 test_disc_rx,
+                black_frame_warned: false,
             };
             let mut next_tick = Instant::now();
             while !stop.load(Ordering::Relaxed) {
@@ -1193,7 +1229,7 @@ impl MonitorEngine {
                 }
             }
             // Детектор дисконнекта (окно «Переподключение») — ОТДЕЛЬНЫЙ захват
-            // центра клиентской области (60%×60%), НЕ зависящий от ручной
+            // центра клиентской области (60%×55%), НЕ зависящий от ручной
             // области HUD: диалог появляется по центру окна, а маленькая
             // область в углу его не видит. Состояние отдельно от тревоги
             // смерти (disconnect_* поля ClientState), свой кулдаун и сброс взвода.
@@ -1217,6 +1253,22 @@ impl MonitorEngine {
                 } else {
                     None
                 };
+                // Чёрный кадр (exclusive fullscreen): предупреждаем один раз
+                // при появлении состояния; при возврате к обычному кадру
+                // обычный статус следующего тика снимет предупреждение.
+                if let Some(i) = &img {
+                    let black = is_black_frame(i);
+                    if black && !self.black_frame_warned {
+                        self.black_frame_warned = true;
+                        let mut status = MonitorStatus::default();
+                        status.severity = Severity::Warn;
+                        status.headline = "Чёрный кадр захвата".to_string();
+                        status.detail = "Захват окна L2 возвращает чёрный кадр. Переключите игру в оконный или безрамочный режим, иначе детектор дисконнекта/смерти не работает.".to_string();
+                        let _ = self.ui_tx.send(UiEvent::Monitor(status));
+                    } else if !black {
+                        self.black_frame_warned = false;
+                    }
+                }
                 let seen = img
                     .as_ref()
                     .is_some_and(|i| detect_disconnect(&i.bgra, i.width, i.height));
