@@ -3,9 +3,10 @@
 //!
 //! Движок: дочерний PowerShell с WinRT-проекцией Windows PowerShell 5.1
 //! (Windows.Storage.Streams → BitmapDecoder → OcrEngine.RecognizeAsync).
-//! Кадр чата записывается как BMP, Powershell масштабирует его до ширины
-//! 800..1200 px (пропорции сохраняются), переводит в ч/б с растяжкой
-//! контраста и отдаёт распознанный текст в stdout.
+//! Кадр чата записывается как BMP. Powershell перед OCR: апскейл мелкого
+//! текста в 2-3 раза (пропорции сохраняются, лимит ~2600 px соблюдается),
+//! grayscale, авто-инверсия (тёмный фон -> светлый), растяжка контраста и
+//! белое поле (padding) вокруг; затем WinRT OCR и распознанный текст в stdout.
 //!
 //! Порядок создания движка (зеркалится в [`pick_lang_tag`]):
 //! СНАЧАЛА AvailableRecognizerLanguages → сбор тегов; затем кандидаты по
@@ -104,20 +105,28 @@ try {
     # не находится (и весь OCR падает с исключением).
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $src = New-Object System.Drawing.Bitmap '__PATH__'
-    # Downscale: target width 800..1200 px with preserved proportions (Bilinear).
-    # On 4K crops the fixed x2 upscale hit Windows OCR's ~2600 px limit.
+    # Предобработка перед Windows OCR: светлый мелкий текст на тёмном
+    # полупрозрачном фоне плохо распознаётся. Апскейл 2-3x для мелкого текста
+    # (пропорции сохраняются), grayscale, инверсия (тёмный фон -> светлый,
+    # текст тёмный), бинаризация порогом яркости, белое поле (padding) вокруг.
+    # Лимит Windows OCR ~2600 px соблюдается на любом разрешении/DPI.
     $srcW = [int]$src.Width
     $srcH = [int]$src.Height
-    $targetW = [Math]::Max(800, [Math]::Min(1200, $srcW))
-    $scale = $targetW / $srcW
-    $w = [int][Math]::Round($srcW * $scale)
-    $h = [int][Math]::Round($srcH * $scale)
-    # Safety guard: extremely tall crops are rescaled by height (OCR limit ~2600 px).
-    if ($h -gt 2600) {
-        $scale = 2600.0 / $srcH
-        $w = [int][Math]::Round($srcW * $scale)
-        $h = 2600
+    $pad = 16
+    # Фактор апскейла: чем меньше кроп, тем сильнее увеличиваем, но не выходим
+    # за лимит ~2600 px (вместе с padding).
+    $factor = 1
+    if ($srcW -lt 900) { $factor = 3 } elseif ($srcW -lt 1400) { $factor = 2 }
+    $maxContent = 2600 - 2 * $pad
+    if ($srcW * $factor -gt $maxContent) { $factor = [Math]::Max(1.0, $maxContent / $srcW) }
+    $w = [int][Math]::Round($srcW * $factor)
+    $h = [int][Math]::Round($srcH * $factor)
+    if ($h -gt $maxContent) {
+        $hs = $maxContent / $h
+        $w = [int][Math]::Round($w * $hs)
+        $h = [int]$maxContent
     }
+    # Контент: апскейл (Bilinear) -> grayscale -> инверсия -> бинаризация.
     $big = New-Object System.Drawing.Bitmap $w, $h
     $g = [System.Drawing.Graphics]::FromImage($big)
     $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
@@ -128,22 +137,42 @@ try {
     $bytes = New-Object byte[] ($w * $h * 4)
     [System.Runtime.InteropServices.Marshal]::Copy($fd.Scan0, $bytes, 0, $bytes.Length)
     $big.UnlockBits($fd)
+    # Средняя яркость контента: тёмный фон -> инвертируем (фон станет светлым).
+    $sum = 0.0
     for ($i = 0; $i -lt $bytes.Length; $i += 4) {
-        $lum = [int](0.299 * $bytes[$i + 2] + 0.587 * $bytes[$i + 1] + 0.114 * $bytes[$i])
-        $v = [int](($lum - 128) * 1.6 + 128)
+        $sum += 0.299 * $bytes[$i + 2] + 0.587 * $bytes[$i + 1] + 0.114 * $bytes[$i]
+    }
+    $mean = $sum / ($w * $h)
+    $invert = $mean -lt 128
+    [Console]::Error.WriteLine("diag prep invert=$([int]$invert) mean=$([int]$mean)")
+    for ($i = 0; $i -lt $bytes.Length; $i += 4) {
+        $lum = 0.299 * $bytes[$i + 2] + 0.587 * $bytes[$i + 1] + 0.114 * $bytes[$i]
+        if ($invert) { $lum = 255 - $lum }
+        # Повышение контраста (растяжка вокруг 128). Жёсткая бинаризация
+        # порогом замерами ВРЕДИЛА распознаванию мелкого текста (терлись
+        # сглаженные края букв) — поэтому только растяжка контраста.
+        $v = [int](($lum - 128) * 1.8 + 128)
         if ($v -lt 0) { $v = 0 }; if ($v -gt 255) { $v = 255 }
         $bytes[$i] = [byte]$v; $bytes[$i + 1] = [byte]$v; $bytes[$i + 2] = [byte]$v; $bytes[$i + 3] = 255
     }
-    # $bytes — сырые пиксели (BGRA), а BitmapDecoder ждёт ЗАКОДИРОВАННЫЙ файл
-    # (иначе WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50). Пишем обработанные
-    # пиксели назад в bitmap и кодируем в PNG в памяти.
     $fdw = $big.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::WriteOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     [System.Runtime.InteropServices.Marshal]::Copy($bytes, 0, $fdw.Scan0, $bytes.Length)
     $big.UnlockBits($fdw)
+    # Белое поле (padding) вокруг обработанного контента.
+    $procW = $w + 2 * $pad
+    $procH = $h + 2 * $pad
+    $canvas = New-Object System.Drawing.Bitmap $procW, $procH
+    $g2 = [System.Drawing.Graphics]::FromImage($canvas)
+    $g2.Clear([System.Drawing.Color]::White)
+    $g2.DrawImage($big, $pad, $pad, $w, $h)
+    $g2.Dispose(); $big.Dispose()
+    [Console]::Error.WriteLine("diag frame src=${srcW}x${srcH} proc=${procW}x${procH} pad=$pad factor=$factor")
+    # $bytes должен быть ЗАКОДИРОВАННЫМ файлом (иначе BitmapDecoder падает с
+    # WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50): кодируем холст в PNG в памяти.
     $ms = New-Object System.IO.MemoryStream
-    $big.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+    $canvas.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
     $bytes = $ms.ToArray()
-    $ms.Dispose(); $big.Dispose()
+    $ms.Dispose(); $canvas.Dispose()
     $null = [Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
     $null = [Windows.Storage.Streams.DataWriter,Windows.Storage.Streams,ContentType=WindowsRuntime]
     $null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
@@ -331,6 +360,16 @@ try {
     exit 1
 }
 "#;
+
+/// Результат распознавания OCR: текст, теги языка движка и размеры кадра
+/// до/после предобработки (для диагностики теста OCR в UI).
+pub struct OcrOutcome {
+    pub text: String,
+    pub langs: String,
+    pub frame_src: String,
+    pub frame_proc: String,
+}
+
 /// Распознаёт текст кадра чата встроенным Windows OCR (с жёстким таймаутом).
 /// `lang` — предпочтительный язык («Авто»/«Русский»/«English» либо «auto»/
 /// «ru»/«en»): см. [`pick_lang_tag`]. Возвращает `(текст, выбранные теги
@@ -348,7 +387,7 @@ pub fn recognize_text(
     w: usize,
     h: usize,
     lang: &str,
-) -> Result<(String, String), String> {
+) -> Result<OcrOutcome, String> {
     if w < 8 || h < 8 {
         return Err("область чата слишком мала для OCR".into());
     }
@@ -376,8 +415,15 @@ pub fn recognize_text(
         if out.status.success() {
             // Пустой текст — НЕ ошибка движка, а просто пустой результат OCR.
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let langs = extract_chosen_langs(&out.stderr);
-            Ok((text, langs))
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let langs = lang_report(&stderr, lang);
+            let (frame_src, frame_proc) = extract_frame(&stderr);
+            Ok(OcrOutcome {
+                text,
+                langs,
+                frame_src,
+                frame_proc,
+            })
         } else {
             Err(format_ocr_error(
                 out.status.code(),
@@ -386,9 +432,9 @@ pub fn recognize_text(
         }
     });
     match windows_res {
-        Ok((text, langs)) => {
+        Ok(outcome) => {
             let _ = std::fs::remove_file(&path);
-            Ok((text, langs))
+            Ok(outcome)
         }
         Err(win_err) => {
             // Fallback: Tesseract CLI, если он установлен. Ошибка Windows OCR
@@ -400,10 +446,12 @@ pub fn recognize_text(
             };
             let _ = std::fs::remove_file(&path);
             match fallback {
-                Ok(text) => Ok((
+                Ok(text) => Ok(OcrOutcome {
                     text,
-                    "Tesseract (FALLBACK: Windows OCR недоступен)".to_string(),
-                )),
+                    langs: "Tesseract (FALLBACK: Windows OCR недоступен)".to_string(),
+                    frame_src: format!("{w}x{h}"),
+                    frame_proc: String::new(),
+                }),
                 Err(t_err) => Err(format!("{win_err} | fallback Tesseract: {t_err}")),
             }
         }
@@ -600,6 +648,60 @@ fn extract_chosen_langs(stderr: &[u8]) -> String {
     out.join(" + ")
 }
 
+/// Строка «Язык: …» для UI: выбранные теги движка + явное предупреждение,
+/// если движок для запрошенного языка не создался (использован другой тег).
+/// Фолбэк-источник тега — `diag pick=<tag> created=yes`, если итоговая
+/// `diag engine=yes …` по какой-то причине не попала в stderr.
+fn lang_report(stderr: &str, pref: &str) -> String {
+    let mut chosen = extract_chosen_langs(stderr.as_bytes());
+    if chosen.is_empty() {
+        for line in stderr.lines() {
+            if let Some(rest) = line.trim().strip_prefix("diag pick=") {
+                if let Some(tag) = rest.split_whitespace().next() {
+                    if tag != "-" {
+                        chosen = tag.to_string();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let fam = norm_lang_pref(pref);
+    if fam != "auto" && !chosen.is_empty() {
+        let first = chosen
+            .split('+')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !first.is_empty() && !tag_starts_with(&first, fam) {
+            return format!(
+                "{chosen} (движок для «{}» не создан, использован: {first})",
+                pref
+            );
+        }
+    }
+    chosen
+}
+
+/// Размеры кадра до/после предобработки из строки
+/// `diag frame src=WxH proc=WxH pad=… factor=…` (пустые строки, если нет).
+fn extract_frame(stderr: &str) -> (String, String) {
+    for line in stderr.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("diag frame src=") {
+            let mut it = rest.split_whitespace();
+            let src = it.next().unwrap_or("").to_string();
+            let proc = it
+                .find_map(|t| t.strip_prefix("proc="))
+                .unwrap_or("")
+                .to_string();
+            return (src, proc);
+        }
+    }
+    (String::new(), String::new())
+}
+
 /// Нормализует предпочтительный язык к семейству: «ru»/«Русский» → `ru`,
 /// «en»/«English» → `en`; всё остальное (включая «Авто»/«auto»/пустое) → `auto`.
 fn norm_lang_pref(pref: &str) -> &'static str {
@@ -651,9 +753,20 @@ pub fn pick_lang_tag(tags: &[String], pref: &str) -> Option<String> {
     }
 }
 
+/// Шаблон строки урона: «375 получает от цели Tippi 1,354,945 ед. урона.»
+/// Число урона может идти БЕЗ минуса, поэтому ник ограничен пробелом (а не
+/// числом/знаком): берём первый токен после шаблона.
+const DMG_PATTERN: &str = "получает от цели ";
+
 /// Имя убийцы из распознанного текста чата (None — шаблон не найден/пусто).
 pub fn parse_killer(text: &str) -> Option<String> {
     let lower = text.to_lowercase();
+    // Сначала строка урона: ник — первый токен после «получает от цели».
+    if let Some(pos) = lower.find(DMG_PATTERN) {
+        if let Some(name) = first_token_name(&text[pos + DMG_PATTERN.len()..]) {
+            return Some(name);
+        }
+    }
     for pat in KILLER_PATTERNS {
         if let Some(pos) = lower.find(pat) {
             // to_lowercase сохраняет длину для кириллицы/латиницы — смещения те же.
@@ -666,6 +779,22 @@ pub fn parse_killer(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Ник — первый токен после шаблона урона (до числа урона). Обязан содержать
+/// букву (кириллица/латиница), иначе это число урона, а не ник. Скобки/дефисы
+/// в нике сохраняются (чистка хвостовой пунктуации — в [`clean_name`]).
+fn first_token_name(rest: &str) -> Option<String> {
+    let token = rest.split_whitespace().next()?;
+    if !token.chars().any(|c| c.is_alphabetic()) {
+        return None;
+    }
+    let cleaned = clean_name(token);
+    if cleaned.chars().count() >= 2 {
+        Some(cleaned)
+    } else {
+        None
+    }
 }
 
 fn clean_name(s: &str) -> String {
@@ -698,20 +827,20 @@ pub fn detect_killer(
         return (None, None);
     }
     match recognize_text(bgra, w, h, lang_pref) {
-        Ok((text, _langs)) => {
-            if text.is_empty() {
+        Ok(outcome) => {
+            if outcome.text.is_empty() {
                 return (
                     None,
                     Some("OCR вернул пустой результат (пустой текст — не ошибка движка)".into()),
                 );
             }
-            match parse_killer(&text) {
+            match parse_killer(&outcome.text) {
                 Some(name) => (Some(name), None),
                 None => (
                     None,
                     Some(format!(
                         "шаблон убийцы не найден в распознанном тексте ({} символов)",
-                        text.chars().count()
+                        outcome.text.chars().count()
                     )),
                 ),
             }
@@ -755,6 +884,63 @@ mod tests {
         assert_eq!(parse_killer(""), None);
         assert_eq!(parse_killer("просто текст чата без шаблонов"), None);
         assert_eq!(parse_killer("slain by"), None);
+    }
+
+    #[test]
+    fn parse_killer_damage_line_extracts_nick() {
+        // Строка урона WITHOUT минуса перед числом — ник всё равно извлекается.
+        assert_eq!(
+            parse_killer("375 получает от цели Tippi 1,354,945 ед. урона.").as_deref(),
+            Some("Tippi")
+        );
+        // С минусом перед числом — тот же ник.
+        assert_eq!(
+            parse_killer("375 получает от цели Tippi -1,354,945 ед. урона.").as_deref(),
+            Some("Tippi")
+        );
+        // Ник со скобками/латиницей сохраняется.
+        assert_eq!(
+            parse_killer("[CLAN]Dark получает от цели byAmios 500 ед. урона.").as_deref(),
+            Some("byAmios")
+        );
+        // Кириллический ник.
+        assert_eq!(
+            parse_killer("игрок получает от цели Тёмный рыцарь 9,000 ед. урона.").as_deref(),
+            Some("Тёмный")
+        );
+        // Если после шаблона только число (никогда) — не ник.
+        assert_eq!(
+            parse_killer("375 получает от цели 1,354,945 ед. урона."),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_frame_parses_diag_frame_line() {
+        let stderr = "diag prep invert=1 mean=51\ndiag frame src=820x150 proc=2492x482 pad=16 factor=3\n";
+        assert_eq!(extract_frame(stderr), ("820x150".to_string(), "2492x482".to_string()));
+        // Нет строки frame — пустые строки.
+        assert_eq!(extract_frame("diag langs=[ru]\n"), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn lang_report_shows_real_tag_and_mismatch() {
+        // Обычный случай: тег из итоговой diag-строки.
+        let ok = "diag engine=yes lang=ru available=[en-US, ru]\n";
+        assert_eq!(lang_report(ok, "Русский"), "ru");
+        let ok_en = "diag engine=yes lang=en-US available=[en-US, ru]\n";
+        assert_eq!(lang_report(ok_en, "English"), "en-US");
+        // «Авто» — без проверки семейства.
+        assert_eq!(lang_report(ok, "Авто"), "ru");
+        // Фолбэк на diag pick, если итоговой строки нет.
+        let pick = "diag pick=en-US created=yes\n";
+        assert_eq!(lang_report(pick, "English"), "en-US");
+        // Движок для запрошенного языка не создан — явное предупреждение.
+        let mismatch = "diag langs=[en-US, ru]\ndiag pick=en-US created=yes\n";
+        let rep = lang_report(mismatch, "Русский");
+        assert!(rep.contains("en-US"));
+        assert!(rep.contains("не создан"));
+        assert!(rep.contains("Русский"));
     }
 
     #[test]

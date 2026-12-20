@@ -307,16 +307,20 @@ impl L2NotifierApp {
                         });
                     }
                 }
-                UiEvent::TestOcrResult(text, preview, millis, langs) => {
-                    // Результат «Тест OCR»: язык + время + распознанный текст
-                    // (или причина) + итоговая строка убийцы/причины; при
-                    // наличии кропа — мини-превью области чата (BGRA→RGBA).
+                UiEvent::TestOcrResult(text, preview, millis, langs, frame) => {
+                    // Результат «Тест OCR»: язык + размер кадра до/после
+                    // предобработки + время + сырой распознанный текст (или
+                    // причина) + итоговая строка убийцы/причины; при наличии
+                    // кропа — мини-превью области чата (BGRA→RGBA).
                     // Успех — когда монитор прислал кадр области (preview Some).
                     self.ocr_test_error = preview.is_none();
                     let mut display = text;
-                    if millis > 0 || !langs.is_empty() {
+                    if millis > 0 || !langs.is_empty() || !frame.is_empty() {
                         let lang_part = if langs.is_empty() { "—".to_string() } else { langs };
-                        display = format!("Язык: {lang_part} • Время: {millis} мс\n{display}");
+                        let frame_part = if frame.is_empty() { "—".to_string() } else { frame };
+                        display = format!(
+                            "Язык: {lang_part} • Кадр: {frame_part} px • Время: {millis} мс\n{display}"
+                        );
                     }
                     self.ocr_test_text = display;
                     self.ocr_preview = preview;

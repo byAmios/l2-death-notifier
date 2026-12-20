@@ -169,8 +169,9 @@ pub enum UiEvent {
     /// Результат кнопки «Тест OCR»: распознанный текст (или причина) +
     /// итоговая строка убийцы/причины + опциональный кроп области чата
     /// (BGRA-байты, ширина, высота) для мини-превью + время распознавания
-    /// в миллисекундах + выбранные теги языков OCR.
-    TestOcrResult(String, Option<(Vec<u8>, usize, usize)>, u128, String),
+    /// в миллисекундах + выбранные теги языков OCR + размер кадра
+    /// до/после предобработки («WxH → WxH», пусто если нет).
+    TestOcrResult(String, Option<(Vec<u8>, usize, usize)>, u128, String, String),
 }
 
 /// Детали запущенной тестовой «смерти» — для статуса «последний тест» в UI.
@@ -692,15 +693,16 @@ fn reject_test_discord(ui_tx: &mpsc::Sender<UiEvent>, text: &str) {
 
 /// Сообщает интерфейсу результат кнопки «Тест OCR»: распознанный текст или
 /// причину отклонения + опциональный кроп области чата для мини-превью +
-/// время распознавания (мс) + выбранные теги языков.
+/// время распознавания (мс) + выбранные теги языков + размер кадра.
 fn send_test_ocr(
     ui_tx: &mpsc::Sender<UiEvent>,
     text: String,
     preview: Option<(Vec<u8>, usize, usize)>,
     millis: u128,
     langs: String,
+    frame: String,
 ) {
-    let _ = ui_tx.send(UiEvent::TestOcrResult(text, preview, millis, langs));
+    let _ = ui_tx.send(UiEvent::TestOcrResult(text, preview, millis, langs, frame));
 }
 
 struct MonitorEngine {
@@ -982,7 +984,7 @@ impl MonitorEngine {
             .map(|c| c.clone())
             .unwrap_or_default();
         let Some(region) = cfg.chat_region.clone() else {
-            send_test_ocr(&self.ui_tx, "Область чата не выбрана".to_string(), None, 0, String::new());
+            send_test_ocr(&self.ui_tx, "Область чата не выбрана".to_string(), None, 0, String::new(), String::new());
             self.ctx.request_repaint();
             return;
         };
@@ -994,6 +996,7 @@ impl MonitorEngine {
                 None,
                 0,
                 String::new(),
+                String::new(),
             );
             self.ctx.request_repaint();
             return;
@@ -1004,6 +1007,7 @@ impl MonitorEngine {
                 "Область чата слишком мала (<8×8 px) — увеличьте область.".to_string(),
                 None,
                 0,
+                String::new(),
                 String::new(),
             );
             self.ctx.request_repaint();
@@ -1017,6 +1021,7 @@ impl MonitorEngine {
                 None,
                 0,
                 String::new(),
+                String::new(),
             );
             self.ctx.request_repaint();
             return;
@@ -1024,16 +1029,28 @@ impl MonitorEngine {
         // Время распознавания меряем вокруг самого OCR (до/после вызова).
         let started = Instant::now();
         match crate::ocr::recognize_text(&img.bgra, img.width, img.height, &cfg.ocr_language) {
-            Ok((text, langs)) => {
+            Ok(crate::ocr::OcrOutcome {
+                text,
+                langs,
+                frame_src,
+                frame_proc,
+            }) => {
                 let millis = started.elapsed().as_millis();
                 eprintln!(
-                    "[OCR] Тест: распознано {} символов за {} мс, язык [{}], область {}×{} px",
+                    "[OCR] Тест: распознано {} символов за {} мс, язык [{}], кадр {}→{} px",
                     text.chars().count(),
                     millis,
                     langs,
-                    cw,
-                    ch
+                    frame_src,
+                    frame_proc
                 );
+                // Сырой распознанный текст показываем ВСЕГДА (даже частичный
+                // или пустой) — диагностика «что именно прочитал OCR».
+                let raw = if text.trim().is_empty() {
+                    "(пусто — OCR не прочёл ни символа)".to_string()
+                } else {
+                    text.clone()
+                };
                 // Итоговая строка убийцы/причины — тот же parse_killer, что
                 // и в боевом конвейере смерти.
                 let killer_line = match crate::ocr::parse_killer(&text) {
@@ -1049,17 +1066,22 @@ impl MonitorEngine {
                         }
                     }
                 };
-                let payload = if text.trim().is_empty() {
-                    killer_line
+                // Размер кадра до/после предобработки для UI.
+                let frame = if frame_src.is_empty() {
+                    String::new()
+                } else if frame_proc.is_empty() {
+                    frame_src
                 } else {
-                    format!("{text}\n{killer_line}")
+                    format!("{frame_src} → {frame_proc}")
                 };
+                let payload = format!("{raw}\n{killer_line}");
                 send_test_ocr(
                     &self.ui_tx,
                     payload,
                     Some((img.bgra, img.width, img.height)),
                     millis,
                     langs,
+                    frame,
                 );
             }
             Err(e) => {
@@ -1079,6 +1101,7 @@ impl MonitorEngine {
                     None,
                     millis,
                     langs,
+                    String::new(),
                 );
             }
         }
