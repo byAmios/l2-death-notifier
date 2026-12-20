@@ -262,14 +262,18 @@ pub enum TrayState {
     Blue = 2,
     /// Совсем не работает: окно Lineage II не найдено или тревога не отправлена.
     Red = 3,
+    /// Тревога: HP ниже порога, смерть персонажа, защёлка смерти — розовый,
+    /// чтобы не путать с оранжевым «внимание» и красным «ошибка».
+    Pink = 4,
 }
 
 impl TrayState {
-    pub const ALL: [TrayState; 4] = [
+    pub const ALL: [TrayState; 5] = [
         TrayState::Green,
         TrayState::Orange,
         TrayState::Blue,
         TrayState::Red,
+        TrayState::Pink,
     ];
 
     pub fn index(self) -> usize {
@@ -282,6 +286,7 @@ impl TrayState {
             TrayState::Orange => "внимание",
             TrayState::Blue => "Telegram не подключён",
             TrayState::Red => "не работает",
+            TrayState::Pink => "тревога",
         }
     }
 
@@ -291,6 +296,7 @@ impl TrayState {
             TrayState::Orange => [246.0, 158.0, 44.0],
             TrayState::Blue => [60.0, 142.0, 240.0],
             TrayState::Red => [234.0, 74.0, 68.0],
+            TrayState::Pink => [255.0, 105.0, 180.0],
         }
     }
 }
@@ -328,11 +334,10 @@ pub fn presentation(token: &str, chat_id: &str, status: &MonitorStatus) -> TrayI
 
     let state = match status.state {
         MonitorState::Monitoring | MonitorState::AlertSent => TrayState::Green,
-        MonitorState::Starting
-        | MonitorState::HudNotFound
-        | MonitorState::LowHpConfirming
+        MonitorState::Starting | MonitorState::HudNotFound => TrayState::Orange,
+        MonitorState::LowHpConfirming
         | MonitorState::SendingAlert
-        | MonitorState::AlertArmed => TrayState::Orange,
+        | MonitorState::AlertArmed => TrayState::Pink,
         MonitorState::NoGameWindow | MonitorState::AlertSendFailed => TrayState::Red,
     };
     let headline = status.headline.trim();
@@ -647,7 +652,7 @@ fn current_info(info: &Arc<Mutex<TrayInfo>>) -> TrayInfo {
     }
 }
 
-unsafe fn cleanup_tray(hwnd: HWND, icons: &[HICON; 4], hinst: HINSTANCE) {
+unsafe fn cleanup_tray(hwnd: HWND, icons: &[HICON; 5], hinst: HINSTANCE) {
     if !hwnd.is_null() {
         DestroyWindow(hwnd);
     }
@@ -662,7 +667,7 @@ unsafe fn cleanup_tray(hwnd: HWND, icons: &[HICON; 4], hinst: HINSTANCE) {
     }
 }
 
-unsafe fn init_tray_runtime() -> Result<(HWND, [HICON; 4], HINSTANCE), String> {
+unsafe fn init_tray_runtime() -> Result<(HWND, [HICON; 5], HINSTANCE), String> {
     let hinst = GetModuleHandleW(null());
     if hinst.is_null() {
         return Err("не удалось получить дескриптор модуля процесса".to_string());
@@ -705,7 +710,7 @@ unsafe fn init_tray_runtime() -> Result<(HWND, [HICON; 4], HINSTANCE), String> {
         return Err("не удалось создать служебное окно трея".to_string());
     }
 
-    let mut icons: [HICON; 4] = [null_mut(); 4];
+    let mut icons: [HICON; 5] = [null_mut(); 5];
     for (i, state) in TrayState::ALL.iter().enumerate() {
         let rgba = make_tray_rgba(*state);
         match create_icon_from_rgba(&rgba) {
@@ -967,9 +972,9 @@ mod tests {
             (MonitorState::AlertSent, TrayState::Green),
             (MonitorState::Starting, TrayState::Orange),
             (MonitorState::HudNotFound, TrayState::Orange),
-            (MonitorState::LowHpConfirming, TrayState::Orange),
-            (MonitorState::SendingAlert, TrayState::Orange),
-            (MonitorState::AlertArmed, TrayState::Orange),
+            (MonitorState::LowHpConfirming, TrayState::Pink),
+            (MonitorState::SendingAlert, TrayState::Pink),
+            (MonitorState::AlertArmed, TrayState::Pink),
             (MonitorState::NoGameWindow, TrayState::Red),
             (MonitorState::AlertSendFailed, TrayState::Red),
         ];

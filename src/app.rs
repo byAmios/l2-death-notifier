@@ -39,6 +39,9 @@ const RED: Color32 = Color32::from_rgb(230, 78, 67);
 const RED_DARK: Color32 = Color32::from_rgb(96, 34, 34);
 const GREEN: Color32 = Color32::from_rgb(78, 196, 132);
 const AMBER: Color32 = Color32::from_rgb(240, 176, 64);
+/// Розовый тревоги: HP < 15% / смерть персонажа / защёлка смерти (#FF69B4).
+/// Отдельный от оранжевого «внимание» и красного «ошибка/дисконнект».
+const ALERT_PINK: Color32 = Color32::from_rgb(255, 105, 180);
 const BLUE: Color32 = Color32::from_rgb(48, 126, 212);
 const BLUE_DISABLED: Color32 = Color32::from_rgb(40, 54, 74);
 const RED_DISABLED: Color32 = Color32::from_rgb(54, 38, 40);
@@ -983,7 +986,7 @@ impl L2NotifierApp {
                     Severity::Ok => ("РАБОТАЕТ", GREEN, Color32::from_rgb(20, 44, 36)),
                     Severity::Info => ("ЗАПУСК", Color32::from_rgb(120, 176, 240), Color32::from_rgb(22, 36, 56)),
                     Severity::Warn => ("ВНИМАНИЕ", AMBER, Color32::from_rgb(52, 42, 20)),
-                    Severity::Danger => ("ТРЕВОГА", RED, Color32::from_rgb(58, 26, 28)),
+                    Severity::Danger => ("ТРЕВОГА", ALERT_PINK, Color32::from_rgb(64, 26, 48)),
                 };
                 egui::Frame::new()
                     .fill(bg)
@@ -1014,7 +1017,7 @@ impl L2NotifierApp {
                     "i",
                 ),
                 Severity::Warn => (AMBER, Color32::from_rgb(56, 44, 20), "!"),
-                Severity::Danger => (RED, Color32::from_rgb(64, 26, 28), "!"),
+                Severity::Danger => (ALERT_PINK, Color32::from_rgb(64, 26, 48), "!"),
             };
             ui.horizontal(|ui| {
                 let (icon_rect, _) =
@@ -1074,7 +1077,7 @@ impl L2NotifierApp {
             let hp = self.status.hp_percent;
             let (hp_color, state_text, state_color) = match hp {
                 None => (DIM, "нет данных HUD", DIM),
-                Some(v) if v < HP_ALERT_PERCENT => (RED, "НИЖЕ ПОРОГА", RED),
+                Some(v) if v < HP_ALERT_PERCENT => (ALERT_PINK, "НИЖЕ ПОРОГА", ALERT_PINK),
                 Some(v) if v < 35.0 => (AMBER, "низкий уровень", AMBER),
                 Some(_) => (TEXT, "в норме", GREEN),
             };
@@ -1847,7 +1850,7 @@ fn hp_bar(ui: &mut egui::Ui, hp_percent: Option<f32>) {
             let mut fill_rect = rect;
             fill_rect.set_width((rect.width() * frac).max(5.0).min(rect.width()));
             let fill_color = if hp < HP_ALERT_PERCENT {
-                RED
+                ALERT_PINK
             } else if hp < 35.0 {
                 AMBER
             } else {
