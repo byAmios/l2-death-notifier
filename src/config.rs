@@ -98,6 +98,11 @@ pub struct StartupConfig {
     /// Область чата для OCR убийцы (ключ `"ChatRegion"`): те же доли
     /// клиентской области, что и у `"scan_region"`.
     pub chat_region: Option<ScanRegion>,
+    /// Предпочтительный язык OCR убийцы (ключ `"OcrLanguage"`, по умолчанию
+    /// `"Авто"`): `"Авто"` — авторежим (ru* → be* → uk* → en* → любой),
+    /// `"Русский"`/`"English"` — принудительная семья языков. Старые
+    /// конфиги с тегами `"ru"`/`"en"` тоже читаются (нормализация в ocr.rs).
+    pub ocr_language: String,
     /// Путь, откуда реально загружены настройки (для подписи в интерфейсе).
     pub source: Option<PathBuf>,
 }
@@ -113,6 +118,7 @@ impl Default for StartupConfig {
             min_alert_interval_sec: 300,
             enable_killer_ocr: false,
             chat_region: None,
+            ocr_language: "Авто".to_string(),
             source: None,
         }
     }
@@ -287,6 +293,19 @@ pub fn save_enable_killer_ocr(
         None => default_config_path()?,
     };
     write_enable_killer_ocr(&path, enabled)
+        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Сохраняет предпочтительный язык OCR убийцы в ключ `"OcrLanguage"`
+/// config.json, не трогая остальные ключи (BotToken, ChatId и прочее) —
+/// по образцу `save_chat_region`.
+pub fn save_ocr_language(lang: &str, source: Option<&str>) -> Result<PathBuf, String> {
+    let path = match source {
+        Some(p) => PathBuf::from(p),
+        None => default_config_path()?,
+    };
+    write_ocr_language(&path, lang)
         .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -490,6 +509,31 @@ fn write_chat_region(path: &Path, region: Option<&ScanRegion>) -> Result<(), Str
     Ok(())
 }
 
+/// Записывает/обновляет ключ `OcrLanguage` в JSON-объект, сохраняя остальные
+/// ключи (запись атомарная, как и у прочих сохранений).
+fn write_ocr_language(path: &Path, lang: &str) -> Result<(), String> {
+    let mut root = if path.exists() {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        match value {
+            serde_json::Value::Object(map) => map,
+            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
+        }
+    } else {
+        serde_json::Map::new()
+    };
+    root.insert(
+        "OcrLanguage".to_string(),
+        serde_json::Value::String(lang.to_string()),
+    );
+    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
+    text.push('\n');
+    write_json_atomic(path, &text)?;
+    Ok(())
+}
+
 /// Разбирает ключ `HpRegion` из JSON-значения config.json.
 fn parse_hp_region(value: &serde_json::Value) -> Option<HudRegion> {
     let obj = value.get("HpRegion")?;
@@ -581,6 +625,14 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
         .and_then(|v| v.as_u64())
         .map(|v| v as u32)
         .unwrap_or(300);
+    // Язык OCR: отсутствует/пустой/не-строка — по умолчанию «Авто».
+    let ocr_language = value
+        .get("OcrLanguage")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Авто")
+        .to_string();
 
     let token = if token.starts_with("PUT_") { String::new() } else { token };
     let chat_id = if chat_id.starts_with("PUT_") { String::new() } else { chat_id };
@@ -601,6 +653,7 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
         min_alert_interval_sec,
         enable_killer_ocr,
         chat_region,
+        ocr_language,
         source: None,
     })
 }
@@ -794,6 +847,36 @@ mod tests {
         assert_eq!(value["EnableKillerOcr"], true);
         let cfg = read_config(&path).unwrap();
         assert!(cfg.chat_region.is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn ocr_language_default_and_roundtrip() {
+        let path = temp_config("ocr-lang");
+        // Ключ отсутствует: ocr_language по умолчанию «Авто».
+        std::fs::write(&path, r#"{"BotToken":"1:A","ChatId":"2"}"#).unwrap();
+        let cfg = read_config(&path).unwrap();
+        assert_eq!(cfg.ocr_language, "Авто");
+
+        // Запись языка не трогает остальные ключи.
+        write_ocr_language(&path, "Русский").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["OcrLanguage"], "Русский");
+        assert_eq!(value["BotToken"], "1:A");
+        assert_eq!(value["ChatId"], "2");
+        let cfg = read_config(&path).unwrap();
+        assert_eq!(cfg.ocr_language, "Русский");
+
+        // Старый конфиг с тегом «ru» тоже читается (обратная совместимость).
+        std::fs::write(&path, r#"{"OcrLanguage":"ru","BotToken":"1:A"}"#).unwrap();
+        let cfg = read_config(&path).unwrap();
+        assert_eq!(cfg.ocr_language, "ru");
+
+        // Пустая строка — тоже «Авто».
+        std::fs::write(&path, r#"{"OcrLanguage":"","BotToken":"1:A"}"#).unwrap();
+        let cfg = read_config(&path).unwrap();
+        assert_eq!(cfg.ocr_language, "Авто");
         cleanup(&path);
     }
 

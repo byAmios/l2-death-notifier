@@ -166,9 +166,11 @@ pub enum UiEvent {
     /// Тестовый дисконнект запущен: имитация нарисована на копии кадра,
     /// детектор распознал её сам, запрос поставлен в очередь Telegram.
     TestDisconnectFired(TestDeathNotice),
-    /// Результат кнопки «Тест OCR»: распознанный текст + опциональный кроп
-    /// области чата (BGRA-байты, ширина, высота) для мини-превью в интерфейсе.
-    TestOcrResult(String, Option<(Vec<u8>, usize, usize)>),
+    /// Результат кнопки «Тест OCR»: распознанный текст (или причина) +
+    /// итоговая строка убийцы/причины + опциональный кроп области чата
+    /// (BGRA-байты, ширина, высота) для мини-превью + время распознавания
+    /// в миллисекундах + выбранные теги языков OCR.
+    TestOcrResult(String, Option<(Vec<u8>, usize, usize)>, u128, String),
 }
 
 /// Детали запущенной тестовой «смерти» — для статуса «последний тест» в UI.
@@ -236,6 +238,9 @@ pub struct MonitorConfig {
     /// Область чата для OCR убийцы: доли клиентской области окна L2
     /// (None — область не выбрана, OCR не вызывается).
     pub chat_region: Option<ScanRegion>,
+    /// Предпочтительный язык OCR убийцы («Авто»/«Русский»/«English»;
+    /// старые теги «ru»/«en» тоже нормализуются в ocr.rs).
+    pub ocr_language: String,
 }
 
 impl Default for MonitorConfig {
@@ -249,6 +254,7 @@ impl Default for MonitorConfig {
             min_alert_interval_sec: 300,
             enable_killer_ocr: false,
             chat_region: None,
+            ocr_language: "Авто".to_string(),
         }
     }
 }
@@ -685,13 +691,16 @@ fn reject_test_discord(ui_tx: &mpsc::Sender<UiEvent>, text: &str) {
 }
 
 /// Сообщает интерфейсу результат кнопки «Тест OCR»: распознанный текст или
-/// причину отклонения + опциональный кроп области чата для мини-превью.
+/// причину отклонения + опциональный кроп области чата для мини-превью +
+/// время распознавания (мс) + выбранные теги языков.
 fn send_test_ocr(
     ui_tx: &mpsc::Sender<UiEvent>,
     text: String,
     preview: Option<(Vec<u8>, usize, usize)>,
+    millis: u128,
+    langs: String,
 ) {
-    let _ = ui_tx.send(UiEvent::TestOcrResult(text, preview));
+    let _ = ui_tx.send(UiEvent::TestOcrResult(text, preview, millis, langs));
 }
 
 struct MonitorEngine {
@@ -962,22 +971,18 @@ impl MonitorEngine {
     }
 
     /// «Тест OCR»: снимает выбранную область чата первого окна L2 и
-    /// распознаёт её текстом (без отправки в Telegram). Порядок проверок —
-    /// как у остальных тестов: сначала причина «OCR выключен», затем
-    /// «область не выбрана», затем поиск окна и захват.
+    /// распознаёт её текстом (без отправки в Telegram). Gate «OCR
+    /// отключён переключателем» УБРАН: тест — диагностика, он работает и
+    /// при enable_killer_ocr=false. Порядок проверок — как у остальных
+    /// тестов: сначала «область не выбрана», затем поиск окна и захват.
     fn run_test_ocr(&mut self) {
         let cfg = self
             .shared
             .lock()
             .map(|c| c.clone())
             .unwrap_or_default();
-        if !cfg.enable_killer_ocr {
-            send_test_ocr(&self.ui_tx, "OCR отключён переключателем".to_string(), None);
-            self.ctx.request_repaint();
-            return;
-        }
         let Some(region) = cfg.chat_region.clone() else {
-            send_test_ocr(&self.ui_tx, "Область чата не выбрана".to_string(), None);
+            send_test_ocr(&self.ui_tx, "Область чата не выбрана".to_string(), None, 0, String::new());
             self.ctx.request_repaint();
             return;
         };
@@ -987,6 +992,8 @@ impl MonitorEngine {
                 &self.ui_tx,
                 "Окно Lineage II не найдено — запустите игру и попробуйте снова.".to_string(),
                 None,
+                0,
+                String::new(),
             );
             self.ctx.request_repaint();
             return;
@@ -996,6 +1003,8 @@ impl MonitorEngine {
                 &self.ui_tx,
                 "Область чата слишком мала (<8×8 px) — увеличьте область.".to_string(),
                 None,
+                0,
+                String::new(),
             );
             self.ctx.request_repaint();
             return;
@@ -1006,23 +1015,63 @@ impl MonitorEngine {
                 &self.ui_tx,
                 "Не удалось снять область чата (окно вне экрана или GDI недоступен).".to_string(),
                 None,
+                0,
+                String::new(),
             );
             self.ctx.request_repaint();
             return;
         };
-        match crate::ocr::recognize_text(&img.bgra, img.width, img.height) {
-            Ok(text) => {
+        // Время распознавания меряем вокруг самого OCR (до/после вызова).
+        let started = Instant::now();
+        match crate::ocr::recognize_text(&img.bgra, img.width, img.height, &cfg.ocr_language) {
+            Ok((text, langs)) => {
+                let millis = started.elapsed().as_millis();
                 eprintln!(
-                    "[OCR] Тест: распознано {} символов, область {}×{} px",
+                    "[OCR] Тест: распознано {} символов за {} мс, язык [{}], область {}×{} px",
                     text.chars().count(),
+                    millis,
+                    langs,
                     cw,
                     ch
                 );
-                send_test_ocr(&self.ui_tx, text, Some((img.bgra, img.width, img.height)));
+                // Итоговая строка убийцы/причины — тот же parse_killer, что
+                // и в боевом конвейере смерти.
+                let killer_line = match crate::ocr::parse_killer(&text) {
+                    Some(name) => format!("Убийца: {name}"),
+                    None => {
+                        if text.trim().is_empty() {
+                            "Убийца: не определён (OCR вернул пустой результат)".to_string()
+                        } else {
+                            format!(
+                                "Убийца: не определён (шаблон не найден в {} симв.)",
+                                text.chars().count()
+                            )
+                        }
+                    }
+                };
+                let payload = if text.trim().is_empty() {
+                    killer_line
+                } else {
+                    format!("{text}\n{killer_line}")
+                };
+                send_test_ocr(
+                    &self.ui_tx,
+                    payload,
+                    Some((img.bgra, img.width, img.height)),
+                    millis,
+                    langs,
+                );
             }
             Err(e) => {
+                let millis = started.elapsed().as_millis();
                 eprintln!("[OCR] Тест: ошибка распознавания: {e}");
-                send_test_ocr(&self.ui_tx, format!("Ошибка OCR: {e}"), None);
+                send_test_ocr(
+                    &self.ui_tx,
+                    format!("Ошибка OCR: {e}"),
+                    None,
+                    millis,
+                    String::new(),
+                );
             }
         }
         self.ctx.request_repaint();
@@ -1693,6 +1742,7 @@ impl MonitorEngine {
                                                 &img.bgra,
                                                 img.width,
                                                 img.height,
+                                                &cfg.ocr_language,
                                             );
                                             if name.is_none() {
                                                 let why = reason.unwrap_or_else(|| "причина неизвестна".into());

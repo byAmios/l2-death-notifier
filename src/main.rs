@@ -55,6 +55,7 @@ fn main() {
         min_alert_interval_sec: startup.min_alert_interval_sec,
         enable_killer_ocr: startup.enable_killer_ocr,
         chat_region: startup.chat_region.clone(),
+        ocr_language: startup.ocr_language.clone(),
     }));
 
     let (tg_tx, tg_rx) = mpsc::channel::<TelegramRequest>();

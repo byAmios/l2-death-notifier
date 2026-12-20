@@ -137,6 +137,9 @@ pub struct L2NotifierApp {
     /// Флаг «Определять убийцу по чату (OCR)»: при false путь OCR не
     /// выполняется вовсе (запись в config.json — сразу при переключении).
     enable_killer_ocr: bool,
+    /// Предпочтительный язык OCR убийцы («Авто»/«Русский»/«English»):
+    /// запись в config.json — сразу при нажатии кнопки выбора.
+    ocr_language: String,
     /// Область чата для OCR убийцы: доли клиентской области окна L2.
     chat_region: Option<ScanRegion>,
     /// Состояние второго (независимого) редактора — области чата.
@@ -217,6 +220,7 @@ impl L2NotifierApp {
             region_feedback: None,
             region_capture_rx: None,
             enable_killer_ocr: startup.enable_killer_ocr,
+            ocr_language: startup.ocr_language,
             chat_region: startup.chat_region,
             chat_region_editor: None,
             chat_region_capture_rx: None,
@@ -303,12 +307,18 @@ impl L2NotifierApp {
                         });
                     }
                 }
-                UiEvent::TestOcrResult(text, preview) => {
-                    // Результат «Тест OCR»: текст в строку под кнопкой; при
+                UiEvent::TestOcrResult(text, preview, millis, langs) => {
+                    // Результат «Тест OCR»: язык + время + распознанный текст
+                    // (или причина) + итоговая строка убийцы/причины; при
                     // наличии кропа — мини-превью области чата (BGRA→RGBA).
                     // Успех — когда монитор прислал кадр области (preview Some).
                     self.ocr_test_error = preview.is_none();
-                    self.ocr_test_text = text;
+                    let mut display = text;
+                    if millis > 0 || !langs.is_empty() {
+                        let lang_part = if langs.is_empty() { "—".to_string() } else { langs };
+                        display = format!("Язык: {lang_part} • Время: {millis} мс\n{display}");
+                    }
+                    self.ocr_test_text = display;
                     self.ocr_preview = preview;
                     self.ocr_preview_tex = self
                         .ocr_preview
@@ -459,6 +469,9 @@ impl L2NotifierApp {
             }
             if cfg.enable_killer_ocr != self.enable_killer_ocr {
                 cfg.enable_killer_ocr = self.enable_killer_ocr;
+            }
+            if cfg.ocr_language != self.ocr_language {
+                cfg.ocr_language = self.ocr_language.clone();
             }
             if cfg.chat_region != self.chat_region {
                 cfg.chat_region = self.chat_region.clone();
@@ -854,6 +867,31 @@ impl L2NotifierApp {
         }
     }
 
+    /// Выбор языка OCR («Авто»/«Русский»/«English»): сразу пишет в общую
+    /// конфигурацию монитора и в config.json (один ключ `OcrLanguage`,
+    /// остальные не трогаются — по образцу `toggle_killer_ocr`).
+    fn set_ocr_language(&mut self, lang: &str) {
+        if self.ocr_language == lang {
+            return;
+        }
+        self.ocr_language = lang.to_string();
+        if let Ok(mut cfg) = self.shared.lock() {
+            cfg.ocr_language = lang.to_string();
+        }
+        match config::save_ocr_language(lang, self.config_source_str()) {
+            Ok(path) => {
+                self.config_source = Some(path.clone());
+                self.ocr_feedback = Some(SaveOutcome {
+                    ok: true,
+                    text: format!("Язык OCR: {lang} (записано в {})", path.display()),
+                });
+            }
+            Err(e) => {
+                self.ocr_feedback = Some(SaveOutcome { ok: false, text: e });
+            }
+        }
+    }
+
     /// Кнопка «Тест OCR»: отправляет сигнал в фоновый монитор тем же
     /// конвейером каналов, что и кнопки тестов смерти/дисконнекта. Кулдауна
     /// нет; результат придёт событием `UiEvent::TestOcrResult`.
@@ -993,6 +1031,7 @@ impl L2NotifierApp {
     /// области чата, «Тест OCR», результат теста и мини-превью области.
     fn ocr_controls_card(&mut self, ui: &mut egui::Ui) {
         let mut ocr_toggle_clicked = false;
+        let mut lang_clicked: Option<String> = None;
         let mut pick_chat = false;
         let mut reset_chat = false;
         let mut test_clicked = false;
@@ -1068,6 +1107,43 @@ impl L2NotifierApp {
             if toggle.clicked() {
                 ocr_toggle_clicked = true;
             }
+            // Строка выбора языка OCR: три компактные кнопки, активная —
+            // залита зелёным; нажатие сразу пишет в config.json.
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Язык OCR:").size(12.0).color(MUTED));
+                ui.add_space(4.0);
+                for (value, label) in [("Авто", "Авто"), ("Русский", "Русский"), ("English", "English")] {
+                    let active = self.ocr_language == value;
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .size(12.0)
+                            .color(if active {
+                                Color32::from_rgb(232, 250, 240)
+                            } else {
+                                TEXT
+                            }),
+                    )
+                    .fill(if active {
+                        Color32::from_rgb(30, 102, 74)
+                    } else {
+                        INPUT_BG
+                    })
+                    .corner_radius(CornerRadius::same(8))
+                    .stroke(Stroke::new(
+                        1.0,
+                        if active {
+                            Color32::from_rgb(72, 184, 132)
+                        } else {
+                            INPUT_BORDER
+                        },
+                    ));
+                    if !active && ui.add(btn).clicked() {
+                        lang_clicked = Some(value.to_string());
+                    }
+                    ui.add_space(4.0);
+                }
+            });
             ui.add_space(5.0);
             ui.horizontal(|ui| {
                 let pick_resp = ui.add(
@@ -1135,6 +1211,9 @@ impl L2NotifierApp {
         });
         if ocr_toggle_clicked {
             self.toggle_killer_ocr();
+        }
+        if let Some(lang) = lang_clicked {
+            self.set_ocr_language(&lang);
         }
         if pick_chat {
             self.open_chat_region_editor();

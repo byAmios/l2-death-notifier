@@ -132,6 +132,29 @@ unsafe extern "system" {
     ) -> BOOL;
 }
 
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> i32;
+    fn CoUninitialize();
+}
+
+/// COINIT_MULTITHREADED: многопоточная apartment COM (для рабочих потоков).
+const COINIT_MULTITHREADED: u32 = 0;
+
+/// Инициализирует COM (MTA) в текущем потоке; true — успех (S_OK).
+/// Апартмент потока интерфейса НЕ можно использовать как гарантию: рабочий
+/// поток, вызывающий OCR, обязан инициализировать COM сам — только так
+/// WinRT-движок в дочернем процессе не получит сюрпризов при создании.
+pub fn com_init_mta() -> bool {
+    unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) == 0 }
+}
+
+/// Деинициализирует COM в текущем потоке — только после успешной
+/// `com_init_mta` (иначе счётчик apartment уйдёт в минус).
+pub fn com_uninit() {
+    unsafe { CoUninitialize() };
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
