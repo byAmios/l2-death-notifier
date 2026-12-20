@@ -3,13 +3,17 @@
 //!
 //! Движок: дочерний PowerShell с WinRT-проекцией Windows PowerShell 5.1
 //! (Windows.Storage.Streams → BitmapDecoder → OcrEngine.RecognizeAsync).
-//! Кадр чата ПРЕДОБРАБАТЫВАЕТСЯ в Rust ([`preprocess_bgra`]): grayscale,
-//! авто-инверсия (тёмный фон -> светлый) и растяжка контраста — это быстро
-//! (единицы мс). Посимвольный цикл в PowerShell давал ~5 с на кроп ~1 млн px
-//! и ловил таймаут 6 с, поэтому он вынесен в Rust. Кадр записывается как BMP,
-//! а PowerShell делает только быстрые GDI-операции: апскейл мелкого текста
-//! в 2-3 раза (пропорции сохраняются, лимит ~2600 px соблюдается) и белое
-//! поле (padding) вокруг; затем WinRT OCR и распознанный текст в stdout.
+//! Кадр чата ПРЕДОБРАБАТЫВАЕТСЯ ЦЕЛИКОМ в Rust ([`preprocess_bgra`] +
+//! [`upscale_and_pad`]): grayscale, авто-инверсия (тёмный фон -> светлый,
+//! текст тёмный), растяжка контраста, alpha=255 каждому пикселю, апскейл
+//! мелкого текста в 2-3 раза (пропорции сохраняются, лимит ~2600 px) и белое
+//! поле (padding 16 px). Это быстро (единицы мс); посимвольный цикл в
+//! PowerShell давал ~5 с на кроп ~1 млн px и ловил таймаут 6 с. Готовый BMP
+//! пишется во временный файл, PowerShell-скрипт запускается через `-File`
+//! (не `-Command`: встроенные кавычки ломались при разборе аргументов),
+//! WinRT-декодер (WIC) читает BMP напрямую → OcrEngine.RecognizeAsync →
+//! распознанный текст в stdout. Stdout/stderr дочернего процесса ОБЯЗАТЕЛЬНО
+//! piped: без этого `wait_with_output()` возвращает пустые буферы.
 //!
 //! Порядок создания движка (зеркалится в [`pick_lang_tag`]):
 //! СНАЧАЛА AvailableRecognizerLanguages → сбор тегов; затем кандидаты по
@@ -105,11 +109,22 @@ pub fn write_bmp(path: &Path, bgra: &[u8], w: usize, h: usize) -> Result<(), Str
 /// в PS 5.1 занимал ~5 с и ловил таймаут 6 с (замер на 900×300 -> 1832×632).
 /// В Rust тот же объём — единицы миллисекунд. Жёсткая бинаризация порогом
 /// замерами ВРЕДИЛА распознаванию мелкого текста (терлись сглаженные края
-/// букв), поэтому только плавная растяжка контраста.
+/// букв), поэтому основной режим — плавная растяжка контраста; жёсткий порог
+/// применяется только как спасение, если кадр вырожден (нет чёрных или белых
+/// пикселей).
 ///
-/// Возвращает (обработанный BGRA, invert, mean_яркость). Инверсия включается,
-/// когда средняя яркость кадра < 128 (тёмный полупрозрачный фон L2-чата).
-fn preprocess_bgra(bgra: &[u8], w: usize, h: usize) -> (Vec<u8>, bool, i32) {
+/// Возвращает [`Prep`] (BGRA, флаги/статистика для diag-строки). Инверсия
+/// включается, когда средняя яркость кадра < 128 (тёмный полупрозрачный фон
+/// L2-чата). Alpha каждого пикселя принудительно 255.
+struct Prep {
+    pixels: Vec<u8>,
+    invert: bool,
+    mean: i32,
+    white: usize,
+    black: usize,
+}
+
+fn preprocess_bgra(bgra: &[u8], w: usize, h: usize) -> Prep {
     let n = w.saturating_mul(h);
     // Средняя яркость (люминанс Rec.601) для решения об инверсии.
     let mut sum = 0.0f64;
@@ -136,9 +151,107 @@ fn preprocess_bgra(bgra: &[u8], w: usize, h: usize) -> (Vec<u8>, bool, i32) {
         out.push(v); // R
         out.push(v); // G
         out.push(v); // B
-        out.push(255); // A
+        out.push(255); // A — GDI-буфер часто с alpha=0; OCR с alpha=0 видит пустоту
     }
-    (out, invert, mean.round() as i32)
+    // Проверка, что после предобработки есть и белые, и чёрные пиксели
+    // (не сплошной фон). Если кадр вырожден — жёсткая бинаризация по среднему
+    // как спасение (основной режим — плавный контраст, он читается лучше).
+    let mut white = 0usize;
+    let mut black = 0usize;
+    for px in out.chunks_exact(4) {
+        if px[0] >= 250 {
+            white += 1;
+        } else if px[0] <= 5 {
+            black += 1;
+        }
+    }
+    if white == 0 || black == 0 {
+        let thr = mean.round().clamp(0.0, 255.0) as u8;
+        for px in out.chunks_exact_mut(4) {
+            let v = if px[0] >= thr { 255 } else { 0 };
+            px[0] = v;
+            px[1] = v;
+            px[2] = v;
+        }
+        white = 0;
+        black = 0;
+        for px in out.chunks_exact(4) {
+            if px[0] >= 250 {
+                white += 1;
+            } else if px[0] <= 5 {
+                black += 1;
+            }
+        }
+    }
+    Prep {
+        pixels: out,
+        invert,
+        mean: mean.round() as i32,
+        white,
+        black,
+    }
+}
+
+/// Апскейл в 2–3 раза (мелкий шрифт чата L2 иначе не распознаётся) с
+/// сохранением пропорций + белое поле (padding 16 px) вокруг. Лимит Windows
+/// OCR ~2600 px соблюдается на любом разрешении/DPI.
+///
+/// Делается в Rust билинейной интерполяцией: результат — ровно тот кадр,
+/// который уходит в OCR, и он же показывается мини-превью в UI.
+/// Возвращает `(BGRA, proc_w, proc_h, factor)`.
+fn upscale_and_pad(px: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize, f64) {
+    const PAD: usize = 16;
+    let max_content = 2600 - 2 * PAD;
+    let mut factor = if w < 900 {
+        3.0
+    } else if w < 1400 {
+        2.0
+    } else {
+        1.0
+    };
+    if (w as f64) * factor > max_content as f64 {
+        factor = (max_content as f64 / w as f64).max(1.0);
+    }
+    let mut cw = ((w as f64) * factor).round() as usize;
+    let mut ch = ((h as f64) * factor).round() as usize;
+    if ch > max_content {
+        let hs = max_content as f64 / ch as f64;
+        cw = ((cw as f64) * hs).round() as usize;
+        ch = max_content;
+    }
+    let cw = cw.max(1);
+    let ch = ch.max(1);
+    let pw = cw + 2 * PAD;
+    let ph = ch + 2 * PAD;
+    let mut out = vec![255u8; pw * ph * 4];
+    // Билинейный ресемплинг: out(cx,cy) <- px(u,v), u=(cx+0.5)/scale-0.5.
+    let sx = w as f64 / cw as f64;
+    let sy = h as f64 / ch as f64;
+    let gray = |x: usize, y: usize| -> f64 {
+        let i = (y * w + x) * 4;
+        px[i] as f64
+    };
+    for cy in 0..ch {
+        let fy = ((cy as f64 + 0.5) * sy - 0.5).clamp(0.0, (h - 1) as f64);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let wy = fy - y0 as f64;
+        for cx in 0..cw {
+            let fx = ((cx as f64 + 0.5) * sx - 0.5).clamp(0.0, (w - 1) as f64);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let wx = fx - x0 as f64;
+            let top = gray(x0, y0) * (1.0 - wx) + gray(x1, y0) * wx;
+            let bot = gray(x0, y1) * (1.0 - wx) + gray(x1, y1) * wx;
+            let v = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            let o = ((cy + PAD) * pw + (cx + PAD)) * 4;
+            out[o] = v;
+            out[o + 1] = v;
+            out[o + 2] = v;
+            out[o + 3] = 255;
+        }
+    }
+    (out, pw, ph, factor)
 }
 
 const OCR_SCRIPT: &str = r#"
@@ -149,56 +262,22 @@ $ErrorActionPreference = 'Stop'
 # к нему отношения не имеет); апартмент виден в отчёте теста OCR.
 [Console]::Error.WriteLine("diag ps=$($PSVersionTable.PSVersion) apartment=$([System.Threading.Thread]::CurrentThread.ApartmentState)")
 try {
-    Add-Type -AssemblyName System.Drawing
     # WinRT-мост AsTask живёт в System.Runtime.WindowsRuntime; в Windows
     # PowerShell 5.1 его нужно загрузить явно, иначе [System.WindowsRuntimeSystemExtensions]
     # не находится (и весь OCR падает с исключением).
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
-    $src = New-Object System.Drawing.Bitmap '__PATH__'
-    # Предобработка ПИКСЕЛЕЙ (grayscale + авто-инверсия + контраст) выполнена
-    # в Rust до записи BMP: посимвольный цикл в PowerShell на кропе ~1 млн px
-    # занимал ~5 с и ловил таймаут 6 с. Здесь остаются только быстрые GDI-
-    # операции: апскейл 2-3x для мелкого текста и белое поле (padding).
-    # Лимит Windows OCR ~2600 px соблюдается на любом разрешении/DPI.
-    $srcW = [int]$src.Width
-    $srcH = [int]$src.Height
-    $pad = 16
-    # Фактор апскейла: чем меньше кроп, тем сильнее увеличиваем, но не выходим
-    # за лимит ~2600 px (вместе с padding).
-    $factor = 1
-    if ($srcW -lt 900) { $factor = 3 } elseif ($srcW -lt 1400) { $factor = 2 }
-    $maxContent = 2600 - 2 * $pad
-    if ($srcW * $factor -gt $maxContent) { $factor = [Math]::Max(1.0, $maxContent / $srcW) }
-    $w = [int][Math]::Round($srcW * $factor)
-    $h = [int][Math]::Round($srcH * $factor)
-    if ($h -gt $maxContent) {
-        $hs = $maxContent / $h
-        $w = [int][Math]::Round($w * $hs)
-        $h = [int]$maxContent
-    }
-    # Контент: апскейл уже предобработанного (grayscale/инверсия/контраст в
-    # Rust) кадра через GDI (быстро, без посимвольного цикла).
-    $big = New-Object System.Drawing.Bitmap $w, $h
-    $g = [System.Drawing.Graphics]::FromImage($big)
-    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
-    $g.DrawImage($src, 0, 0, $w, $h)
-    $g.Dispose(); $src.Dispose()
-    [Console]::Error.WriteLine("diag prep invert=__INVERT__ mean=__MEAN__ (в Rust)")
-    # Белое поле (padding) вокруг обработанного контента.
-    $procW = $w + 2 * $pad
-    $procH = $h + 2 * $pad
-    $canvas = New-Object System.Drawing.Bitmap $procW, $procH
-    $g2 = [System.Drawing.Graphics]::FromImage($canvas)
-    $g2.Clear([System.Drawing.Color]::White)
-    $g2.DrawImage($big, $pad, $pad, $w, $h)
-    $g2.Dispose(); $big.Dispose()
-    [Console]::Error.WriteLine("diag frame src=${srcW}x${srcH} proc=${procW}x${procH} pad=$pad factor=$factor")
-    # $bytes должен быть ЗАКОДИРОВАННЫМ файлом (иначе BitmapDecoder падает с
-    # WINCODEC_ERR_COMPONENTNOTFOUND 0x88982F50): кодируем холст в PNG в памяти.
-    $ms = New-Object System.IO.MemoryStream
-    $canvas.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-    $bytes = $ms.ToArray()
-    $ms.Dispose(); $canvas.Dispose()
+    # Предобработка (grayscale + авто-инверсия + контраст + апскейл 2-3x +
+    # белое поле) ЦЕЛИКОМ выполнена в Rust ([`preprocess_bgra`] +
+    # [`upscale_and_pad`]): PowerShell-цикл по пикселям занимал ~5 с и ловил
+    # таймаут. Сюда приходит уже готовый к OCR BMP — только декодируем его
+    # WinRT-декодером (WIC читает BMP напрямую, System.Drawing не нужен).
+    $srcW = __SRCW__
+    $srcH = __SRCH__
+    $procW = __PROCW__
+    $procH = __PROCH__
+    [Console]::Error.WriteLine("diag prep invert=__INVERT__ mean=__MEAN__ white=__WHITE__ black=__BLACK__ (в Rust)")
+    [Console]::Error.WriteLine("diag frame src=${srcW}x${srcH} proc=${procW}x${procH} pad=16 factor=__FACTOR__")
+    $bytes = [System.IO.File]::ReadAllBytes('__PATH__')
     $null = [Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
     $null = [Windows.Storage.Streams.DataWriter,Windows.Storage.Streams,ContentType=WindowsRuntime]
     $null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
@@ -394,6 +473,9 @@ pub struct OcrOutcome {
     pub langs: String,
     pub frame_src: String,
     pub frame_proc: String,
+    /// Кадр, который реально ушёл в OCR (BGRA: grayscale/инверсия/контраст +
+    /// апскейл + белое поле) — для мини-превью в «Тест OCR».
+    pub preview: (Vec<u8>, usize, usize),
 }
 
 /// Распознаёт текст кадра чата встроенным Windows OCR (с жёстким таймаутом).
@@ -424,18 +506,29 @@ pub fn recognize_text(
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let path = dir.join(format!("chat_{millis}.bmp"));
-    // Предобработка в Rust (быстро): grayscale + авто-инверсия + контраст.
+    // Предобработка в Rust (быстро): grayscale + авто-инверсия + контраст,
+    // затем апскейл 2-3x и белое поле 16 px. На выходе — ровно тот кадр,
+    // который уйдёт в Windows OCR (и он же показывается превью в UI).
     // Посимвольный цикл в PowerShell давал ~5 с на кроп ~1 млн px и ловил
     // таймаут 6 с — в Rust тот же шаг занимает единицы миллисекунд.
-    let (processed, invert, mean) = preprocess_bgra(bgra, w, h);
-    write_bmp(&path, &processed, w, h)?;
-    // В скрипт уходит нормализованное предпочтение: auto | ru | en; решение
-    // об инверсии и средняя яркость — из Rust-предобработки (для diag-строки).
+    let prep = preprocess_bgra(bgra, w, h);
+    let (frame, proc_w, proc_h, factor) = upscale_and_pad(&prep.pixels, w, h);
+    write_bmp(&path, &frame, proc_w, proc_h)?;
+    let preview = (frame, proc_w, proc_h);
+    // В скрипт уходит нормализованное предпочтение: auto | ru | en; статистика
+    // предобработки и размеры кадра — из Rust (для diag-строк).
     let script = OCR_SCRIPT
         .replace("__PATH__", &path.to_string_lossy().replace('\'', ""))
         .replace("__LANG__", norm_lang_pref(lang))
-        .replace("__INVERT__", &invert.to_string())
-        .replace("__MEAN__", &mean.to_string());
+        .replace("__INVERT__", &prep.invert.to_string())
+        .replace("__MEAN__", &prep.mean.to_string())
+        .replace("__WHITE__", &prep.white.to_string())
+        .replace("__BLACK__", &prep.black.to_string())
+        .replace("__SRCW__", &w.to_string())
+        .replace("__SRCH__", &h.to_string())
+        .replace("__PROCW__", &proc_w.to_string())
+        .replace("__PROCH__", &proc_h.to_string())
+        .replace("__FACTOR__", &format!("{factor:.2}"));
     // Скрипт НЕ передаём через `-Command`: встроенные двойные кавычки и
     // многострочность ломаются при разборе аргументов командной строки —
     // PowerShell теряет кавычки (`WriteLine("diag ...")` -> `WriteLine(diag ...)`),
@@ -475,6 +568,7 @@ pub fn recognize_text(
                 langs,
                 frame_src,
                 frame_proc,
+                preview: preview.clone(),
             })
         } else {
             Err(format_ocr_error(
@@ -506,7 +600,8 @@ pub fn recognize_text(
                     text,
                     langs: "Tesseract (FALLBACK: Windows OCR недоступен)".to_string(),
                     frame_src: format!("{w}x{h}"),
-                    frame_proc: String::new(),
+                    frame_proc: format!("{proc_w}x{proc_h}"),
+                    preview,
                 }),
                 Err(t_err) => Err(format!("{win_err} | fallback Tesseract: {t_err}")),
             }
@@ -522,6 +617,12 @@ fn run_with_timeout(
 ) -> Result<std::process::Output, String> {
     use std::os::windows::process::CommandExt;
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW — окно не мигает
+    // БЕЗ этих строк wait_with_output() возвращает ПУСТЫЕ stdout/stderr:
+    // дочерний процесс наследует консольные handles родителя, а не pipe.
+    // Именно из-за этого приложение видело «пустой текст» при exit 0 и не
+    // видело ни одной diag-строки («Язык: — • Кадр: — px»).
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let child = cmd
         .spawn()
         .map_err(|e| format!("запуск процесса OCR: {e}"))?;
@@ -1137,5 +1238,54 @@ mod tests {
         );
         assert_eq!(u16::from_le_bytes(data[28..30].try_into().unwrap()), 24);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn preprocess_inverts_dark_frame_sets_alpha_and_has_both_poles() {
+        // Тёмный фон (как чат L2), светлый текст, alpha=0 как в GDI-буфере.
+        let (w, h) = (40usize, 12usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let light = y >= 4 && y < 8 && x >= 4 && x < 36;
+                let v = if light { 220u8 } else { 30u8 };
+                bgra[i] = v;
+                bgra[i + 1] = v;
+                bgra[i + 2] = v;
+                bgra[i + 3] = 0; // alpha=0
+            }
+        }
+        let p = preprocess_bgra(&bgra, w, h);
+        assert!(p.invert, "тёмный фон должен инвертироваться");
+        assert!(p.mean < 128);
+        assert!(p.white > 0 && p.black > 0, "должны быть и белые, и чёрные");
+        assert!(p.pixels.chunks_exact(4).all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn upscale_and_pad_grows_small_crop_and_adds_white_border() {
+        let (w, h) = (900usize, 300usize);
+        let px = vec![128u8; w * h * 4];
+        let (out, pw, ph, factor) = upscale_and_pad(&px, w, h);
+        assert_eq!(factor, 2.0);
+        assert_eq!((pw, ph), (1832, 632));
+        assert_eq!(out.len(), pw * ph * 4);
+        // Угол — белое поле (padding 16 px).
+        assert_eq!(&out[0..4], &[255, 255, 255, 255]);
+        let mid = ((ph / 2) * pw + pw / 2) * 4;
+        assert_eq!(out[mid], 128);
+    }
+
+    #[test]
+    fn run_with_timeout_captures_stdout_and_stderr() {
+        // Регрессия: без Stdio::piped() wait_with_output() возвращал пустые
+        // буферы — приложение видело «пустой текст» и «Язык: —».
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "echo out-line & echo err-line 1>&2"]);
+        let out = run_with_timeout(cmd, Duration::from_secs(5)).expect("spawn cmd");
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("out-line"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("err-line"));
     }
 }

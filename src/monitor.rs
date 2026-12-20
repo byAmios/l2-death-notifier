@@ -1034,6 +1034,7 @@ impl MonitorEngine {
                 langs,
                 frame_src,
                 frame_proc,
+                preview,
             }) => {
                 let millis = started.elapsed().as_millis();
                 eprintln!(
@@ -1075,10 +1076,12 @@ impl MonitorEngine {
                     format!("{frame_src} → {frame_proc}")
                 };
                 let payload = format!("{raw}\n{killer_line}");
+                // Превью — именно тот кадр, что ушёл в OCR (после grayscale/
+                // инверсии/контраста/апскейла/padding), а не исходный кроп.
                 send_test_ocr(
                     &self.ui_tx,
                     payload,
-                    Some((img.bgra, img.width, img.height)),
+                    Some(preview),
                     millis,
                     langs,
                     frame,
