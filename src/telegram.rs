@@ -401,7 +401,7 @@ pub struct TestDisconnectInfo {
 /// Подпись тестового дисконнекта, прошедшего боевой конвейер монитора.
 pub fn msg_test_disconnect_caption(info: &TestDisconnectInfo) -> String {
     format!(
-        "🧪 [ТЕСТ] [TEST] Дисконнект распознан (симуляция)\n{}\n{}\n{}\n{}\n{}\nВремя: {}",
+        "🧪 [TEST] Дисконнект распознан (симуляция)\n{}\n{}\n{}\n{}\n{}\nВремя: {}",
         info.detector,
         info.region,
         info.window,

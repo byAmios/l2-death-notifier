@@ -14,7 +14,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{HudRegion, ScanRegion};
 use crate::detector::{
-    detect_disconnect, detect_hud, simulate_death_hp_zero, simulate_disconnect_dialog, HudDetection,
+    analyze_disconnect, detect_disconnect, detect_hud, simulate_death_hp_zero,
+    simulate_disconnect_dialog, HudDetection,
 };
 use crate::telegram::{self, RawFrame, TelegramRequest, TelegramResult, TgKind};
 use crate::win::{self, L2Window};
@@ -256,15 +257,24 @@ fn resolve_scan_rect(
 }
 
 /// Центральный кроп клиентской области для детектора дисконнекта: 60% ширины
-/// и 60% высоты по центру (отступ 20% слева и сверху). Окно «Переподключение»
-/// появляется в центре клиента, поэтому детектор не зависит от ручной области
+/// и 55% высоты по центру (x: 20%..80%, y: 20%..75%). Окно «Переподключение»
+/// появляется в центре клиента, поэтому детектор НЕ зависит от ручной области
 /// HUD (она может быть в углу). Захват отдельный от `scan_window`/области HUD.
-fn disconnect_crop_rect(client_w: i32, client_h: i32) -> (i32, i32, i32, i32) {
-    let ox = client_w * 20 / 100;
-    let oy = client_h * 20 / 100;
-    let cw = (client_w * 60 / 100).max(1);
-    let ch = (client_h * 60 / 100).max(1);
-    (ox, oy, cw, ch)
+/// Ошибка — если окно слишком маленькое (кроп меньше минимума 200×120 px).
+fn resolve_disconnect_rect(client_w: i32, client_h: i32) -> Result<(i32, i32, i32, i32), String> {
+    let x0 = client_w * 20 / 100;
+    let x1 = client_w * 80 / 100;
+    let y0 = client_h * 20 / 100;
+    let y1 = client_h * 75 / 100;
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    if cw < 200 || ch < 120 {
+        return Err(format!(
+            "окно {}×{} px слишком маленькое для детектора дисконнекта: центральный кроп {}×{} px меньше минимума 200×120 px",
+            client_w, client_h, cw, ch
+        ));
+    }
+    Ok((x0, y0, cw, ch))
 }
 
 /// Снимает область HUD окна L2 и ищет в ней полоски. Только чтение экрана.
@@ -798,9 +808,9 @@ impl MonitorEngine {
                         return;
                     }
                     cooldown_bypassed = true;
-                    cooldown_line = "обойдён ([TEST] cooldown bypassed)".to_string();
+                    cooldown_line = "Кулдаун: обойдён ([TEST] cooldown bypassed)".to_string();
                 } else {
-                    cooldown_line = "соблюдён (окно после доставки истекло)".to_string();
+                    cooldown_line = "Кулдаун: соблюдён (окно после доставки истекло)".to_string();
                 }
             }
         }
@@ -1003,9 +1013,9 @@ impl MonitorEngine {
                         return;
                     }
                     cooldown_bypassed = true;
-                    cooldown_line = "обойдён ([TEST] cooldown bypassed)".to_string();
+                    cooldown_line = "Кулдаун: обойдён ([TEST] cooldown bypassed)".to_string();
                 } else {
-                    cooldown_line = "соблюдён (окно после доставки истекло)".to_string();
+                    cooldown_line = "Кулдаун: соблюдён (окно после доставки истекло)".to_string();
                 }
             }
         }
@@ -1042,7 +1052,18 @@ impl MonitorEngine {
             );
             return;
         };
-        let (cox, coy, ccw, cch) = disconnect_crop_rect(w.client_w, w.client_h);
+        let (cox, coy, ccw, cch) = match resolve_disconnect_rect(w.client_w, w.client_h) {
+            Ok(v) => v,
+            Err(e) => {
+                if retry {
+                    if let Some(st) = self.test_disc_state.as_mut() {
+                        st.disconnect_next_retry = Some(now + Duration::from_secs(5));
+                    }
+                }
+                reject_test_discord(&self.ui_tx, &format!("Тест невозможен: {e}"));
+                return;
+            }
+        };
         let Some(crop) = win::capture_screen_region(w.origin_x + cox, w.origin_y + coy, ccw, cch)
         else {
             if retry {
@@ -1078,6 +1099,10 @@ impl MonitorEngine {
             }
         };
         if !detect_disconnect(&sim_frame.bgra, sim_frame.width, sim_frame.height) {
+            // Диагностика: что именно не принял детектор — в UI и лог.
+            let report = analyze_disconnect(&sim_frame.bgra, sim_frame.width, sim_frame.height);
+            let diag = report.summary();
+            eprintln!("[TEST] disconnect diagnose: {}", diag.replace('\n', " | "));
             if retry {
                 if let Some(st) = self.test_disc_state.as_mut() {
                     st.disconnect_next_retry = Some(now + Duration::from_secs(5));
@@ -1085,7 +1110,9 @@ impl MonitorEngine {
             }
             reject_test_discord(
                 &self.ui_tx,
-                "Симуляция не сработала: детектор не распознал окно переподключения на изменённом кадре.",
+                &format!(
+                    "Симуляция не сработала: детектор не распознал окно переподключения на изменённом кадре.\nДиагностика:\n{diag}"
+                ),
             );
             return;
         }
@@ -1097,7 +1124,7 @@ impl MonitorEngine {
         let detector_line =
             "Детектор: окно переподключения распознано на изменённом кадре (без force)".to_string();
         let region_line = format!(
-            "Область: {}×{} @ ({}, {}) — центр клиента (60%×60%), отправлено фото этой области",
+            "Область: {}×{} @ ({}, {}) — центр клиента (60%×55%), отправлено фото этой области",
             ccw, cch, cox, coy
         );
         let window_line = format!("Окно: {}×{} px, PID {}", w.client_w, w.client_h, w.pid);
@@ -1171,7 +1198,12 @@ impl MonitorEngine {
             // область в углу его не видит. Состояние отдельно от тревоги
             // смерти (disconnect_* поля ClientState), свой кулдаун и сброс взвода.
             if enable_disc {
-                let (cox, coy, ccw, cch) = disconnect_crop_rect(w.client_w, w.client_h);
+                let (cox, coy, ccw, cch) = match resolve_disconnect_rect(w.client_w, w.client_h) {
+                    Ok(v) => v,
+                    // Окно слишком маленькое для центрального кропа — скан
+                    // пропускаем, состояние окна не трогаем.
+                    Err(_) => continue,
+                };
                 // Диалог рисуется самой игрой в центре клиента: если это окно
                 // не верхнее в этой точке (игра свёрнута или перекрыта),
                 // захват пропускаем — чужие пиксели детектору не отдаём.
@@ -1212,7 +1244,7 @@ impl MonitorEngine {
                                     w.client_w, w.client_h, w.pid
                                 ),
                                 region: format!(
-                                    "Область: {}×{} px (центр клиента 60%×60%)",
+                                    "Область: {}×{} px (центр клиента 60%×55%)",
                                     ccw, cch
                                 ),
                                 photo: "Фото: кадр центра клиента с окном переподключения приложен".to_string(),
