@@ -1126,15 +1126,19 @@ impl L2NotifierApp {
                         .size(11.0)
                         .color(MUTED),
                 );
-                // Кнопка-иконка справки: компактная, без текстовой подписи.
+                // Заметная кнопка-инструкция: «пилюля» с синей рамкой и
+                // скруглёнными углами — читается как кликабельная кнопка.
                 let help_resp = ui
                     .add(
-                        egui::Button::new(RichText::new("❓").size(11.0))
-                            .small()
-                            .frame(false),
+                        egui::Button::new(
+                            RichText::new("❓ Инструкция").size(11.0).color(TEXT),
+                        )
+                        .small()
+                        .corner_radius(CornerRadius::same(7))
+                        .stroke(egui::Stroke::new(1.0, BLUE)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Как создать бота и узнать Chat ID");
+                    .on_hover_text("Открыть пошаговую инструкцию по настройке Telegram-бота");
                 if help_resp.clicked() {
                     self.show_help = !self.show_help;
                 }
@@ -1709,7 +1713,7 @@ impl L2NotifierApp {
             ui.label(RichText::new(", нажмите ").color(TEXT));
             mono(ui, "/start");
             ui.label(RichText::new(" — он пришлёт ваш числовой ID (например ").color(TEXT));
-            mono(ui, "570555962");
+            mono(ui, "123456789");
             ui.label(RichText::new(").").color(TEXT));
         });
         ui.label(RichText::new("Скопируйте ID и вставьте в поле «Chat ID».").color(TEXT));
