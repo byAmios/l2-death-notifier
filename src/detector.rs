@@ -1254,8 +1254,11 @@ fn dialog_background_dark(
     below >= 0.5 && above >= 0.3
 }
 
-/// Светлый текст на кнопке: доля пикселей с яркостью (r+g+b)/3 >= 140 внутри
+/// Светлый текст на кнопке: доля пикселей с яркостью (r+g+b)/3 >= 125 внутри
 /// прямоугольника кнопки хотя бы 2%. На однотонной кнопке надписи нет — отбраковка.
+/// Порог 125 вместо 140: у реальной бордовой «Выход» L2 светлые надписи дают
+/// лишь ~2.3% пикселей с luma ≥ 130 (замер на живом кадре 4K), порог 140
+/// отбраковывал настоящий диалог.
 fn button_has_text(data: &[u8], width: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> bool {
     if x1 <= x0 || y1 <= y0 {
         return false;
@@ -1268,7 +1271,7 @@ fn button_has_text(data: &[u8], width: usize, x0: usize, x1: usize, y0: usize, y
             let i = (y * width + x) * 4;
             let (r, g, b) = (data[i + 2] as i32, data[i + 1] as i32, data[i] as i32);
             total += 1;
-            if (r + g + b) / 3 >= 140 {
+            if (r + g + b) / 3 >= 125 {
                 bright += 1;
             }
         }
@@ -1323,7 +1326,7 @@ impl DisconnectReport {
             _ => "кандидаты не найдены".to_string(),
         };
         format!(
-            "кроп {}×{} px; зелёных px: {}, красных px: {}\nстрока с обоими цветами: {}\n{}\nширина 30..400: {}; aspect ≥ 2.0: {}; зазор ≤ 20 px: {}\nтёмный фон вокруг кнопок: {}; светлый текст на кнопках: {}",
+            "кроп {}×{} px; зелёных px: {}, красных px: {}\nстрока с обоими цветами: {}\n{}\nширина 30..400: {}; aspect ≥ 2.0: {}; зазор ≤ 25 px: {}\nтёмный фон вокруг кнопок: {}; светлый текст на кнопках: {}",
             self.crop.0,
             self.crop.1,
             self.green_px,
@@ -1469,7 +1472,7 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
                     rep.aspect_ok = Some(
                         (gw as f32 / band_h as f32) >= 2.0 && (rw as f32 / band_h as f32) >= 2.0,
                     );
-                    rep.gap_ok = Some(rx0 > gx1 && rx0 - gx1 - 1 <= 20);
+                    rep.gap_ok = Some(rx0 > gx1 && rx0 - gx1 - 1 <= 25);
                     if rx0 > gx1 {
                         rep.dark_bg = dialog_background_dark(data, width, height, gx0, rx1, y0, y1);
                         rep.text_ok = button_has_text(data, width, gx0, gx1, y0, y1)
@@ -1479,7 +1482,10 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
                 if rw < 30 || rw > 400 || (rw as f32 / band_h as f32) < 2.0 {
                     continue;
                 }
-                if rx0 <= gx1 || rx0 - gx1 - 1 > 20 {
+                // Зазор ≤ 25 px: у реального диалога L2 на 4K кнопки разделены
+                // зазором 21-22 px (замер живого кадра), порог ≤ 20 отбраковывал
+                // настоящий диалог. Кнопки по-прежнему «в одной строке рядом».
+                if rx0 <= gx1 || rx0 - gx1 - 1 > 25 {
                     continue;
                 }
                 if dialog_background_dark(data, width, height, gx0, rx1, y0, y1)
@@ -1540,7 +1546,7 @@ pub fn simulate_disconnect_dialog(
     // Кнопки внизу диалога, в одну строку: приглушённая оливково-зелёная слева,
     // приглушённая тёмно-бордовая справа. Всё в воротах детектора: ширина
     // 60..380 px (ворота 30..400), высота 20..30 (полоса 6..50), зазор 14
-    // (ворота ≤ 20), aspect ≥ 2.0.
+    // (ворота ≤ 25), aspect ≥ 2.0.
     let gap = 14usize;
     let margin = (dw / 10).clamp(8, 40);
     let btn_w = ((dw - 2 * margin - gap) / 2).clamp(60, 380);
@@ -1598,6 +1604,26 @@ mod tests {
             data[i + 1] = g.clamp(0, 255) as u8;
             data[i + 2] = r.clamp(0, 255) as u8;
             data[i + 3] = 255;
+        }
+    }
+
+    /// Залитая прямоугольная область (x0..=x1, y0..=y1) — для тестов кнопок.
+    fn fill_rect(
+        data: &mut [u8],
+        rw: usize,
+        rh: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        r: i32,
+        g: i32,
+        b: i32,
+    ) {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                put_px(data, rw, rh, x, y, r, g, b);
+            }
         }
     }
 
@@ -1925,6 +1951,28 @@ mod tests {
         assert!(
             !detect_disconnect(&data, w, h),
             "полоски без светлого текста не должны считаться диалогом дисконнекта"
+        );
+    }
+
+    #[test]
+    fn real_l2_disconnect_buttons_are_detected() {
+        // Регрессия под РЕАЛЬНЫЙ диалог «Переподключение» L2 (замер живого
+        // кадра 4K, клиент 3823×2042): оливковая кнопка ~(36,48,29), бордовая
+        // ~(71,33,33), фон диалога ~(20,17,14), кнопки шириной ~189 px,
+        // полоса ~48 px, зазор 21-22 px, светлые надписи luma ~125-140.
+        // Реальные цвета тусклее имитации — пороги должны ловить именно их.
+        let (w, h) = (400usize, 200usize);
+        let mut data = dark_background(w, h);
+        fill_rect(&mut data, w, h, 40, 60, 228, 107, 36, 48, 29); // «Переподключение»
+        fill_rect(&mut data, w, h, 250, 60, 438, 107, 71, 33, 33); // «Выход»
+        // Светлые надписи на кнопках (luma ~138/140, доля ~5% — ворота ≥ 2%).
+        fill_rect(&mut data, w, h, 70, 78, 198, 79, 150, 145, 120);
+        fill_rect(&mut data, w, h, 70, 83, 198, 84, 150, 145, 120);
+        fill_rect(&mut data, w, h, 280, 78, 408, 79, 160, 140, 120);
+        fill_rect(&mut data, w, h, 280, 83, 408, 84, 160, 140, 120);
+        assert!(
+            detect_disconnect(&data, w, h),
+            "детектор должен распознавать реальные тусклые кнопки L2 (регрессия калибровки)"
         );
     }
 

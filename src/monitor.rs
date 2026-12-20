@@ -775,7 +775,7 @@ impl MonitorEngine {
     fn run_test_death(&mut self, event: TestDeathEvent, now: Instant, retry: bool) {
         // 1. Кулдаун — честная проверка (кроме автоповтора уже согласованной
         //    отправки).
-        let mut cooldown_line = "не применялся (первый запуск)".to_string();
+        let mut cooldown_line = "Кулдаун: не применялся (первый запуск)".to_string();
         let mut cooldown_bypassed = false;
         if !retry {
             if let Some(st) = self.test_state.as_ref() {
@@ -980,7 +980,7 @@ impl MonitorEngine {
     fn run_test_disconnect(&mut self, event: TestDisconnectEvent, now: Instant, retry: bool) {
         // 1. Кулдаун — честная проверка (кроме автоповтора уже согласованной
         //    отправки).
-        let mut cooldown_line = "не применялся (первый запуск)".to_string();
+        let mut cooldown_line = "Кулдаун: не применялся (первый запуск)".to_string();
         let mut cooldown_bypassed = false;
         if !retry {
             if let Some(st) = self.test_disc_state.as_ref() {
