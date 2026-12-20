@@ -1,5 +1,5 @@
 //! Определение убийцы по области чата L2 через ВСТРОЕННЫЙ Windows OCR
-//! (Windows.Media.Ocr, WinRT) с fallback на Tesseract.
+//! (Windows.Media.Ocr, WinRT). Всё распознавание идёт в оперативной памяти.
 //!
 //! Движок: дочерний PowerShell с WinRT-проекцией Windows PowerShell 5.1
 //! (Windows.Storage.Streams → BitmapDecoder → OcrEngine.RecognizeAsync).
@@ -11,10 +11,14 @@
 //! и белое поле (padding 16 px). Если после предобработки не-белых пикселей
 //! <1% — кадр в OCR не отдаётся, возвращается ошибка «Предобработка стёрла
 //! текст». Это быстро (единицы мс); посимвольный цикл в PowerShell давал ~5 с
-//! на кроп ~1 млн px и ловил таймаут 6 с. Готовый BMP
-//! пишется во временный файл, PowerShell-скрипт запускается через `-File`
-//! (не `-Command`: встроенные кавычки ломались при разборе аргументов),
-//! WinRT-декодер (WIC) читает BMP напрямую → OcrEngine.RecognizeAsync →
+//! на кроп ~1 млн px и ловил таймаут 6 с.
+//!
+//! БЕЗ ЗАПИСИ НА ДИСК: кадр кодируется в 24-бит BMP прямо в `Vec<u8>`
+//! ([`encode_bmp`]) и передаётся в дочерний PowerShell через **stdin**
+//! (промежуточный поток — только `InMemoryRandomAccessStream`, никаких
+//! файлов). Сам скрипт передаётся через `-EncodedCommand` (base64 UTF-16LE
+//! маленького bootstrap-загрузчика), поэтому .ps1 на диск НЕ пишется.
+//! WinRT-декодер (WIC) читает BMP из памяти → OcrEngine.RecognizeAsync →
 //! распознанный текст в stdout. Stdout/stderr дочернего процесса ОБЯЗАТЕЛЬНО
 //! piped: без этого `wait_with_output()` возвращает пустые буферы.
 //!
@@ -32,12 +36,11 @@
 //! проход дал много мусора (U+FFFD/CJK) — делается доп. проход на
 //! альтернативной предобработке и выбирается результат получше.
 //!
-//! Если Windows OCR полностью недоступен (движок не создан / исключение /
-//! таймаут) и Tesseract установлен — распознавание повторяется через
-//! Tesseract ([`recognize_via_tesseract`]); результат помечается fallback'ом
-//! для UI («Использован fallback: Tesseract»). Если tesseract.exe НЕ найден,
-//! fallback молча пропускается — в основной статус ошибка tesseract не
-//! выводится (она не помогает пользователю).
+//! OCR работает ТОЛЬКО через встроенный Windows OCR (WinRT) в оперативной
+//! памяти: никаких внешних OCR-утилит, временных файлов и записи на диск.
+//! Если Windows OCR недоступен (движок не создан / исключение / таймаут) —
+//! возвращается Err с диагностикой, а вызывающий код (монитор смерти) просто
+//! пропускает строку «Убийца» и не задерживает уведомление.
 //!
 //! Карта кодов выхода скрипта (согласована с разбором в [`recognize_text`]):
 //! 0 — успех (текст в stdout, итоговая строка `diag engine=yes lang=…`);
@@ -53,7 +56,6 @@
 //! вызывающий код (монитор смерти) просто пропускает строку «Убийца» и не
 //! задерживает уведомление. При выключенной галочке OCR не вызывается вовсе.
 
-use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -69,8 +71,11 @@ const KILLER_PATTERNS: [&str; 5] = [
     "убит ",
 ];
 
-/// Непрерывный 24-бит BMP (BGR, строки снизу вверх, выравнивание 4 px).
-pub fn write_bmp(path: &Path, bgra: &[u8], w: usize, h: usize) -> Result<(), String> {
+/// Кодирует кадр в непрерывный 24-бит BMP (BGR, строки снизу вверх,
+/// выравнивание 4 px) ПРЯМО В ПАМЯТИ (`Vec<u8>`), без записи на диск.
+/// Байты уходят в дочерний PowerShell через stdin → WinRT-декодер читает их
+/// из `InMemoryRandomAccessStream`.
+pub fn encode_bmp(bgra: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     if w == 0 || h == 0 || bgra.len() < w * h * 4 {
         return Err("кадр чата слишком мал для BMP".into());
     }
@@ -105,7 +110,7 @@ pub fn write_bmp(path: &Path, bgra: &[u8], w: usize, h: usize) -> Result<(), Str
             out.push(0);
         }
     }
-    std::fs::write(path, out).map_err(|e| format!("запись BMP чата: {e}"))
+    Ok(out)
 }
 
 /// Предобработка кадра ПЕРЕД Windows OCR: grayscale (по B,G,R; alpha не
@@ -343,13 +348,78 @@ fn upscale_and_pad_factor(
     (out, pw, ph, factor)
 }
 
-const OCR_SCRIPT: &str = r#"
-param()
+/// Bootstrap-загрузчик OCR: передаётся в PowerShell через `-EncodedCommand`
+/// (base64 UTF-16LE), поэтому .ps1 на диск НЕ пишется. Читает из stdin
+/// [4 байта длины скрипта][текст скрипта UTF-8] и запускает его; остаток
+/// stdin (BMP кадра) скрипт дочитывает сам. Держим МАЛЕНЬКИМ, чтобы base64
+/// гарантированно влез в лимит командной строки Windows (32767 символов).
+const OCR_BOOTSTRAP: &str = r#"
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$in = [Console]::OpenStandardInput()
+function Read-Exact($n) {
+    $b = New-Object byte[] $n
+    $o = 0
+    while ($o -lt $n) {
+        $r = $in.Read($b, $o, $n - $o)
+        if ($r -le 0) { throw 'stdin closed early' }
+        $o += $r
+    }
+    return ,$b
+}
+$lenBuf = Read-Exact 4
+$len = [BitConverter]::ToInt32($lenBuf, 0)
+$scriptBytes = Read-Exact $len
+Invoke-Expression ([Text.Encoding]::UTF8.GetString($scriptBytes))
+"#;
+
+/// Base64 из UTF-16LE байтов строки (для `-EncodedCommand`). Реализовано
+/// вручную, чтобы не тянуть зависимость; bootstrap маленький — стоимость
+/// ничтожна.
+fn base64_utf16le(s: &str) -> String {
+    const CH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let utf16: Vec<u8> = s
+        .encode_utf16()
+        .flat_map(|u| [u as u8, (u >> 8) as u8])
+        .collect();
+    let mut out = String::with_capacity((utf16.len() / 3 + 1) * 4);
+    for chunk in utf16.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(CH[((n >> 18) & 63) as usize] as char);
+        out.push(CH[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            CH[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            CH[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+const OCR_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+# Вывод в stdout/stderr — сырой UTF-8 (не зависит от кодовой страницы
+# консоли и работает без консольного окна у GUI-приложения).
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$errStream = [Console]::OpenStandardError()
+function Write-Diag([string]$line) {
+    $b = $utf8NoBom.GetBytes($line + "`n")
+    $errStream.Write($b, 0, $b.Length)
+    $errStream.Flush()
+}
 # Диагностика окружения: версия PowerShell и апартмент потока (STA/MTA).
 # WinRT инициализируется в ЭТОМ дочернем процессе сам (UI-поток приложения
 # к нему отношения не имеет); апартмент виден в отчёте теста OCR.
-[Console]::Error.WriteLine("diag ps=$($PSVersionTable.PSVersion) apartment=$([System.Threading.Thread]::CurrentThread.ApartmentState)")
+Write-Diag ("diag ps=$($PSVersionTable.PSVersion) apartment=$([System.Threading.Thread]::CurrentThread.ApartmentState)")
 try {
     # WinRT-мост AsTask живёт в System.Runtime.WindowsRuntime; в Windows
     # PowerShell 5.1 его нужно загрузить явно, иначе [System.WindowsRuntimeSystemExtensions]
@@ -364,9 +434,16 @@ try {
     $srcH = __SRCH__
     $procW = __PROCW__
     $procH = __PROCH__
-    [Console]::Error.WriteLine("diag prep invert=__INVERT__ __STATS__ (в Rust)")
-    [Console]::Error.WriteLine("diag frame src=${srcW}x${srcH} proc=${procW}x${procH} pad=16 factor=__FACTOR__")
-    $bytes = [System.IO.File]::ReadAllBytes('__PATH__')
+    Write-Diag ("diag prep invert=__INVERT__ __STATS__ (в Rust)")
+    Write-Diag ("diag frame src=${srcW}x${srcH} proc=${procW}x${procH} pad=16 factor=__FACTOR__")
+    # Кадр приходит через stdin: bootstrap-загрузчик уже прочитал текст этого
+    # скрипта, поэтому остаток потока — это BMP. Читаем его ЦЕЛИКОМ в память
+    # (InMemoryRandomAccessStream/MemoryStream), БЕЗ файлов на диске.
+    $in = [Console]::OpenStandardInput()
+    $ms = New-Object System.IO.MemoryStream
+    $buf = New-Object byte[] 65536
+    while (($r = $in.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $r) }
+    $bytes = $ms.ToArray()
     $null = [Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
     $null = [Windows.Storage.Streams.DataWriter,Windows.Storage.Streams,ContentType=WindowsRuntime]
     $null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
@@ -403,7 +480,7 @@ try {
             while ($null -ne $ex.InnerException) { $ex = $ex.InnerException }
             $hr = 0
             if ($ex.PSObject.Properties['HResult']) { $hr = $ex.HResult }
-            [Console]::Error.WriteLine(("diag wait-failed status=$([int]$op.Status) hr=0x{0:x8} msg=$($ex.Message)" -f $hr))
+            Write-Diag (("diag wait-failed status=$([int]$op.Status) hr=0x{0:x8} msg=$($ex.Message)" -f $hr))
             exit 4
         }
         # AsyncStatus: 0=Started, 1=Completed (успех), 2=Canceled, 3=Error.
@@ -411,12 +488,12 @@ try {
         # успех определяем по .NET Task: RanToCompletion = успех; Canceled/Error
         # приходят исключением из Wait (HRESULT — в diag wait-failed выше).
         if ($task.Status.ToString() -ne 'RanToCompletion') {
-            [Console]::Error.WriteLine("diag bad-status task=$($task.Status)")
+            Write-Diag ("diag bad-status task=$($task.Status)")
             exit 4
         }
         $txtOut = $task.Result.Text
         $sb.Dispose()
-        [Console]::Error.WriteLine("diag engine=$label status=1(Completed) lang=$($engine.RecognizerLanguage.LanguageTag) text-len=$($txtOut.Length)")
+        Write-Diag ("diag engine=$label status=1(Completed) lang=$($engine.RecognizerLanguage.LanguageTag) text-len=$($txtOut.Length)")
         return $txtOut
     }
     # 1) Available languages FIRST: collect LanguageTags before any engine
@@ -426,7 +503,7 @@ try {
     try { $langs = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages) } catch { $langs = @() }
     $tags = @($langs | ForEach-Object { $_.LanguageTag } | Where-Object { $_ })
     $tagsStr = $tags -join ', '
-    [Console]::Error.WriteLine("diag langs=[$tagsStr]")
+    Write-Diag ("diag langs=[$tagsStr]")
     # 2) Candidate order per preference (__LANG__: auto|ru|en), mirrors Rust
     #    pick_lang_tag: auto -> ru*, be*, uk*, en*, then any;
     #    ru -> ru* tags first, then others; en -> en* first, then others.
@@ -458,14 +535,14 @@ try {
                 $engine = $eng; $pickTag = $tag
                 break
             }
-            [Console]::Error.WriteLine("diag try tag=$tag created=no hr=none msg=TryCreateFromLanguage null")
+            Write-Diag ("diag try tag=$tag created=no hr=none msg=TryCreateFromLanguage null")
         } catch {
             $ex = $_.Exception
             while ($null -ne $ex.InnerException) { $ex = $ex.InnerException }
             $hr = 0
             if ($ex.PSObject.Properties['HResult']) { $hr = $ex.HResult }
             $hrOut = '0x{0:x8}' -f $hr
-            [Console]::Error.WriteLine("diag try tag=$tag created=no hr=$hrOut msg=$($ex.Message)")
+            Write-Diag ("diag try tag=$tag created=no hr=$hrOut msg=$($ex.Message)")
         }
     }
     # 4) ONLY if ALL candidates failed: TryCreateFromUserProfileLanguages as
@@ -476,9 +553,9 @@ try {
             if ($null -ne $eng) {
                 $engine = $eng
                 $pickTag = $eng.RecognizerLanguage.LanguageTag
-                [Console]::Error.WriteLine("diag profile-fallback created=yes")
+                Write-Diag ("diag profile-fallback created=yes")
             } else {
-                [Console]::Error.WriteLine("diag profile-fallback created=no")
+                Write-Diag ("diag profile-fallback created=no")
             }
         } catch {
             $ex = $_.Exception
@@ -486,16 +563,16 @@ try {
             $hr = 0
             if ($ex.PSObject.Properties['HResult']) { $hr = $ex.HResult }
             $hrOut = '0x{0:x8}' -f $hr
-            [Console]::Error.WriteLine("diag profile-fallback created=no hr=$hrOut msg=$($ex.Message)")
+            Write-Diag ("diag profile-fallback created=no hr=$hrOut msg=$($ex.Message)")
         }
     }
     # 5) Still null -> exit 3 (no engine / no languages).
     if ($null -eq $engine) {
-        [Console]::Error.WriteLine("diag pick=- created=no hr=$hrOut")
-        [Console]::Error.WriteLine("diag engine=null available=[$tagsStr]")
+        Write-Diag ("diag pick=- created=no hr=$hrOut")
+        Write-Diag ("diag engine=null available=[$tagsStr]")
         exit 3
     }
-    [Console]::Error.WriteLine("diag pick=$pickTag created=yes")
+    Write-Diag ("diag pick=$pickTag created=yes")
     $langTag = $pickTag
     if ($langTag -eq '') { $langTag = $engine.RecognizerLanguage.LanguageTag }
     # First recognition pass.
@@ -530,7 +607,7 @@ try {
             while ($null -ne $ex.InnerException) { $ex = $ex.InnerException }
             $hr = 0
             if ($ex.PSObject.Properties['HResult']) { $hr = $ex.HResult }
-            [Console]::Error.WriteLine(("diag engine2-failed hr=0x{0:x8} msg=$($ex.Message)" -f $hr))
+            Write-Diag (("diag engine2-failed hr=0x{0:x8} msg=$($ex.Message)" -f $hr))
         }
     }
     # НЕ склеиваем результаты движков в один текст: каждый уходит отдельной
@@ -546,19 +623,22 @@ try {
         [void]$out.Append("`n@@OCR_END@@`n")
     }
     $combined = $out.ToString()
-    [Console]::Error.WriteLine("diag text-len=$($combined.Length)")
+    Write-Diag ("diag text-len=$($combined.Length)")
     # Last diag line: chosen language tag(s) — Rust parses it on success.
     $summary = "diag engine=yes lang=$langTag available=[$tagsStr]"
     if ($lang2Tag -ne '') { $summary += " lang2=$lang2Tag" }
-    [Console]::Error.WriteLine($summary)
-    [Console]::Out.Write($combined)
+    Write-Diag ($summary)
+    $outBytes = $utf8NoBom.GetBytes($combined)
+    $stdout = [Console]::OpenStandardOutput()
+    $stdout.Write($outBytes, 0, $outBytes.Length)
+    $stdout.Flush()
     exit 0
 } catch {
     $ex = $_.Exception
     while ($null -ne $ex.InnerException) { $ex = $ex.InnerException }
     $hr = 0
     if ($ex.PSObject.Properties['HResult']) { $hr = $ex.HResult }
-    [Console]::Error.WriteLine(("diag exception hr=0x{0:x8} msg=$($ex.Message)" -f $hr))
+    Write-Diag (("diag exception hr=0x{0:x8} msg=$($ex.Message)" -f $hr))
     exit 1
 }
 "#;
@@ -621,64 +701,25 @@ fn parse_engine_sections(stdout: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Запускает OCR-скрипт на готовом BMP (кадр уже предобработан в Rust).
-/// Пишет временный .ps1 (UTF-8 С BOM — PS 5.1 иначе читает кириллицу как
-/// ANSI) и запускает через `-File` (не `-Command`: кавычки ломались), удаляет
-/// .ps1 после вызова. Ошибка процесса → Err с диагностикой (HRESULT и т.п.).
-#[allow(clippy::too_many_arguments)]
-fn run_ocr_script(
-    dir: &Path,
-    millis: u128,
-    suffix: &str,
-    bmp_path: &Path,
-    prep: &Prep,
-    w: usize,
-    h: usize,
-    proc_w: usize,
-    proc_h: usize,
-    factor: f64,
-    lang: &str,
-) -> Result<OcrPass, String> {
-    // В скрипт уходит нормализованное предпочтение: auto | ru | en; статистика
-    // предобработки и размеры кадра — из Rust (для diag-строк).
-    let script = OCR_SCRIPT
-        .replace("__PATH__", &bmp_path.to_string_lossy().replace('\'', ""))
-        .replace("__LANG__", norm_lang_pref(lang))
-        .replace("__INVERT__", &prep.invert.to_string())
-        .replace("__STATS__", &prep.stats)
-        .replace("__SRCW__", &w.to_string())
-        .replace("__SRCH__", &h.to_string())
-        .replace("__PROCW__", &proc_w.to_string())
-        .replace("__PROCH__", &proc_h.to_string())
-        .replace("__FACTOR__", &format!("{factor:.2}"));
-    // Скрипт НЕ передаём через `-Command`: встроенные двойные кавычки и
-    // многострочность ломаются при разборе аргументов командной строки —
-    // PowerShell теряет кавычки (`WriteLine("diag ...")` -> `WriteLine(diag ...)`),
-    // скрипт не парсится и возвращает пустой результат. Пишем .ps1 во временный
-    // файл и запускаем через `-File`. PS 5.1 читает .ps1 без BOM как ANSI,
-    // поэтому пишем UTF-8 С BOM (в скрипте есть кириллица).
-    let script_path = dir.join(format!("ocr_{millis}{suffix}.ps1"));
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&script_path)
-            .map_err(|e| format!("запись скрипта OCR: {e}"))?;
-        f.write_all(&[0xEF, 0xBB, 0xBF])
-            .map_err(|e| format!("запись BOM скрипта OCR: {e}"))?;
-        f.write_all(script.as_bytes())
-            .map_err(|e| format!("запись текста скрипта OCR: {e}"))?;
-        f.flush()
-            .map_err(|e| format!("flush скрипта OCR: {e}"))?;
-    }
-    let script_arg = script_path.to_string_lossy().into_owned();
+/// Запускает OCR-скрипт на готовом кадре БЕЗ записи на диск: скрипт и BMP
+/// уходят в дочерний PowerShell через stdin (bootstrap-загрузчик — через
+/// `-EncodedCommand`). Ошибка процесса → Err с диагностикой (HRESULT и т.п.).
+fn run_ocr_script(script: &str, bmp: &[u8], lang: &str) -> Result<OcrPass, String> {
+    // stdin: [4 байта длины скрипта][скрипт UTF-8][BMP кадра]. Bootstrap
+    // дочитает скрипт, а сам скрипт — остаток (BMP) из того же потока.
+    let mut payload: Vec<u8> = Vec::with_capacity(4 + script.len() + bmp.len());
+    payload.extend_from_slice(&(script.len() as u32).to_le_bytes());
+    payload.extend_from_slice(script.as_bytes());
+    payload.extend_from_slice(bmp);
     let mut cmd = std::process::Command::new("powershell");
     cmd.args([
         "-NoProfile",
         "-ExecutionPolicy",
         "Bypass",
-        "-File",
-        script_arg.as_str(),
+        "-EncodedCommand",
+        base64_utf16le(OCR_BOOTSTRAP).as_str(),
     ]);
-    let res = run_with_timeout(cmd, OCR_TIMEOUT).and_then(|out| {
+    run_process_with_stdin(cmd, payload, OCR_TIMEOUT).and_then(|out| {
         if out.status.success() {
             // Пустой текст — НЕ ошибка движка, а просто пустой результат OCR.
             let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -713,10 +754,7 @@ fn run_ocr_script(
                 &String::from_utf8_lossy(&out.stderr),
             ))
         }
-    });
-    // Временный .ps1 больше не нужен (дочерний процесс уже отработал).
-    let _ = std::fs::remove_file(&script_path);
-    res
+    })
 }
 
 /// Сколько в тексте движков мусорных символов (U+FFFD, CJK и т.п.) из общего
@@ -748,21 +786,43 @@ fn result_score(engines: &[(String, String)]) -> (i32, isize) {
     (has, -garb)
 }
 
+/// Собирает текст OCR-скрипта с подстановками из Rust (предпочтение языка,
+/// статистика предобработки, размеры кадра — для diag-строк). Кадр передаётся
+/// через stdin, файлы на диск не пишутся.
+fn build_ocr_script(
+    prep: &Prep,
+    w: usize,
+    h: usize,
+    proc_w: usize,
+    proc_h: usize,
+    factor: f64,
+    lang: &str,
+) -> String {
+    OCR_SCRIPT
+        .replace("__LANG__", norm_lang_pref(lang))
+        .replace("__INVERT__", &prep.invert.to_string())
+        .replace("__STATS__", &prep.stats)
+        .replace("__SRCW__", &w.to_string())
+        .replace("__SRCH__", &h.to_string())
+        .replace("__PROCW__", &proc_w.to_string())
+        .replace("__PROCH__", &proc_h.to_string())
+        .replace("__FACTOR__", &format!("{factor:.2}"))
+}
+
 /// Распознаёт текст кадра чата встроенным Windows OCR (с жёстким таймаутом).
 /// `lang` — предпочтительный язык («Авто»/«Русский»/«English» либо «auto»/
 /// «ru»/«en»): см. [`pick_lang_tag`]. Возвращает [`OcrOutcome`] с текстом по
 /// каждому движку отдельно (`engines`); при пустом результате текст — пустая
 /// строка (это НЕ ошибка движка).
 ///
-/// Если основной проход дал много мусора (U+FFFD/CJK), делается ДОП. ПРОХОД
-/// на альтернативной предобработке (max(R,G,B)-канал, p0.5..p95, 2x) и
+/// ВСЁ В ОПЕРАТИВНОЙ ПАМЯТИ: кадр предобрабатывается и кодируется в BMP в
+/// `Vec<u8>`, уходит в дочерний PowerShell через stdin, обратно — текст.
+/// Никаких файлов на диске. Если основной проход дал много мусора
+/// (U+FFFD/CJK), делается доп. проход на альтернативной предобработке и
 /// выбирается результат с меньшим мусором и наличием структуры урона.
 ///
-/// Если Windows OCR недоступен (движок не создан, исключение, таймаут), но
-/// установлен Tesseract — распознавание повторяется через него, а второй
-/// элемент результата содержит явное предупреждение
-/// «Tesseract (FALLBACK: Windows OCR недоступен)». Если и fallback не
-/// сработал — Err с диагностикой (HRESULT, доступные языки, строки `diag`).
+/// Если Windows OCR недоступен — Err с диагностикой (HRESULT, доступные
+/// языки, строки `diag`); вызывающий код просто пропускает строку «Убийца».
 pub fn recognize_text(
     bgra: &[u8],
     w: usize,
@@ -772,18 +832,9 @@ pub fn recognize_text(
     if w < 8 || h < 8 {
         return Err("область чата слишком мала для OCR".into());
     }
-    let dir = std::env::temp_dir().join("opencode").join("l2_ocr");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("папка OCR: {e}"))?;
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path = dir.join(format!("chat_{millis}.bmp"));
     // Предобработка в Rust (быстро): grayscale + авто-инверсия + контраст,
     // затем апскейл 2-3x и белое поле 16 px. На выходе — ровно тот кадр,
     // который уйдёт в Windows OCR (и он же показывается превью в UI).
-    // Посимвольный цикл в PowerShell давал ~5 с на кроп ~1 млн px и ловил
-    // таймаут 6 с — в Rust тот же шаг занимает единицы миллисекунд.
     let prep = preprocess_bgra(bgra, w, h);
     // Валидация: если предобработка стёрла текст (не-белых пикселей <1%) —
     // кадр в OCR НЕ отдаём, возвращаем понятную ошибку со статистикой.
@@ -801,14 +852,15 @@ pub fn recognize_text(
     }
     let stats = prep.stats.clone();
     let (frame, proc_w, proc_h, factor) = upscale_and_pad(&prep.pixels, w, h);
-    write_bmp(&path, &frame, proc_w, proc_h)?;
+    // Кадр → BMP в памяти (без файла) → stdin дочернего процесса.
+    let bmp = encode_bmp(&frame, proc_w, proc_h)?;
+    let script = build_ocr_script(&prep, w, h, proc_w, proc_h, factor, lang);
     let preview = (frame, proc_w, proc_h);
-    let windows_res = run_ocr_script(
-        &dir, millis, "", &path, &prep, w, h, proc_w, proc_h, factor, lang,
-    );
+    let windows_res = run_ocr_script(&script, &bmp, lang);
+    // Буфер BMP больше не нужен — освобождаем память сразу после вызова.
+    drop(bmp);
     match windows_res {
         Ok(mut best) => {
-            let _ = std::fs::remove_file(&path);
             let mut best_preview = preview;
             let mut best_stats = stats;
             // Доп. проход: если в тексте много мусора (U+FFFD/CJK ≥5% и ≥6
@@ -820,12 +872,10 @@ pub fn recognize_text(
                 if prep2.nonwhite_pct >= 1.0 && prep2.dark_pct <= 90.0 {
                     let (frame2, pw2, ph2, f2) =
                         upscale_and_pad_factor(&prep2.pixels, w, h, Some(2.0));
-                    let path2 = dir.join(format!("chat_{millis}_v2.bmp"));
-                    if write_bmp(&path2, &frame2, pw2, ph2).is_ok() {
-                        let pass2 = run_ocr_script(
-                            &dir, millis, "_v2", &path2, &prep2, w, h, pw2, ph2, f2, lang,
-                        );
-                        let _ = std::fs::remove_file(&path2);
+                    if let Ok(bmp2) = encode_bmp(&frame2, pw2, ph2) {
+                        let script2 = build_ocr_script(&prep2, w, h, pw2, ph2, f2, lang);
+                        let pass2 = run_ocr_script(&script2, &bmp2, lang);
+                        drop(bmp2);
                         if let Ok(p2) = pass2 {
                             let s1 = result_score(&best.engines);
                             let s2 = result_score(&p2.engines);
@@ -861,50 +911,39 @@ pub fn recognize_text(
                 stats: best_stats,
             })
         }
-        Err(win_err) => {
-            // Fallback: Tesseract CLI, если он установлен. Если НЕ найден —
-            // fallback просто пропускаем: в основной статус ошибку tesseract
-            // НЕ пишем (она не помогает пользователю). Ошибка Windows OCR
-            // (нет движка/языка, таймаут) не должна ломать смерть/Telegram.
-            if tesseract_path().is_none() {
-                let _ = std::fs::remove_file(&path);
-                return Err(win_err);
-            }
-            let fallback = recognize_via_tesseract(&path, lang);
-            let _ = std::fs::remove_file(&path);
-            match fallback {
-                Ok(text) => Ok(OcrOutcome {
-                    text: text.clone(),
-                    engines: vec![("Tesseract".to_string(), text)],
-                    langs: "Tesseract (FALLBACK: Windows OCR недоступен)".to_string(),
-                    frame_src: format!("{w}x{h}"),
-                    frame_proc: format!("{proc_w}x{proc_h}"),
-                    preview,
-                    stats,
-                }),
-                Err(t_err) => Err(format!("{win_err} | fallback Tesseract: {t_err}")),
-            }
-        }
+        // Windows OCR недоступен — возвращаем ошибку как есть. Монитор
+        // смерти просто пропустит строку «Убийца», не задерживая уведомление.
+        Err(win_err) => Err(win_err),
     }
 }
 
-/// Запускает процесс с жёстким таймаутом в отдельном потоке, который сам
-/// инициализирует COM/WinRT (MTA) и снимает инициализацию в конце.
-fn run_with_timeout(
+/// Запускает процесс с piped stdin/stdout/stderr: stdin-буфер пишется в
+/// отдельном потоке (иначе дедлок на большом BMP), stdout/stderr вычитывает
+/// поток с инициализацией COM/WinRT (MTA). Жёсткий таймаут.
+fn run_process_with_stdin(
     mut cmd: std::process::Command,
+    stdin_payload: Vec<u8>,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
     use std::os::windows::process::CommandExt;
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW — окно не мигает
-    // БЕЗ этих строк wait_with_output() возвращает ПУСТЫЕ stdout/stderr:
-    // дочерний процесс наследует консольные handles родителя, а не pipe.
-    // Именно из-за этого приложение видело «пустой текст» при exit 0 и не
-    // видело ни одной diag-строки («Язык: — • Кадр: — px»).
-    cmd.stdout(std::process::Stdio::piped())
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("запуск процесса OCR: {e}"))?;
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "stdin-поток OCR недоступен".to_string())?;
+    // Пишем stdin в отдельном потоке: основной поток тем временем вычитывает
+    // stdout/stderr (иначе дедлок на большом BMP). drop закрывает stdin →
+    // дочерний процесс видит EOF и дочитывает кадр.
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = child_stdin.write_all(&stdin_payload);
+    });
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         // COM/WinRT: рабочий поток инициализирует MTA сам (RAII-guard снимет
@@ -998,58 +1037,6 @@ fn format_ocr_error(code: Option<i32>, stderr: &str) -> String {
         s.push_str(&format!(": {diag_flat}"));
     }
     s
-}
-
-/// Ищет tesseract.exe: сначала в PATH, затем в стандартных папках установки.
-fn tesseract_path() -> Option<std::path::PathBuf> {
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(path) = std::env::var("PATH") {
-        dirs.extend(std::env::split_paths(&path));
-    }
-    dirs.push(std::path::PathBuf::from(r"C:\Program Files\Tesseract-OCR"));
-    dirs.push(std::path::PathBuf::from(
-        r"C:\Program Files (x86)\Tesseract-OCR",
-    ));
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let base = std::path::Path::new(&local);
-        dirs.push(base.join("Programs").join("Tesseract-OCR"));
-        dirs.push(base.join("Tesseract-OCR"));
-    }
-    find_exe_in_dirs(&dirs, "tesseract.exe")
-}
-
-/// Первый существующий `<dir>/<exe>` среди каталогов (тестируемо без PATH).
-fn find_exe_in_dirs(dirs: &[std::path::PathBuf], exe: &str) -> Option<std::path::PathBuf> {
-    dirs.iter().map(|d| d.join(exe)).find(|p| p.is_file())
-}
-
-/// Fallback-распознавание через Tesseract CLI (если Windows OCR недоступен).
-fn recognize_via_tesseract(bmp: &Path, lang_pref: &str) -> Result<String, String> {
-    let exe = tesseract_path().ok_or_else(|| "tesseract.exe не найден".to_string())?;
-    let langs = match norm_lang_pref(lang_pref) {
-        "en" => "eng+rus",
-        _ => "rus+eng",
-    };
-    let path_s = bmp.to_string_lossy().to_string();
-    let run = |extra: &[&str]| -> Result<String, String> {
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg(&path_s).arg("stdout");
-        for a in extra {
-            cmd.arg(a);
-        }
-        let out = run_with_timeout(cmd, OCR_TIMEOUT)?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    match run(&["-l", langs]) {
-        Ok(t) => Ok(t),
-        Err(e1) => match run(&[]) {
-            Ok(t) => Ok(t),
-            Err(e2) => Err(format!("{e1}; без -l: {e2}")),
-        },
-    }
 }
 
 /// Извлекает выбранные теги языков из stderr скрипта: последняя строка
@@ -1956,39 +1943,32 @@ mod tests {
     }
 
     #[test]
-    fn tesseract_exe_detection() {
-        let dir = std::env::temp_dir().join("opencode").join("l2_ocr_tess_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("tesseract.exe");
-        assert_eq!(find_exe_in_dirs(&[dir.clone()], "tesseract.exe"), None);
-        std::fs::write(&exe, b"stub").unwrap();
-        assert_eq!(
-            find_exe_in_dirs(&[dir.clone()], "tesseract.exe"),
-            Some(exe.clone())
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+    fn bmp_header_is_valid_and_encodes_in_memory() {
+        let (w, h) = (7usize, 4usize); // 7*3=21 → padding 3 байта на строку
+        let mut img = vec![0u8; w * h * 4];
+        for px in img.chunks_exact_mut(4) {
+            // BGRA: alpha=0 (как GDI), цвет B=10, G=20, R=30.
+            px.copy_from_slice(&[10, 20, 30, 0]);
+        }
+        let data = encode_bmp(&img, w, h).expect("encode_bmp");
+        assert_eq!(&data[0..2], b"BM");
+        assert_eq!(u32::from_le_bytes(data[18..22].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(data[22..26].try_into().unwrap()), 4);
+        assert_eq!(u16::from_le_bytes(data[28..30].try_into().unwrap()), 24);
+        let row_pad = (4 - (w * 3) % 4) % 4;
+        assert_eq!(row_pad, 3);
+        assert_eq!(data.len(), 54 + (w * 3 + row_pad) * h);
+        // 24-бит BMP хранит пиксель как B,G,R (не R,G,B) и строки снизу вверх.
+        assert_eq!(&data[54..57], &[10, 20, 30]);
+        assert_eq!(&data[54 + w * 3..54 + w * 3 + row_pad], &[0, 0, 0]);
+        // Никаких файлов: функция возвращает Vec<u8> и не трогает диск.
+        assert_eq!(encode_bmp(&[], 7, 4).unwrap_err(), "кадр чата слишком мал для BMP");
     }
 
     #[test]
-    fn bmp_header_is_valid() {
-        let dir = std::env::temp_dir().join("opencode").join("l2_ocr");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("bmp_header_test.bmp");
-        let img = vec![7u8; 8 * 4 * 4];
-        write_bmp(&path, &img, 8, 4).expect("bmp write");
-        let data = std::fs::read(&path).unwrap();
-        assert_eq!(&data[0..2], b"BM");
-        assert_eq!(
-            u32::from_le_bytes(data[18..22].try_into().unwrap()),
-            8
-        );
-        assert_eq!(
-            u32::from_le_bytes(data[22..26].try_into().unwrap()),
-            4
-        );
-        assert_eq!(u16::from_le_bytes(data[28..30].try_into().unwrap()), 24);
-        let _ = std::fs::remove_file(&path);
+    fn base64_utf16le_encodes_for_encoded_command() {
+        assert_eq!(base64_utf16le("AB"), "QQBCAA==");
+        assert_eq!(base64_utf16le("Я"), "LwQ=");
     }
 
     #[test]
@@ -2084,14 +2064,28 @@ mod tests {
     }
 
     #[test]
-    fn run_with_timeout_captures_stdout_and_stderr() {
+    fn run_process_with_stdin_feeds_payload_and_captures_output() {
         // Регрессия: без Stdio::piped() wait_with_output() возвращал пустые
-        // буферы — приложение видело «пустой текст» и «Язык: —».
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "echo out-line & echo err-line 1>&2"]);
-        let out = run_with_timeout(cmd, Duration::from_secs(5)).expect("spawn cmd");
-        assert!(out.status.success());
-        assert!(String::from_utf8_lossy(&out.stdout).contains("out-line"));
-        assert!(String::from_utf8_lossy(&out.stderr).contains("err-line"));
+        // буферы, а stdin-payload (bootstrap + скрипт + BMP) должен доходить
+        // до дочернего процесса целиком.
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "$s = [Console]::In.ReadToEnd(); [Console]::Out.Write('out:' + $s); [Console]::Error.Write('err-line')",
+        ]);
+        let out = run_process_with_stdin(cmd, b"in-payload".to_vec(), Duration::from_secs(10))
+            .expect("run_process_with_stdin");
+        assert!(out.status.success(), "status {:?}", out.status);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("out:in-payload"),
+            "stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("err-line"),
+            "stderr: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

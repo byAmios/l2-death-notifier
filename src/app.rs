@@ -1187,6 +1187,11 @@ impl L2NotifierApp {
             if test_resp.clicked() {
                 test_clicked = true;
             }
+            ui.label(
+                RichText::new("Скриншот снят из памяти, без сохранения на диск")
+                    .size(10.5)
+                    .color(MUTED),
+            );
             // Результат «Тест OCR»: распознанный текст или ошибка (красным).
             if !self.ocr_test_text.is_empty() {
                 ui.add_space(4.0);
