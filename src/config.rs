@@ -89,6 +89,9 @@ pub struct StartupConfig {
     /// Детектор окна «Переподключение» (ключ `"EnableDisconnectDetection"`,
     /// по умолчанию true).
     pub enable_disconnect_detection: bool,
+    /// Минимальный интервал между тревогами в секундах (ключ
+    /// `"MinAlertIntervalSec"`, по умолчанию 300): защита от спама сообщений.
+    pub min_alert_interval_sec: u32,
     /// Путь, откуда реально загружены настройки (для подписи в интерфейсе).
     pub source: Option<PathBuf>,
 }
@@ -101,6 +104,7 @@ impl Default for StartupConfig {
             scan_region: None,
             hp_region: None,
             enable_disconnect_detection: true,
+            min_alert_interval_sec: 300,
             source: None,
         }
     }
@@ -149,6 +153,46 @@ pub fn save_settings(
     write_config(&path, token.trim(), chat_id.trim())
         .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
     Ok(path)
+}
+
+/// Сохраняет минимальный интервал между тревогами (сек) в config.json, ключ
+/// `"MinAlertIntervalSec"`, не трогая остальные ключи (BotToken, ChatId и прочее).
+pub fn save_min_alert_interval(
+    sec: u32,
+    current_source: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let path = match current_source {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    write_min_alert_interval(&path, sec)
+        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Записывает/обновляет ключ `MinAlertIntervalSec` в JSON-объекте, сохраняя
+/// остальные ключи (запись атомарная, как и у прочих сохранений).
+fn write_min_alert_interval(path: &Path, sec: u32) -> Result<(), String> {
+    let mut root = if path.exists() {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        match value {
+            serde_json::Value::Object(map) => map,
+            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
+        }
+    } else {
+        serde_json::Map::new()
+    };
+    root.insert(
+        "MinAlertIntervalSec".to_string(),
+        serde_json::Value::from(sec),
+    );
+    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
+    text.push('\n');
+    write_json_atomic(path, &text)?;
+    Ok(())
 }
 
 /// Сохраняет (или убирает, если `region == None`) ручную область сканирования HP
@@ -393,6 +437,12 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
         .get("EnableDisconnectDetection")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    // Минимальный интервал между тревогами: отсутствует/не-целое — по умолчанию 300.
+    let min_alert_interval_sec = value
+        .get("MinAlertIntervalSec")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+        .unwrap_or(300);
 
     let token = if token.starts_with("PUT_") { String::new() } else { token };
     let chat_id = if chat_id.starts_with("PUT_") { String::new() } else { chat_id };
@@ -409,6 +459,7 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
         scan_region,
         hp_region,
         enable_disconnect_detection,
+        min_alert_interval_sec,
         source: None,
     })
 }

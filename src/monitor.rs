@@ -26,6 +26,12 @@ pub const HP_ALERT_PERCENT: f32 = 15.0;
 const SCAN_INTERVAL: Duration = Duration::from_millis(500);
 /// Сколько сканов подряд нужно для подтверждения низкого HP / восстановления.
 const CONFIRM_SCANS: u32 = 2;
+/// Безопасный порог HP для снятия защёлки тревоги смерти: защёлка снимается,
+/// только пока HP стабильно держится выше этого порога несколько сканов подряд.
+const HP_SAFE_PERCENT: f32 = 30.0;
+/// Сколько сканов подряд с HP > HP_SAFE_PERCENT нужно, чтобы снять защёлку
+/// тревоги смерти (защита от спама при мигании HUD и окне переподключения).
+const LATCH_RECOVERY_SCANS: u32 = 3;
 /// Сколько сканов окно должно отсутствовать (закрыто), чтобы снова взвести тревогу.
 const CLOSED_REARM_SCANS: u32 = 4;
 /// Сколько сканов HUD может быть не виден при существующем окне (загрузка, перекрытие),
@@ -216,6 +222,10 @@ pub struct MonitorConfig {
     pub hp_region: Option<HudRegion>,
     /// Детектор окна «Переподключение» (включён по умолчанию).
     pub enable_disconnect_detection: bool,
+    /// Минимальный интервал между тревогами в секундах (защита от спама):
+    /// перед отправкой любой тревоги (смерть/дисконнект) проверяется, сколько
+    /// времени прошло с последней отправки.
+    pub min_alert_interval_sec: u32,
 }
 
 impl Default for MonitorConfig {
@@ -226,6 +236,7 @@ impl Default for MonitorConfig {
             scan_region: None,
             hp_region: None,
             enable_disconnect_detection: true,
+            min_alert_interval_sec: 300,
         }
     }
 }
@@ -417,6 +428,14 @@ struct ClientState {
     disconnect_attempts: u32,
     disconnect_next_retry: Option<Instant>,
     disconnect_last_error: Option<String>,
+    /// Последний известный PID окна: смена PID = персонаж/окно сменились.
+    last_pid: u32,
+    /// Защёлка тревоги смерти: пока true, повторные уведомления о смерти не
+    /// отправляются, даже если HP снова 0% (HUD мигает при смерти/дисконнекте,
+    /// состояние перевзводится — без защёлки канал заспамливается).
+    death_latched: bool,
+    /// Сколько сканов подряд HP держится выше HP_SAFE_PERCENT (снятие защёлки).
+    latch_recovery_streak: u32,
 }
 
 impl ClientState {
@@ -440,7 +459,44 @@ impl ClientState {
             disconnect_attempts: 0,
             disconnect_next_retry: None,
             disconnect_last_error: None,
+            last_pid: 0,
+            death_latched: false,
+            latch_recovery_streak: 0,
         }
+    }
+
+    /// Считает серии HP и снимает защёлку тревоги смерти, когда HP стабильно
+    /// выше безопасного порога LATCH_RECOVERY_SCANS сканов подряд. Пропавший
+    /// HUD и окно переподключения защёлку НЕ снимают: метод вызывается только
+    /// при видимом HUD.
+    fn track_hp(&mut self, hp: f32) {
+        if hp < HP_ALERT_PERCENT {
+            self.low_streak = self.low_streak.saturating_add(1);
+            self.high_streak = 0;
+            self.latch_recovery_streak = 0;
+        } else {
+            self.high_streak = self.high_streak.saturating_add(1);
+            self.low_streak = 0;
+            if hp > HP_SAFE_PERCENT {
+                self.latch_recovery_streak = self.latch_recovery_streak.saturating_add(1);
+                if self.latch_recovery_streak >= LATCH_RECOVERY_SCANS && self.death_latched {
+                    self.death_latched = false;
+                    self.latch_recovery_streak = 0;
+                }
+            } else {
+                self.latch_recovery_streak = 0;
+            }
+        }
+    }
+
+    /// Фиксирует PID окна: смена PID (персонаж/окно сменились) снимает защёлку
+    /// тревоги смерти. Первый вызов только запоминает PID.
+    fn note_pid(&mut self, pid: u32) {
+        if self.last_pid != 0 && self.last_pid != pid {
+            self.death_latched = false;
+            self.latch_recovery_streak = 0;
+        }
+        self.last_pid = pid;
     }
 
     fn rearm(&mut self) {
@@ -477,7 +533,7 @@ fn fire_alert(
     text: String,
     photo: Option<Arc<RawFrame>>,
     now: Instant,
-) {
+) -> bool {
     let req = TelegramRequest {
         id: telegram::next_request_id(),
         kind,
@@ -498,11 +554,55 @@ fn fire_alert(
         st.next_retry = None;
         st.last_error = None;
         st.last_alert_hms = Some(win::local_time_hms());
+        if kind == TgKind::LiveAlert {
+            // Защёлка смерти: пока персонаж не восстановится (HP стабильно
+            // выше порога), повторные уведомления о смерти не отправляются.
+            st.death_latched = true;
+        }
     } else {
         st.retry_pending = true;
         st.next_retry = Some(now + Duration::from_secs(5));
         st.last_error = Some("Очередь Telegram недоступна".into());
     }
+    sent
+}
+
+/// Минимальный интервал между тревогами: true, если новая тревога подавлена
+/// (прошло меньше `min_sec` секунд с последней отправки).
+fn alert_interval_suppressed(last: Option<Instant>, now: Instant, min_sec: u32) -> bool {
+    match last {
+        None => false,
+        Some(t) => now.duration_since(t).as_secs() < u64::from(min_sec),
+    }
+}
+
+/// Фиксирует подавление тревоги по интервалу: лог + заметка для интерфейса.
+fn suppress_alert(
+    note: &mut Option<String>,
+    last: Option<Instant>,
+    now: Instant,
+    min_sec: u32,
+    what: &str,
+) {
+    let ago = last
+        .map(|t| now.duration_since(t).as_secs())
+        .unwrap_or(0);
+    eprintln!(
+        "[ALERT] тревога «{what}» подавлена по интервалу: предыдущее уведомление {ago} сек назад, минимум {min_sec} сек"
+    );
+    *note = Some(format!(
+        "Тревога «{what}» подавлена по интервалу: предыдущее уведомление {ago} сек назад (минимум {min_sec} сек)."
+    ));
+}
+
+/// Подпись тревоги смерти: когда в том же скане видно окно «Переподключение»,
+/// смерть и дисконнект объединяются в ОДНО сообщение (а не два подряд).
+fn merged_death_text(hp: f32, pid: u32, disc_seen: bool) -> String {
+    let mut text = telegram::msg_live_alert(hp, pid);
+    if disc_seen {
+        text.push_str("\nТакже обнаружено окно «Переподключение» — связь с сервером потеряна.");
+    }
+    text
 }
 
 /// Сообщает интерфейсу об отклонении теста (кулдаун, нет окна, нет настроек).
@@ -582,6 +682,12 @@ struct MonitorEngine {
     /// Чёрный кадр (exclusive fullscreen): предупреждение отправлено при
     /// ПОЯВЛении состояния и снято при возврате к обычному кадру — не спамим.
     black_frame_warned: bool,
+    /// Время последней отправленной тревоги (смерть/дисконнект) — для
+    /// глобального минимального интервала между тревогами (MinAlertIntervalSec).
+    last_alert_time: Option<Instant>,
+    /// Заметка «подавлено по интервалу» для статуса интерфейса (строится
+    /// заново каждым сканом).
+    alert_suppressed_note: Option<String>,
 }
 
 /// Запускает фоновый поток мониторинга. Поток живёт до установки `stop` в true.
@@ -614,6 +720,8 @@ pub fn spawn_monitor(
                 test_rx,
                 test_disc_rx,
                 black_frame_warned: false,
+                last_alert_time: None,
+                alert_suppressed_note: None,
             };
             let mut next_tick = Instant::now();
             while !stop.load(Ordering::Relaxed) {
@@ -1221,6 +1329,11 @@ impl MonitorEngine {
 
         let mut detected: Vec<(L2Window, HudDetection)> = Vec::new();
         let enable_disc = cfg.enable_disconnect_detection;
+        // В этом скане видно окно «Переподключения» (для объединения смерти и
+        // дисконнекта в одно сообщение).
+        let mut disc_seen_any = false;
+        // Заметка «подавлено по интервалу» перестраивается каждым сканом.
+        self.alert_suppressed_note = None;
         for w in &windows {
             let scan = scan_window(w, scan_region.as_ref(), legacy_region);
             if let Some(d) = scan.detected {
@@ -1272,8 +1385,13 @@ impl MonitorEngine {
                 let seen = img
                     .as_ref()
                     .is_some_and(|i| detect_disconnect(&i.bgra, i.width, i.height));
+                // Решения о подавлении принимаются ДО взятия мутабельного
+                // доступа к состоянию (иначе конфликтовать borrow'ы).
+                let death_due = self.death_due_now(&detected);
+                let interval_ok = self.alert_interval_ok(now, cfg.min_alert_interval_sec);
                 let st = self.states.entry(w.hwnd).or_insert_with(ClientState::new);
                 if seen {
+                    disc_seen_any = true;
                     st.disconnect_missing = 0;
                     let retry_due = st.disconnect_retry_pending
                         && st.disconnect_next_retry.is_none_or(|t| now >= t);
@@ -1288,6 +1406,26 @@ impl MonitorEngine {
                             st.disconnect_last_error = Some(
                                 "Не заданы токен бота или Chat ID — уведомление не отправлено"
                                     .into(),
+                            );
+                        } else if death_due {
+                            // Смерть и дисконнект в одном скане: отправляется
+                            // ОДНО объединённое сообщение из тревоги смерти
+                            // (с пометкой о окне переподключения), дисконнект
+                            // не дублируется.
+                            suppress_alert(
+                                &mut self.alert_suppressed_note,
+                                self.last_alert_time,
+                                now,
+                                cfg.min_alert_interval_sec,
+                                "дисконнект (объединён с тревогой смерти)",
+                            );
+                        } else if !interval_ok {
+                            suppress_alert(
+                                &mut self.alert_suppressed_note,
+                                self.last_alert_time,
+                                now,
+                                cfg.min_alert_interval_sec,
+                                "дисконнект",
                             );
                         } else if let Some(img) = img {
                             let text = telegram::msg_disconnect(&telegram::DisconnectInfo {
@@ -1306,7 +1444,7 @@ impl MonitorEngine {
                                 height: img.height,
                                 bgra: img.bgra,
                             });
-                            fire_disconnect(
+                            let disc_fired = fire_disconnect(
                                 &self.tg_tx,
                                 st,
                                 TgKind::Disconnect,
@@ -1317,6 +1455,9 @@ impl MonitorEngine {
                                 Some(photo),
                                 now,
                             );
+                            if disc_fired {
+                                self.last_alert_time = Some(now);
+                            }
                         }
                     }
                 } else {
@@ -1363,27 +1504,31 @@ impl MonitorEngine {
         // Окна с видимым HUD: считаем серии и при необходимости ставим тревогу.
         for (w, d) in &detected {
             let hp = d.hp_percent;
+            // Решение о подавлении по интервалу — до мутабельного доступа
+            // к состоянию (иначе конфликтовать borrow'ы).
+            let interval_ok = self.alert_interval_ok(now, cfg.min_alert_interval_sec);
             let st = self
                 .states
                 .entry(w.hwnd)
                 .or_insert_with(ClientState::new);
             st.missing_streak = 0;
-
-            if hp < HP_ALERT_PERCENT {
-                st.low_streak = st.low_streak.saturating_add(1);
-                st.high_streak = 0;
-            } else {
-                st.high_streak = st.high_streak.saturating_add(1);
-                st.low_streak = 0;
-                if st.high_streak >= CONFIRM_SCANS && (!st.armed || st.retry_pending) {
-                    st.rearm();
-                }
+            // Смена PID окна (персонаж/окно сменились) снимает защёлку смерти.
+            st.note_pid(w.pid);
+            st.track_hp(hp);
+            if hp >= HP_ALERT_PERCENT
+                && st.high_streak >= CONFIRM_SCANS
+                && (!st.armed || st.retry_pending)
+            {
+                st.rearm();
             }
 
             let retry_due = st.retry_pending && st.next_retry.is_none_or(|t| now >= t);
             if st.low_streak >= CONFIRM_SCANS
                 && !st.awaiting_ack
                 && (st.armed || retry_due)
+                // Защёлка смерти: пока персонаж не восстановился, повторные
+                // уведомления о смерти не отправляются даже при HP 0%.
+                && !st.death_latched
             {
                 let token = cfg.token.trim().to_string();
                 let chat_id = cfg.chat_id.trim().to_string();
@@ -1395,8 +1540,18 @@ impl MonitorEngine {
                     st.last_ack_ok = None;
                     st.last_error =
                         Some("Не заданы токен бота или Chat ID — уведомление не отправлено".into());
+                } else if !interval_ok {
+                    // Глобальный минимальный интервал: тревога не отправляется,
+                    // взвод остаётся — выстрелит, когда интервал истечёт.
+                    suppress_alert(
+                        &mut self.alert_suppressed_note,
+                        self.last_alert_time,
+                        now,
+                        cfg.min_alert_interval_sec,
+                        "смерть",
+                    );
                 } else {
-                    let text = telegram::msg_live_alert(hp, w.pid);
+                    let text = merged_death_text(hp, w.pid, disc_seen_any);
                     // Полный кадр клиента — только в память, для отправки фото в Telegram.
                     let photo = win::capture_screen_region(
                         w.origin_x,
@@ -1412,7 +1567,7 @@ impl MonitorEngine {
                         })
                     });
                     // Тот же боевой пайплайн, что и у тестовой «смерти».
-                    fire_alert(
+                    let death_fired = fire_alert(
                         &self.tg_tx,
                         st,
                         TgKind::LiveAlert,
@@ -1423,6 +1578,9 @@ impl MonitorEngine {
                         photo,
                         now,
                     );
+                    if death_fired {
+                        self.last_alert_time = Some(now);
+                    }
                 }
             }
         }
@@ -1433,9 +1591,32 @@ impl MonitorEngine {
             all_hwnds.contains(hwnd) || st.missing_streak < PRUNE_SCANS || st.awaiting_ack
         });
 
-        let status = self.build_status(&windows, &detected);
+        let mut status = self.build_status(&windows, &detected);
+        if let Some(note) = &self.alert_suppressed_note {
+            status.detail.push_str("\n");
+            status.detail.push_str(note);
+        }
         let _ = self.ui_tx.send(UiEvent::Monitor(status));
         self.ctx.request_repaint();
+    }
+
+    /// Минимальный интервал между тревогами истёк: можно отправлять тревогу.
+    fn alert_interval_ok(&self, now: Instant, min_sec: u32) -> bool {
+        !alert_interval_suppressed(self.last_alert_time, now, min_sec)
+    }
+
+    /// Тревога смерти выстрелит в этом скане (для объединения дисконнекта в
+    /// одно сообщение): HP низкий, защёлка не висит, взвод есть, серия подтверждена.
+    fn death_due_now(&self, detected: &[(L2Window, HudDetection)]) -> bool {
+        detected.iter().any(|(w, d)| {
+            d.hp_percent < HP_ALERT_PERCENT
+                && self.states.get(&w.hwnd).is_some_and(|st| {
+                    !st.death_latched
+                        && !st.awaiting_ack
+                        && (st.armed || st.retry_pending)
+                        && st.low_streak.saturating_add(1) >= CONFIRM_SCANS
+                })
+        })
     }
 
     fn build_status(
@@ -1589,5 +1770,89 @@ impl MonitorEngine {
             pid: Some(primary_w.pid),
             updated,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn death_latch_blocks_repeats_until_hp_recovers() {
+        let mut st = ClientState::new();
+        st.death_latched = true;
+        // HP остаётся 0% много сканов подряд — защёлка держит.
+        for _ in 0..10 {
+            st.track_hp(0.0);
+            assert!(st.death_latched, "защёлка должна держать при HP 0%");
+        }
+        // Два скана выше порога — мало; падение HP сбрасывает серию.
+        st.track_hp(35.0);
+        st.track_hp(35.0);
+        assert!(st.death_latched, "двух сканов недостаточно для снятия");
+        st.track_hp(0.0);
+        assert!(st.death_latched, "падение HP сбрасывает серию восстановления");
+        // Три скана подряд выше безопасного порога — защёлка снята.
+        st.track_hp(35.0);
+        st.track_hp(35.0);
+        st.track_hp(35.0);
+        assert!(!st.death_latched, "3 скана HP > 30% снимают защёлку");
+    }
+
+    #[test]
+    fn hud_missing_and_rearm_do_not_unlatch_death() {
+        let mut st = ClientState::new();
+        st.death_latched = true;
+        st.rearm();
+        st.rearm_disconnect();
+        st.missing_streak = 100;
+        assert!(
+            st.death_latched,
+            "пропадание HUD, взвод и дисконнект не снимают защёлку смерти"
+        );
+    }
+
+    #[test]
+    fn pid_change_unlatches_death() {
+        let mut st = ClientState::new();
+        st.note_pid(111);
+        st.death_latched = true;
+        st.note_pid(222);
+        assert!(!st.death_latched, "смена PID (персонаж/окно) снимает защёлку");
+        st.death_latched = true;
+        st.note_pid(222);
+        assert!(st.death_latched, "тот же PID защёлку держит");
+    }
+
+    #[test]
+    fn interval_suppresses_second_alert() {
+        let now = Instant::now();
+        assert!(!alert_interval_suppressed(None, now, 300));
+        assert!(alert_interval_suppressed(Some(now), now, 300));
+        assert!(alert_interval_suppressed(
+            Some(now - Duration::from_secs(299)),
+            now,
+            300
+        ));
+        assert!(!alert_interval_suppressed(
+            Some(now - Duration::from_secs(300)),
+            now,
+            300
+        ));
+    }
+
+    #[test]
+    fn death_and_disconnect_same_scan_produce_one_message() {
+        let merged = merged_death_text(0.0, 6088, true);
+        assert!(merged.contains("погиб"), "смерть должна быть в подписи");
+        assert!(
+            merged.contains("Переподключение"),
+            "окно дисконнекта объединяется в ту же подпись"
+        );
+        let plain = merged_death_text(0.0, 6088, false);
+        assert!(
+            !plain.contains("Переподключение"),
+            "без окна дисконнекта подпись остаётся обычной"
+        );
     }
 }

@@ -88,6 +88,8 @@ struct RegionThumb {
 pub struct L2NotifierApp {
     token: String,
     chat_id: String,
+    /// Минимальный интервал между тревогами (сек) — строка для поля ввода.
+    min_alert_interval: String,
     show_token: bool,
     config_source: Option<PathBuf>,
     save_feedback: Option<SaveOutcome>,
@@ -151,6 +153,7 @@ impl L2NotifierApp {
         Self {
             token: startup.token,
             chat_id: startup.chat_id,
+            min_alert_interval: startup.min_alert_interval_sec.to_string(),
             show_token: false,
             config_source: startup.source,
             save_feedback: None,
@@ -322,6 +325,11 @@ impl L2NotifierApp {
             if cfg.chat_id != self.chat_id {
                 cfg.chat_id = self.chat_id.clone();
             }
+            if let Ok(v) = self.min_alert_interval.trim().parse::<u32>() {
+                if cfg.min_alert_interval_sec != v {
+                    cfg.min_alert_interval_sec = v;
+                }
+            }
         }
     }
 
@@ -348,16 +356,40 @@ impl L2NotifierApp {
             });
             return;
         }
+        // Минимальный интервал между тревогами: пусто = 300 по умолчанию,
+        // нецелое значение — ошибка ввода.
+        let interval: u32 = match self.min_alert_interval.trim() {
+            "" => 300,
+            s => match s.parse::<u32>() {
+                Ok(v) => v,
+                Err(_) => {
+                    self.save_feedback = Some(SaveOutcome {
+                        ok: false,
+                        text: "Мин. интервал между уведомлениями должен быть целым числом секунд."
+                            .to_string(),
+                    });
+                    return;
+                }
+            },
+        };
 
         match config::save_settings(&token, &chat_id, self.config_source.as_deref()) {
             Ok(path) => {
                 self.token = token;
                 self.chat_id = chat_id;
+                self.min_alert_interval = interval.to_string();
                 self.config_source = Some(path.clone());
                 self.save_feedback = Some(SaveOutcome {
                     ok: true,
                     text: format!("Сохранено в {}", path.display()),
                 });
+                // Минимальный интервал между тревогами — тем же файлом.
+                if let Err(err) =
+                    config::save_min_alert_interval(interval, self.config_source.as_deref())
+                {
+                    self.save_feedback = Some(SaveOutcome { ok: false, text: err });
+                    return;
+                }
                 // Мгновенно применяем новые token/chat_id к общему конфигу,
                 // который читает фоновый монитор (иначе он продолжит слать
                 // уведомления со старыми значениями до следующего кадра).
@@ -1133,6 +1165,26 @@ impl L2NotifierApp {
                     .frame(input_frame()),
             );
             if chat_resp.changed() {
+                self.save_feedback = None;
+            }
+            ui.add_space(6.0);
+
+            ui.label(
+                RichText::new("Мин. интервал между уведомлениями, сек")
+                    .size(12.5)
+                    .color(MUTED),
+            );
+            ui.add_space(1.0);
+            let interval_resp = ui.add(
+                egui::TextEdit::singleline(&mut self.min_alert_interval)
+                    .hint_text("300")
+                    .desired_width(f32::INFINITY)
+                    .font(FontId::new(13.5, FontFamily::Monospace))
+                    .text_color(TEXT)
+                    .margin(Margin::symmetric(10, 6))
+                    .frame(input_frame()),
+            );
+            if interval_resp.changed() {
                 self.save_feedback = None;
             }
             ui.add_space(6.0);
