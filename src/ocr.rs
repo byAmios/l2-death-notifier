@@ -26,8 +26,11 @@
 //! TryCreateFromLanguage; null/исключение → HRESULT в stderr-диагностику и
 //! СЛЕДУЮЩИЙ кандидат; только если ВСЕ кандидаты не сработали —
 //! TryCreateFromUserProfileLanguages (последняя надежда), и лишь затем
-//! выход с кодом 3. При наличии движка второй семьи (ru/en) текст
-//! распознаётся дважды и объединяется.
+//! выход с кодом 3. При наличии движка второй семьи (ru/en) кадр
+//! распознаётся дважды, но результаты НЕ склеиваются: каждый движок уходит
+//! отдельной секцией и парсится независимо ([`pick_killer`]). Если основной
+//! проход дал много мусора (U+FFFD/CJK) — делается доп. проход на
+//! альтернативной предобработке и выбирается результат получше.
 //!
 //! Если Windows OCR полностью недоступен (движок не создан / исключение /
 //! таймаут) и Tesseract установлен — распознавание повторяется через
@@ -132,8 +135,21 @@ struct Prep {
 }
 
 fn preprocess_bgra(bgra: &[u8], w: usize, h: usize) -> Prep {
+    preprocess_bgra_mode(bgra, w, h, false)
+}
+
+/// Альтернативный вариант предобработки для доп. прохода OCR (когда основной
+/// дал много мусора): яркость по каналу max(R,G,B) (цветной текст чата ярче),
+/// растяжка по перцентилям p0.5..p95 (вместо p0.1..медиана) — другой контраст
+/// без жёсткой бинаризации.
+fn preprocess_bgra_alt(bgra: &[u8], w: usize, h: usize) -> Prep {
+    preprocess_bgra_mode(bgra, w, h, true)
+}
+
+fn preprocess_bgra_mode(bgra: &[u8], w: usize, h: usize, alt: bool) -> Prep {
     let n = w.saturating_mul(h);
     let n = if n == 0 { 1 } else { n };
+    let (lo_p, hi_p) = if alt { (0.005, 0.95) } else { (0.001, 0.50) };
     // 1) Grayscale по B,G,R — 4-й байт (alpha=0 в GDI-буфере) НЕ участвует.
     let mut lum = Vec::with_capacity(n);
     let mut hist = [0u32; 256];
@@ -141,7 +157,11 @@ fn preprocess_bgra(bgra: &[u8], w: usize, h: usize) -> Prep {
     let mut min0 = 255u8;
     let mut max0 = 0u8;
     for px in bgra.chunks_exact(4) {
-        let l = 0.299 * px[2] as f64 + 0.587 * px[1] as f64 + 0.114 * px[0] as f64;
+        let l = if alt {
+            px[0].max(px[1]).max(px[2]) as f64
+        } else {
+            0.299 * px[2] as f64 + 0.587 * px[1] as f64 + 0.114 * px[0] as f64
+        };
         let v = l.round().clamp(0.0, 255.0) as u8;
         hist[v as usize] += 1;
         sum0 += l;
@@ -188,8 +208,8 @@ fn preprocess_bgra(bgra: &[u8], w: usize, h: usize) -> Prep {
         }
         255
     };
-    let lo = pct(0.001);
-    let hi = pct(0.50);
+    let lo = pct(lo_p);
+    let hi = pct(hi_p);
     // Вырожденный/однотонный кадр: hi==lo — растягивать нечего, всё
     // отображаем в белый (доля тёмных ~0% → валидация вернёт «стёрла текст»).
     let uniform = hi <= lo;
@@ -233,8 +253,9 @@ fn preprocess_bgra(bgra: &[u8], w: usize, h: usize) -> Prep {
     let mean1 = sum1 / n as f64;
     let dark_pct = 100.0 * dark as f64 / n as f64;
     let nonwhite_pct = 100.0 * nonwhite as f64 / n as f64;
+    let prefix = if alt { "alt(max,p0.5..p95): " } else { "" };
     let stats = format!(
-        "до: min={min0} max={max0} mean={mean0:.0}; после: min={min1} max={max1} mean={mean1:.0}; тёмных(<128)={dark_pct:.1}% не-белых(<240)={nonwhite_pct:.1}% (lo={lo} hi={hi})"
+        "{prefix}до: min={min0} max={max0} mean={mean0:.0}; после: min={min1} max={max1} mean={mean1:.0}; тёмных(<128)={dark_pct:.1}% не-белых(<240)={nonwhite_pct:.1}% (lo={lo} hi={hi})"
     );
     Prep {
         pixels: out,
@@ -253,14 +274,29 @@ fn preprocess_bgra(bgra: &[u8], w: usize, h: usize) -> Prep {
 /// который уходит в OCR, и он же показывается мини-превью в UI.
 /// Возвращает `(BGRA, proc_w, proc_h, factor)`.
 fn upscale_and_pad(px: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize, f64) {
+    upscale_and_pad_factor(px, w, h, None)
+}
+
+/// То же, но с принудительным коэффициентом масштаба (для доп. прохода 2x).
+fn upscale_and_pad_factor(
+    px: &[u8],
+    w: usize,
+    h: usize,
+    factor_override: Option<f64>,
+) -> (Vec<u8>, usize, usize, f64) {
     const PAD: usize = 16;
     let max_content = 2600 - 2 * PAD;
-    let mut factor = if w < 900 {
-        3.0
-    } else if w < 1400 {
-        2.0
-    } else {
-        1.0
+    let mut factor = match factor_override {
+        Some(f) => f,
+        None => {
+            if w < 900 {
+                3.0
+            } else if w < 1400 {
+                2.0
+            } else {
+                1.0
+            }
+        }
     };
     if (w as f64) * factor > max_content as f64 {
         factor = (max_content as f64 / w as f64).max(1.0);
@@ -497,17 +533,25 @@ try {
             [Console]::Error.WriteLine(("diag engine2-failed hr=0x{0:x8} msg=$($ex.Message)" -f $hr))
         }
     }
-    # Merge: first + newline + second, empty parts skipped.
-    $parts = @()
-    if ($txt -and $txt.Trim()) { $parts += $txt }
-    if ($txt2 -and $txt2.Trim()) { $parts += $txt2 }
-    $txt = $parts -join "`n"
-    [Console]::Error.WriteLine("diag text-len=$($txt.Length)")
+    # НЕ склеиваем результаты движков в один текст: каждый уходит отдельной
+    # секцией @@OCR_BEGIN lang=<tag>@@ ... @@OCR_END@@, Rust разбирает ru и
+    # en-US НЕЗАВИСИМО (парсер убийцы сначала пробует один, потом другой).
+    $out = New-Object System.Text.StringBuilder
+    [void]$out.Append("@@OCR_BEGIN lang=$langTag@@`n")
+    [void]$out.Append($txt)
+    [void]$out.Append("`n@@OCR_END@@`n")
+    if ($null -ne $engine2 -and $lang2Tag -ne '') {
+        [void]$out.Append("@@OCR_BEGIN lang=$lang2Tag@@`n")
+        [void]$out.Append($txt2)
+        [void]$out.Append("`n@@OCR_END@@`n")
+    }
+    $combined = $out.ToString()
+    [Console]::Error.WriteLine("diag text-len=$($combined.Length)")
     # Last diag line: chosen language tag(s) — Rust parses it on success.
     $summary = "diag engine=yes lang=$langTag available=[$tagsStr]"
     if ($lang2Tag -ne '') { $summary += " lang2=$lang2Tag" }
     [Console]::Error.WriteLine($summary)
-    [Console]::Out.Write($txt)
+    [Console]::Out.Write($combined)
     exit 0
 } catch {
     $ex = $_.Exception
@@ -522,7 +566,12 @@ try {
 /// Результат распознавания OCR: текст, теги языка движка и размеры кадра
 /// до/после предобработки (для диагностики теста OCR в UI).
 pub struct OcrOutcome {
+    /// Склеенный текст всех движков (для отображения/совместимости).
     pub text: String,
+    /// Результаты ПО ДВИЖКАМ отдельно: `(тег языка, текст)`, напр.
+    /// `[("ru", "…"), ("en-US", "…")]`. Парсер убийцы разбирает каждый
+    /// движок независимо (ru и en-US НЕ склеиваются в один текст).
+    pub engines: Vec<(String, String)>,
     pub langs: String,
     pub frame_src: String,
     pub frame_proc: String,
@@ -533,12 +582,181 @@ pub struct OcrOutcome {
     pub stats: String,
 }
 
+/// Результат одного запуска PowerShell-скрипта OCR (одного кадра).
+struct OcrPass {
+    engines: Vec<(String, String)>,
+    langs: String,
+    frame_src: String,
+    frame_proc: String,
+}
+
+/// Разбирает stdout скрипта на секции `@@OCR_BEGIN lang=<tag>@@` …
+/// `@@OCR_END@@` — по одной на движок. Возвращает `(тег, текст)` в порядке
+/// вывода (первый движок — основной, второй — вторая семья языков).
+fn parse_engine_sections(stdout: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut cur: Option<(String, Vec<String>)> = None;
+    let flush = |cur: &mut Option<(String, Vec<String>)>, out: &mut Vec<(String, String)>| {
+        if let Some((lg, lines)) = cur.take() {
+            out.push((lg, lines.join("\n").trim().to_string()));
+        }
+    };
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("@@OCR_BEGIN lang=") {
+            if let Some(lang) = rest.strip_suffix("@@") {
+                flush(&mut cur, &mut out);
+                cur = Some((lang.trim().to_string(), Vec::new()));
+                continue;
+            }
+        }
+        if line.trim() == "@@OCR_END@@" {
+            flush(&mut cur, &mut out);
+            continue;
+        }
+        if let Some((_, lines)) = cur.as_mut() {
+            lines.push(line.to_string());
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// Запускает OCR-скрипт на готовом BMP (кадр уже предобработан в Rust).
+/// Пишет временный .ps1 (UTF-8 С BOM — PS 5.1 иначе читает кириллицу как
+/// ANSI) и запускает через `-File` (не `-Command`: кавычки ломались), удаляет
+/// .ps1 после вызова. Ошибка процесса → Err с диагностикой (HRESULT и т.п.).
+#[allow(clippy::too_many_arguments)]
+fn run_ocr_script(
+    dir: &Path,
+    millis: u128,
+    suffix: &str,
+    bmp_path: &Path,
+    prep: &Prep,
+    w: usize,
+    h: usize,
+    proc_w: usize,
+    proc_h: usize,
+    factor: f64,
+    lang: &str,
+) -> Result<OcrPass, String> {
+    // В скрипт уходит нормализованное предпочтение: auto | ru | en; статистика
+    // предобработки и размеры кадра — из Rust (для diag-строк).
+    let script = OCR_SCRIPT
+        .replace("__PATH__", &bmp_path.to_string_lossy().replace('\'', ""))
+        .replace("__LANG__", norm_lang_pref(lang))
+        .replace("__INVERT__", &prep.invert.to_string())
+        .replace("__STATS__", &prep.stats)
+        .replace("__SRCW__", &w.to_string())
+        .replace("__SRCH__", &h.to_string())
+        .replace("__PROCW__", &proc_w.to_string())
+        .replace("__PROCH__", &proc_h.to_string())
+        .replace("__FACTOR__", &format!("{factor:.2}"));
+    // Скрипт НЕ передаём через `-Command`: встроенные двойные кавычки и
+    // многострочность ломаются при разборе аргументов командной строки —
+    // PowerShell теряет кавычки (`WriteLine("diag ...")` -> `WriteLine(diag ...)`),
+    // скрипт не парсится и возвращает пустой результат. Пишем .ps1 во временный
+    // файл и запускаем через `-File`. PS 5.1 читает .ps1 без BOM как ANSI,
+    // поэтому пишем UTF-8 С BOM (в скрипте есть кириллица).
+    let script_path = dir.join(format!("ocr_{millis}{suffix}.ps1"));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&script_path)
+            .map_err(|e| format!("запись скрипта OCR: {e}"))?;
+        f.write_all(&[0xEF, 0xBB, 0xBF])
+            .map_err(|e| format!("запись BOM скрипта OCR: {e}"))?;
+        f.write_all(script.as_bytes())
+            .map_err(|e| format!("запись текста скрипта OCR: {e}"))?;
+        f.flush()
+            .map_err(|e| format!("flush скрипта OCR: {e}"))?;
+    }
+    let script_arg = script_path.to_string_lossy().into_owned();
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        script_arg.as_str(),
+    ]);
+    let res = run_with_timeout(cmd, OCR_TIMEOUT).and_then(|out| {
+        if out.status.success() {
+            // Пустой текст — НЕ ошибка движка, а просто пустой результат OCR.
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let mut engines = parse_engine_sections(&stdout);
+            if engines.is_empty() {
+                // Нет секций (старый формат/без разметки) — один движок.
+                let raw = stdout.trim().to_string();
+                if !raw.is_empty() {
+                    let chosen = extract_chosen_langs(stderr.as_bytes());
+                    let tag = chosen
+                        .split('+')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let tag = if tag.is_empty() { "OCR".to_string() } else { tag };
+                    engines.push((tag, raw));
+                }
+            }
+            let langs = lang_report(&stderr, lang);
+            let (frame_src, frame_proc) = extract_frame(&stderr);
+            Ok(OcrPass {
+                engines,
+                langs,
+                frame_src,
+                frame_proc,
+            })
+        } else {
+            Err(format_ocr_error(
+                out.status.code(),
+                &String::from_utf8_lossy(&out.stderr),
+            ))
+        }
+    });
+    // Временный .ps1 больше не нужен (дочерний процесс уже отработал).
+    let _ = std::fs::remove_file(&script_path);
+    res
+}
+
+/// Сколько в тексте движков мусорных символов (U+FFFD, CJK и т.п.) из общего
+/// числа не-пробельных. Нужно для решения о доп. проходе OCR.
+fn garbage_stats(engines: &[(String, String)]) -> (usize, usize) {
+    let mut g = 0usize;
+    let mut n = 0usize;
+    for (_, t) in engines {
+        for c in t.chars() {
+            if c.is_whitespace() {
+                continue;
+            }
+            n += 1;
+            if is_garbage_char(c) {
+                g += 1;
+            }
+        }
+    }
+    (g, n)
+}
+
+/// Оценка результата прохода OCR для выбора лучшего: (есть ли разобранный
+/// убийца, −количество мусора). Больше — лучше.
+fn result_score(engines: &[(String, String)]) -> (i32, isize) {
+    let has = engines
+        .iter()
+        .any(|(_, t)| parse_killer(t).is_some()) as i32;
+    let garb = garbage_stats(engines).0 as isize;
+    (has, -garb)
+}
+
 /// Распознаёт текст кадра чата встроенным Windows OCR (с жёстким таймаутом).
 /// `lang` — предпочтительный язык («Авто»/«Русский»/«English» либо «auto»/
-/// «ru»/«en»): см. [`pick_lang_tag`]. Возвращает `(текст, выбранные теги
-/// языков)`: теги извлекаются из последней диагностической строки скрипта
-/// `diag engine=yes lang=X [lang2=Y]` в stderr; при пустом результате
-/// текст — пустая строка (это НЕ ошибка движка).
+/// «ru»/«en»): см. [`pick_lang_tag`]. Возвращает [`OcrOutcome`] с текстом по
+/// каждому движку отдельно (`engines`); при пустом результате текст — пустая
+/// строка (это НЕ ошибка движка).
+///
+/// Если основной проход дал много мусора (U+FFFD/CJK), делается ДОП. ПРОХОД
+/// на альтернативной предобработке (max(R,G,B)-канал, p0.5..p95, 2x) и
+/// выбирается результат с меньшим мусором и наличием структуры урона.
 ///
 /// Если Windows OCR недоступен (движок не создан, исключение, таймаут), но
 /// установлен Tesseract — распознавание повторяется через него, а второй
@@ -585,73 +803,63 @@ pub fn recognize_text(
     let (frame, proc_w, proc_h, factor) = upscale_and_pad(&prep.pixels, w, h);
     write_bmp(&path, &frame, proc_w, proc_h)?;
     let preview = (frame, proc_w, proc_h);
-    // В скрипт уходит нормализованное предпочтение: auto | ru | en; статистика
-    // предобработки и размеры кадра — из Rust (для diag-строк).
-    let script = OCR_SCRIPT
-        .replace("__PATH__", &path.to_string_lossy().replace('\'', ""))
-        .replace("__LANG__", norm_lang_pref(lang))
-        .replace("__INVERT__", &prep.invert.to_string())
-        .replace("__STATS__", &prep.stats)
-        .replace("__SRCW__", &w.to_string())
-        .replace("__SRCH__", &h.to_string())
-        .replace("__PROCW__", &proc_w.to_string())
-        .replace("__PROCH__", &proc_h.to_string())
-        .replace("__FACTOR__", &format!("{factor:.2}"));
-    // Скрипт НЕ передаём через `-Command`: встроенные двойные кавычки и
-    // многострочность ломаются при разборе аргументов командной строки —
-    // PowerShell теряет кавычки (`WriteLine("diag ...")` -> `WriteLine(diag ...)`),
-    // скрипт не парсится и возвращает пустой результат. Пишем .ps1 во временный
-    // файл и запускаем через `-File`. PS 5.1 читает .ps1 без BOM как ANSI,
-    // поэтому пишем UTF-8 С BOM (в скрипте есть кириллица).
-    let script_path = dir.join(format!("ocr_{millis}.ps1"));
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&script_path)
-            .map_err(|e| format!("запись скрипта OCR: {e}"))?;
-        f.write_all(&[0xEF, 0xBB, 0xBF])
-            .map_err(|e| format!("запись BOM скрипта OCR: {e}"))?;
-        f.write_all(script.as_bytes())
-            .map_err(|e| format!("запись текста скрипта OCR: {e}"))?;
-        f.flush()
-            .map_err(|e| format!("flush скрипта OCR: {e}"))?;
-    }
-    let script_arg = script_path.to_string_lossy().into_owned();
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        script_arg.as_str(),
-    ]);
-    let windows_res = run_with_timeout(cmd, OCR_TIMEOUT).and_then(|out| {
-        if out.status.success() {
-            // Пустой текст — НЕ ошибка движка, а просто пустой результат OCR.
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            let langs = lang_report(&stderr, lang);
-            let (frame_src, frame_proc) = extract_frame(&stderr);
+    let windows_res = run_ocr_script(
+        &dir, millis, "", &path, &prep, w, h, proc_w, proc_h, factor, lang,
+    );
+    match windows_res {
+        Ok(mut best) => {
+            let _ = std::fs::remove_file(&path);
+            let mut best_preview = preview;
+            let mut best_stats = stats;
+            // Доп. проход: если в тексте много мусора (U+FFFD/CJK ≥5% и ≥6
+            // символов) — прогоняем альтернативный кадр (max-канал, p0.5..p95,
+            // 2x) и выбираем результат с меньшим мусором и структурой урона.
+            let (garb1, nonws1) = garbage_stats(&best.engines);
+            if garb1 >= 6 && garb1 * 100 >= nonws1.max(1) * 5 {
+                let prep2 = preprocess_bgra_alt(bgra, w, h);
+                if prep2.nonwhite_pct >= 1.0 && prep2.dark_pct <= 90.0 {
+                    let (frame2, pw2, ph2, f2) =
+                        upscale_and_pad_factor(&prep2.pixels, w, h, Some(2.0));
+                    let path2 = dir.join(format!("chat_{millis}_v2.bmp"));
+                    if write_bmp(&path2, &frame2, pw2, ph2).is_ok() {
+                        let pass2 = run_ocr_script(
+                            &dir, millis, "_v2", &path2, &prep2, w, h, pw2, ph2, f2, lang,
+                        );
+                        let _ = std::fs::remove_file(&path2);
+                        if let Ok(p2) = pass2 {
+                            let s1 = result_score(&best.engines);
+                            let s2 = result_score(&p2.engines);
+                            eprintln!(
+                                "[OCR] доп. проход (alt 2x): мусор {}→{}, оценка {:?}→{:?}",
+                                garb1,
+                                garbage_stats(&p2.engines).0,
+                                s1,
+                                s2
+                            );
+                            if s2 > s1 {
+                                best = p2;
+                                best_preview = (frame2, pw2, ph2);
+                                best_stats = prep2.stats.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            let text = best
+                .engines
+                .iter()
+                .map(|(_, t)| t.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
             Ok(OcrOutcome {
                 text,
-                langs,
-                frame_src,
-                frame_proc,
-                preview: preview.clone(),
-                stats: stats.clone(),
+                engines: best.engines,
+                langs: best.langs,
+                frame_src: best.frame_src,
+                frame_proc: best.frame_proc,
+                preview: best_preview,
+                stats: best_stats,
             })
-        } else {
-            Err(format_ocr_error(
-                out.status.code(),
-                &String::from_utf8_lossy(&out.stderr),
-            ))
-        }
-    });
-    // Временный .ps1 больше не нужен (дочерний процесс уже отработал).
-    let _ = std::fs::remove_file(&script_path);
-    match windows_res {
-        Ok(outcome) => {
-            let _ = std::fs::remove_file(&path);
-            Ok(outcome)
         }
         Err(win_err) => {
             // Fallback: Tesseract CLI, если он установлен. Если НЕ найден —
@@ -666,7 +874,8 @@ pub fn recognize_text(
             let _ = std::fs::remove_file(&path);
             match fallback {
                 Ok(text) => Ok(OcrOutcome {
-                    text,
+                    text: text.clone(),
+                    engines: vec![("Tesseract".to_string(), text)],
                     langs: "Tesseract (FALLBACK: Windows OCR недоступен)".to_string(),
                     frame_src: format!("{w}x{h}"),
                     frame_proc: format!("{proc_w}x{proc_h}"),
@@ -978,23 +1187,294 @@ pub fn pick_lang_tag(tags: &[String], pref: &str) -> Option<String> {
     }
 }
 
-/// Шаблон строки урона: «375 получает от цели Tippi 1,354,945 ед. урона.»
-/// Число урона может идти БЕЗ минуса, поэтому ник ограничен пробелом (а не
-/// числом/знаком): берём первый токен после шаблона.
-const DMG_PATTERN: &str = "получает от цели ";
+/// Служебные слова строки урона и их OCR-искажения (после [`fold_word`]):
+/// «получает от цели», «ед», «ea», «ed», «урона»/«YPHA» и т.п.
+const SERVICE_WORDS: &[&str] = &[
+    "получает",
+    "получают",
+    "наносит",
+    "наносят",
+    "от",
+    "цели",
+    "цель",
+    "урон",
+    "урона",
+    "урону",
+    "ед",
+    "еа",
+    "еd",
+    "дамаг",
+    "dамage",
+];
 
-/// Имя убийцы из распознанного текста чата (None — шаблон не найден/пусто).
-pub fn parse_killer(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    // Сначала строка урона: ник — первый токен после «получает от цели».
-    if let Some(pos) = lower.find(DMG_PATTERN) {
-        if let Some(name) = first_token_name(&text[pos + DMG_PATTERN.len()..]) {
-            return Some(name);
+/// Символ — OCR-мусор (U+FFFD, CJK-иероглифы, кана/хангыль, полноширинные
+/// формы, управляющие символы). Такие символы чистятся из текста перед
+/// разбором и считаются при выборе лучшего прохода OCR.
+fn is_garbage_char(c: char) -> bool {
+    if c == '\u{FFFD}' {
+        return true;
+    }
+    let u = c as u32;
+    matches!(
+        u,
+        0x2E80..=0x2FFF
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3100..=0x312F
+            | 0x31A0..=0x31BF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    ) || (c.is_control() && !c.is_whitespace())
+}
+
+/// Количество мусорных символов в тексте (для доп. прохода OCR).
+pub fn garbage_count(text: &str) -> usize {
+    text.chars().filter(|&c| is_garbage_char(c)).count()
+}
+
+/// Чистка OCR-текста: удаляет `\uFFFD`, CJK-иероглифы и прочий мусор,
+/// оставляя кириллицу, латиницу, цифры, знаки препинания и пробелы.
+pub fn clean_ocr_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let keep = c.is_whitespace()
+            || c.is_ascii_alphanumeric()
+            || c.is_ascii_punctuation()
+            || ('\u{0400}'..='\u{04FF}').contains(&c)
+            || matches!(c, '«' | '»' | '—' | '–' | '…' | '№' | '±');
+        if keep {
+            out.push(c);
         }
     }
+    out
+}
+
+/// Homoglyph fold: похожие латинские буквы → кириллические (нижний регистр).
+/// Используется ТОЛЬКО для сравнения служебных слов/фразы, не для вывода
+/// ника (ник возвращается в исходном написании).
+fn fold_char(c: char) -> char {
+    let lc = c.to_lowercase().next().unwrap_or(c);
+    match lc {
+        'a' => 'а',
+        'b' => 'в',
+        'c' => 'с',
+        'e' => 'е',
+        'h' => 'н',
+        'k' => 'к',
+        'm' => 'м',
+        'o' => 'о',
+        'p' => 'р',
+        't' => 'т',
+        'u' => 'и',
+        'v' => 'и',
+        'x' => 'х',
+        'y' => 'у',
+        'n' => 'п',
+        'q' => 'ц',
+        'r' => 'г',
+        other => other,
+    }
+}
+
+fn fold_word(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(fold_char)
+        .collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1)
+                .min(cur[j - 1] + 1)
+                .min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Нечёткое сравнение для фразы: точное или расстояние ≤2 для слов от 4
+/// букв, ≤1 для 3 букв. Покрывает «nonyqaeT»→«получает», «OT»→«от»,
+/// «qenTv»→«цели».
+fn word_close(folded: &str, target: &str) -> bool {
+    if folded == target {
+        return true;
+    }
+    let lb = target.chars().count();
+    let max_d = if lb >= 4 {
+        2
+    } else if lb == 3 {
+        1
+    } else {
+        0
+    };
+    if max_d == 0 {
+        return false;
+    }
+    if folded.chars().count().abs_diff(lb) > max_d {
+        return false;
+    }
+    edit_distance(folded, target) <= max_d
+}
+
+/// Строгое сравнение для служебных слов: точное или расстояние ≤1 только для
+/// слов от 5 букв (чтобы не отбрасывать короткие ники).
+fn word_close_strict(folded: &str, target: &str) -> bool {
+    if folded == target {
+        return true;
+    }
+    let lb = target.chars().count();
+    if lb < 5 {
+        return false;
+    }
+    if folded.chars().count().abs_diff(lb) > 1 {
+        return false;
+    }
+    edit_distance(folded, target) <= 1
+}
+
+/// Снимает обрамляющую пунктуацию с токена (скобки-«[CLAN]» и дефис числа
+/// урона сохраняются).
+fn strip_token_punct(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '«' | '»' | '(' | ')' | '…' | '`'
+        )
+    })
+}
+
+/// Крупное число урона вида `\d[\d,]{2,}` с необязательным знаком «-»/«+»
+/// (например `1,354,945`, `-50,000`, `375`).
+fn is_damage_number(core: &str) -> bool {
+    let t = core.trim_start_matches(['-', '+']);
+    let mut chars = t.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_digit() {
+        return false;
+    }
+    let mut digits = 1usize;
+    let mut total = 1usize;
+    for c in chars {
+        if c.is_ascii_digit() {
+            digits += 1;
+            total += 1;
+        } else if c == ',' {
+            total += 1;
+        } else {
+            return false;
+        }
+    }
+    total >= 3 && digits >= 2
+}
+
+/// Токен — просто число (возможно с разделителями/процентами): например
+/// «375» в начале строки урона — это НЕ ник.
+fn is_number_token(core: &str) -> bool {
+    let t = core.trim_start_matches(['-', '+']);
+    !t.is_empty()
+        && t.chars().any(|c| c.is_ascii_digit())
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '%'))
+}
+
+/// Маркер урона после числа: «ед», «ea», «ed», «урона», «YPHA» (fold →
+/// «урна», расстояние 1 от «урона») и т.п.
+fn is_damage_marker(tok: &str) -> bool {
+    let core = strip_token_punct(tok);
+    if core.is_empty() {
+        return false;
+    }
+    let f = fold_word(core);
+    if matches!(
+        f.as_str(),
+        "ед" | "еа" | "еd" | "урон" | "урона" | "урону" | "дамаг" | "dамage"
+    ) {
+        return true;
+    }
+    word_close_strict(&f, "урона")
+}
+
+/// Служебное слово/OCR-искажение служебного слова строки урона.
+fn is_service_word(core: &str) -> bool {
+    let f = fold_word(core);
+    if f.is_empty() {
+        return true;
+    }
+    if SERVICE_WORDS
+        .iter()
+        .any(|w| f == *w || word_close_strict(&f, w))
+    {
+        return true;
+    }
+    // Латинские OCR-искажения «цели»/«получает» («qenTv», «nonyqaeT»).
+    let has_latin = core.chars().any(|c| c.is_ascii_alphabetic());
+    if has_latin && (word_close(&f, "цели") || word_close(&f, "получает")) {
+        return true;
+    }
+    false
+}
+
+/// Фраза «получает от цели» с homoglyph fold и нечётким сравнением: токены
+/// сравниваются по одному (ник возвращается в исходном написании).
+fn parse_damage_phrase(text: &str) -> Option<String> {
+    const PHRASE: [&str; 3] = ["получает", "от", "цели"];
+    for line in text.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() < 4 {
+            continue;
+        }
+        for i in 0..=toks.len() - 3 {
+            let f0 = fold_word(toks[i]);
+            let f1 = fold_word(toks[i + 1]);
+            let f2 = fold_word(toks[i + 2]);
+            if word_close(&f0, PHRASE[0])
+                && word_close(&f1, PHRASE[1])
+                && word_close(&f2, PHRASE[2])
+            {
+                for tok in toks.iter().skip(i + 3) {
+                    let core = strip_token_punct(tok);
+                    if core.is_empty() {
+                        continue;
+                    }
+                    if is_damage_number(core) || is_number_token(core) {
+                        break;
+                    }
+                    if is_service_word(core) {
+                        continue;
+                    }
+                    if let Some(name) = first_token_name(core) {
+                        return Some(name);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Строки смерти L2 («You have been slain by …», «Вы погибли от …» и т.п.).
+fn parse_kill_patterns(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
     for pat in KILLER_PATTERNS {
         if let Some(pos) = lower.find(pat) {
-            // to_lowercase сохраняет длину для кириллицы/латиницы — смещения те же.
             let rest = text.get(pos + pat.len()..)?;
             let line = rest.lines().next().unwrap_or("");
             let name = clean_name(line);
@@ -1004,6 +1484,92 @@ pub fn parse_killer(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// СТРУКТУРНЫЙ FALLBACK: если фраза не распозналась точно — ищем строку боя
+/// по структуре: крупное число урона (`\d[\d,]{2,}`) + маркер урона рядом
+/// («ед»/«ea»/«ed»/«урона»/«YPHA») ИЛИ число с разделителем тысяч/≥5 цифр;
+/// ник — ближайший токен перед числом, не являющийся служебным словом,
+/// числом или пунктуацией. Работает для любого имени (кириллица/латиница/
+/// цифры/скобки).
+fn parse_damage_structural(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        for (i, tok) in toks.iter().enumerate() {
+            let core = strip_token_punct(tok);
+            if !is_damage_number(core) {
+                continue;
+            }
+            let t = core.trim_start_matches(['-', '+']);
+            let has_marker = toks
+                .iter()
+                .skip(i + 1)
+                .take(3)
+                .any(|m| is_damage_marker(m));
+            let large = t.contains(',')
+                || t.chars().filter(|c| c.is_ascii_digit()).count() >= 5;
+            if !has_marker && !large {
+                continue;
+            }
+            for back in toks[..i].iter().rev() {
+                let c = strip_token_punct(back);
+                if c.is_empty() {
+                    continue;
+                }
+                if is_service_word(c) {
+                    continue;
+                }
+                if is_number_token(c) || is_damage_number(c) {
+                    continue;
+                }
+                if !c.chars().any(|ch| ch.is_alphabetic()) {
+                    continue;
+                }
+                let name = clean_name(c);
+                if name.chars().count() >= 2 {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Имя убийцы из распознанного текста ОДНОГО движка (None — не найден).
+/// Порядок: очистка мусора → фраза «получает от цели» (fold/нечётко) →
+/// строки смерти («slain by»/«погибли от») → структурный fallback по числу
+/// урона.
+pub fn parse_killer(text: &str) -> Option<String> {
+    let cleaned = clean_ocr_text(text);
+    if let Some(name) = parse_damage_phrase(&cleaned) {
+        return Some(name);
+    }
+    if let Some(name) = parse_kill_patterns(&cleaned) {
+        return Some(name);
+    }
+    parse_damage_structural(&cleaned)
+}
+
+/// Разбор результатов ДВИЖКОВ ПООТДЕЛЬНОСТИ (ru и en-US не склеиваются):
+/// каждый текст чистится и парсится независимо; среди найденных кандидатов
+/// выбирается лучший — с меньшим количеством мусора, при равенстве — более
+/// ранний движок (основной, обычно ru). Возвращает `(тег языка, ник)`.
+pub fn pick_killer(engines: &[(String, String)]) -> Option<(String, String)> {
+    let mut best: Option<(usize, usize, String, String)> = None;
+    for (idx, (lang, text)) in engines.iter().enumerate() {
+        let Some(name) = parse_killer(text) else {
+            continue;
+        };
+        let garb = garbage_count(text);
+        let better = match &best {
+            None => true,
+            Some((bg, bidx, _, _)) => (garb, idx) < (*bg, *bidx),
+        };
+        if better {
+            best = Some((garb, idx, lang.clone(), name));
+        }
+    }
+    best.map(|(_, _, lang, name)| (lang, name))
 }
 
 /// Ник — первый токен после шаблона урона (до числа урона). Обязан содержать
@@ -1053,21 +1619,38 @@ pub fn detect_killer(
     }
     match recognize_text(bgra, w, h, lang_pref) {
         Ok(outcome) => {
-            if outcome.text.is_empty() {
+            if outcome.engines.iter().all(|(_, t)| t.trim().is_empty())
+                && outcome.text.trim().is_empty()
+            {
                 return (
                     None,
                     Some("OCR вернул пустой результат (пустой текст — не ошибка движка)".into()),
                 );
             }
-            match parse_killer(&outcome.text) {
-                Some(name) => (Some(name), None),
-                None => (
-                    None,
-                    Some(format!(
-                        "шаблон убийцы не найден в распознанном тексте ({} символов)",
+            let picked = if outcome.engines.is_empty() {
+                parse_killer(&outcome.text).map(|n| (String::new(), n))
+            } else {
+                pick_killer(&outcome.engines)
+            };
+            match picked {
+                Some((_, name)) => (Some(name), None),
+                None => {
+                    let total: usize = if outcome.engines.is_empty() {
                         outcome.text.chars().count()
-                    )),
-                ),
+                    } else {
+                        outcome
+                            .engines
+                            .iter()
+                            .map(|(_, t)| t.chars().count())
+                            .sum()
+                    };
+                    (
+                        None,
+                        Some(format!(
+                            "шаблон убийцы не найден в распознанном тексте ({total} символов)"
+                        )),
+                    )
+                }
             }
         }
         Err(e) => (None, Some(format!("ошибка OCR: {e}"))),
@@ -1138,6 +1721,104 @@ mod tests {
             parse_killer("375 получает от цели 1,354,945 ед. урона."),
             None
         );
+    }
+
+    #[test]
+    fn parse_killer_ocr_garbage_english_transliteration() {
+        // Текущий скриншот: английский движок транслитерировал русские слова.
+        assert_eq!(
+            parse_killer("375 nonyqaeT OT qenTv Tippi 1,354,945 ea. YPHA.").as_deref(),
+            Some("Tippi")
+        );
+        // С минусом перед числом — тот же ник.
+        assert_eq!(
+            parse_killer("123 получает от цели DarkKnight -50,000 ед. урона.").as_deref(),
+            Some("DarkKnight")
+        );
+        // Мусорная строка с U+FFFD и CJK вокруг «Tippi 1,354,945».
+        assert_eq!(
+            parse_killer(
+                "375 \u{FFFD}\u{FFFD}\u{FFFD} 楫\u{FFFD} Tippi 1,354,945 \u{FFFD}\u{FFFD} ед. урона."
+            )
+            .as_deref(),
+            Some("Tippi")
+        );
+        // Структурный fallback без фразы: ник + число урона + маркер.
+        assert_eq!(
+            parse_killer("375 ??? Tippi 1,354,945 ea. YPHA.").as_deref(),
+            Some("Tippi")
+        );
+        // Крупное число с разделителем тысяч без маркера — тоже ник.
+        assert_eq!(parse_killer("\u{FFFD} Tippi 1,354,945").as_deref(), Some("Tippi"));
+        // Кириллический ник.
+        assert_eq!(
+            parse_killer("123 nonyqaeT OT qenTv Тёмный 50,000 ед. урона.").as_deref(),
+            Some("Тёмный")
+        );
+        // Число урона без ника (перед ним только служебные слова) → None.
+        assert_eq!(parse_killer("375 получает от цели 1,354,945 ед. урона."), None);
+        assert_eq!(parse_killer("375 nonyqaeT OT qenTv 1,354,945 ea. YPHA."), None);
+        // Строка без урона/ника → None.
+        assert_eq!(parse_killer("просто строка без урона"), None);
+        assert_eq!(parse_killer("375 Tippi"), None);
+    }
+
+    #[test]
+    fn clean_ocr_text_strips_garbage_keeps_letters() {
+        let s = clean_ocr_text("375 \u{FFFD}楫\u{FFFD} Tippi 1,354,945 ед. урона.");
+        assert!(!s.contains('\u{FFFD}'));
+        assert!(!s.contains('楫'));
+        assert!(s.contains("Tippi 1,354,945 ед. урона."));
+        assert!(clean_ocr_text("Вы погибли от Барон Сир. <7>").contains("погибли от"));
+    }
+
+    #[test]
+    fn parse_engine_sections_keeps_engines_separate() {
+        let stdout = "@@OCR_BEGIN lang=ru@@\n375 ��� Tippi 1,354,945\n@@OCR_END@@\n\
+                      @@OCR_BEGIN lang=en-US@@\n375 nonyqaeT OT qenTv Tippi 1,354,945 ea. YPHA.\n@@OCR_END@@\n";
+        let e = parse_engine_sections(stdout);
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].0, "ru");
+        assert_eq!(e[1].0, "en-US");
+        assert!(e[0].1.contains("Tippi"));
+        assert!(e[1].1.contains("nonyqaeT"));
+        // pick_killer: каждый движок парсится отдельно; побеждает кандидат
+        // с меньшим количеством мусора.
+        let ru = (
+            "ru".to_string(),
+            "375 \u{FFFD}楫\u{FFFD} Tippi 1,354,945 ед. урона.".to_string(),
+        );
+        let en = (
+            "en-US".to_string(),
+            "375 nonyqaeT OT qenTv Tippi 1,354,945 ea. YPHA.".to_string(),
+        );
+        let picked = pick_killer(&[ru.clone(), en.clone()]).unwrap();
+        assert_eq!(picked, ("en-US".to_string(), "Tippi".to_string()));
+        // Если ru ничего не дал — берётся en-US.
+        let ru_empty = ("ru".to_string(), "\u{FFFD}楫\u{FFFD}".to_string());
+        let picked2 = pick_killer(&[ru_empty, en]).unwrap();
+        assert_eq!(picked2, ("en-US".to_string(), "Tippi".to_string()));
+        // Оба чистые — при равенстве выбирается первый (ru).
+        let ru_ok = (
+            "ru".to_string(),
+            "375 получает от цели Tippi 1,354,945 ед. урона.".to_string(),
+        );
+        let en_ok = (
+            "en-US".to_string(),
+            "375 nonyqaeT OT qenTv Tippi 1,354,945 ea. YPHA.".to_string(),
+        );
+        let picked3 = pick_killer(&[ru_ok, en_ok]).unwrap();
+        assert_eq!(picked3.0, "ru");
+        assert_eq!(picked3.1, "Tippi");
+        // Нет секций — пусто.
+        assert!(parse_engine_sections("просто текст").is_empty());
+    }
+
+    #[test]
+    fn garbage_count_counts_fffd_and_cjk() {
+        assert_eq!(garbage_count("abc 123"), 0);
+        assert_eq!(garbage_count("a\u{FFFD}楫b"), 2);
+        assert_eq!(garbage_count("обычный текст"), 0);
     }
 
     #[test]

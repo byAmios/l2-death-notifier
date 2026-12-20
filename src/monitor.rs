@@ -1037,6 +1037,7 @@ impl MonitorEngine {
         match crate::ocr::recognize_text(&img.bgra, img.width, img.height, &cfg.ocr_language) {
             Ok(crate::ocr::OcrOutcome {
                 text,
+                engines,
                 langs,
                 frame_src,
                 frame_proc,
@@ -1045,31 +1046,64 @@ impl MonitorEngine {
             }) => {
                 let millis = started.elapsed().as_millis();
                 eprintln!(
-                    "[OCR] Тест: распознано {} символов за {} мс, язык [{}], кадр {}→{} px",
+                    "[OCR] Тест: распознано {} символов за {} мс, язык [{}], кадр {}→{} px, движков {}",
                     text.chars().count(),
                     millis,
                     langs,
                     frame_src,
-                    frame_proc
+                    frame_proc,
+                    engines.len()
                 );
                 // Сырой распознанный текст показываем ВСЕГДА (даже частичный
-                // или пустой) — диагностика «что именно прочитал OCR».
-                let raw = if text.trim().is_empty() {
-                    "(пусто — OCR не прочёл ни символа)".to_string()
+                // или пустой) — ПО ДВИЖКАМ ОТДЕЛЬНО: ru и en-US НЕ склеиваются
+                // в один текст, у каждого свой блок [тег].
+                let raw = if engines.is_empty() {
+                    if text.trim().is_empty() {
+                        "(пусто — OCR не прочёл ни символа)".to_string()
+                    } else {
+                        text.clone()
+                    }
                 } else {
-                    text.clone()
+                    engines
+                        .iter()
+                        .map(|(lg, t)| {
+                            let body = if t.trim().is_empty() {
+                                "(пусто — OCR не прочёл ни символа)".to_string()
+                            } else {
+                                t.trim().to_string()
+                            };
+                            format!("[{lg}]\n{body}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 };
-                // Итоговая строка убийцы/причины — тот же parse_killer, что
-                // и в боевом конвейере смерти.
-                let killer_line = match crate::ocr::parse_killer(&text) {
-                    Some(name) => format!("Убийца: {name}"),
+                // Итоговая строка убийцы: каждый движок разбирается отдельно
+                // (pick_killer), выбирается лучший кандидат — с меньшим
+                // количеством мусора, при равенстве — первый движок.
+                let picked = if engines.is_empty() {
+                    crate::ocr::parse_killer(&text).map(|n| (String::new(), n))
+                } else {
+                    crate::ocr::pick_killer(&engines)
+                };
+                let total_chars: usize = if engines.is_empty() {
+                    text.chars().count()
+                } else {
+                    engines.iter().map(|(_, t)| t.chars().count()).sum()
+                };
+                let killer_line = match picked {
+                    Some((lg, name)) => {
+                        if lg.is_empty() {
+                            format!("Убийца: {name}")
+                        } else {
+                            format!("Убийца: {name} (движок {lg})")
+                        }
+                    }
                     None => {
-                        if text.trim().is_empty() {
+                        if total_chars == 0 {
                             "Убийца: не определён (OCR вернул пустой результат)".to_string()
                         } else {
                             format!(
-                                "Убийца: не определён (шаблон не найден в {} симв.)",
-                                text.chars().count()
+                                "Убийца: не определён (шаблон не найден в {total_chars} симв.)"
                             )
                         }
                     }
