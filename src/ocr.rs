@@ -85,9 +85,11 @@ pub fn write_bmp(path: &Path, bgra: &[u8], w: usize, h: usize) -> Result<(), Str
     for y in (0..h).rev() {
         for x in 0..w {
             let i = (y * w + x) * 4;
-            out.push(bgra[i + 2]); // R
-            out.push(bgra[i + 1]); // G
+            // BMP 24-бит хранит пиксель как B,G,R (не R,G,B!) — порядок каналов
+            // в файле обязателен. Вход — BGRA (i= B, i+1= G, i+2= R).
             out.push(bgra[i]); // B
+            out.push(bgra[i + 1]); // G
+            out.push(bgra[i + 2]); // R
         }
         for _ in 0..pad {
             out.push(0);
@@ -434,13 +436,32 @@ pub fn recognize_text(
         .replace("__LANG__", norm_lang_pref(lang))
         .replace("__INVERT__", &invert.to_string())
         .replace("__MEAN__", &mean.to_string());
+    // Скрипт НЕ передаём через `-Command`: встроенные двойные кавычки и
+    // многострочность ломаются при разборе аргументов командной строки —
+    // PowerShell теряет кавычки (`WriteLine("diag ...")` -> `WriteLine(diag ...)`),
+    // скрипт не парсится и возвращает пустой результат. Пишем .ps1 во временный
+    // файл и запускаем через `-File`. PS 5.1 читает .ps1 без BOM как ANSI,
+    // поэтому пишем UTF-8 С BOM (в скрипте есть кириллица).
+    let script_path = dir.join(format!("ocr_{millis}.ps1"));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&script_path)
+            .map_err(|e| format!("запись скрипта OCR: {e}"))?;
+        f.write_all(&[0xEF, 0xBB, 0xBF])
+            .map_err(|e| format!("запись BOM скрипта OCR: {e}"))?;
+        f.write_all(script.as_bytes())
+            .map_err(|e| format!("запись текста скрипта OCR: {e}"))?;
+        f.flush()
+            .map_err(|e| format!("flush скрипта OCR: {e}"))?;
+    }
+    let script_arg = script_path.to_string_lossy().into_owned();
     let mut cmd = std::process::Command::new("powershell");
     cmd.args([
         "-NoProfile",
         "-ExecutionPolicy",
         "Bypass",
-        "-Command",
-        &script,
+        "-File",
+        script_arg.as_str(),
     ]);
     let windows_res = run_with_timeout(cmd, OCR_TIMEOUT).and_then(|out| {
         if out.status.success() {
@@ -462,6 +483,8 @@ pub fn recognize_text(
             ))
         }
     });
+    // Временный .ps1 больше не нужен (дочерний процесс уже отработал).
+    let _ = std::fs::remove_file(&script_path);
     match windows_res {
         Ok(outcome) => {
             let _ = std::fs::remove_file(&path);
