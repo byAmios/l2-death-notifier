@@ -91,6 +91,8 @@ pub struct L2NotifierApp {
     /// Минимальный интервал между тревогами (сек) — строка для поля ввода.
     min_alert_interval: String,
     show_token: bool,
+    /// Окно справки по настройке Telegram-бота (не сохраняется в config.json).
+    show_help: bool,
     config_source: Option<PathBuf>,
     save_feedback: Option<SaveOutcome>,
     /// Ручная область сканирования: доли клиентской области, привязка к окну.
@@ -155,6 +157,7 @@ impl L2NotifierApp {
             chat_id: startup.chat_id,
             min_alert_interval: startup.min_alert_interval_sec.to_string(),
             show_token: false,
+            show_help: false,
             config_source: startup.source,
             save_feedback: None,
             scan_region: startup.scan_region,
@@ -1114,11 +1117,25 @@ impl L2NotifierApp {
         let mut autostart_clicked = false;
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("ПОДКЛЮЧЕНИЕ К TELEGRAM")
-                    .size(11.0)
-                    .color(MUTED),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ПОДКЛЮЧЕНИЕ К TELEGRAM")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+                // Кнопка-иконка справки: компактная, без текстовой подписи.
+                let help_resp = ui
+                    .add(
+                        egui::Button::new(RichText::new("❓").size(11.0))
+                            .small()
+                            .frame(false),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Как создать бота и узнать Chat ID");
+                if help_resp.clicked() {
+                    self.show_help = !self.show_help;
+                }
+            });
             ui.add_space(5.0);
 
             ui.horizontal(|ui| {
@@ -1573,6 +1590,42 @@ impl eframe::App for L2NotifierApp {
                         self.footer(ui);
                     });
             });
+
+        // Окно справки по настройке Telegram-бота: открывается иконкой «❓»
+        // в заголовке секции, поверх основного интерфейса; мониторинг и трей
+        // продолжают работать, пока справка открыта.
+        if self.show_help {
+            let mut open = self.show_help;
+            let mut understood = false;
+            egui::Window::new("Как настроить Telegram-бота")
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .resizable(false)
+                .collapsible(false)
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.telegram_help_content(ui);
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(egui::Button::new(RichText::new("Понятно").size(12.5)))
+                                    .clicked()
+                                {
+                                    understood = true;
+                                }
+                            },
+                        );
+                    });
+                });
+            self.show_help = open && !understood;
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1584,6 +1637,118 @@ impl eframe::App for L2NotifierApp {
         if let Some(mut tray) = self.tray.take() {
             tray.shutdown();
         }
+    }
+}
+
+impl L2NotifierApp {
+    /// Тело окна справки: пронумерованные шаги, кликабельные ссылки и
+    /// моноширинные выделяемые примеры токена/ID (можно скопировать).
+    fn telegram_help_content(&self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("Как настроить уведомления в Telegram")
+                .size(15.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(8.0);
+
+        let mono = |ui: &mut egui::Ui, text: &str| {
+            ui.add(
+                egui::Label::new(RichText::new(text).monospace().color(GOLD))
+                    .selectable(true),
+            );
+        };
+
+        ui.label(
+            RichText::new("1. Создайте бота:")
+                .size(13.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Откройте Telegram и найдите ").color(TEXT));
+            ui.hyperlink_to("@BotFather", "https://t.me/BotFather");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Нажмите ").color(TEXT));
+            mono(ui, "/start");
+            ui.label(RichText::new(", затем отправьте команду ").color(TEXT));
+            mono(ui, "/newbot");
+            ui.label(RichText::new(".").color(TEXT));
+        });
+        ui.label(RichText::new("Придумайте имя бота и username (должен заканчиваться на bot).").color(TEXT));
+        ui.label(RichText::new("BotFather пришлёт токен вида:").color(TEXT));
+        mono(ui, "123456789:AAH...");
+        ui.label(
+            RichText::new("Скопируйте этот токен и вставьте в поле «Токен бота» в программе.")
+                .color(TEXT),
+        );
+        ui.add_space(8.0);
+
+        ui.label(
+            RichText::new("2. Узнайте свой Chat ID:")
+                .size(13.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Напишите своему новому боту любое сообщение (например ").color(TEXT));
+            mono(ui, "/start");
+            ui.label(RichText::new(") — без этого бот не сможет вам писать.").color(TEXT));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("В Telegram найдите бота ").color(TEXT));
+            ui.hyperlink_to("@userinfobot", "https://t.me/userinfobot");
+            ui.label(RichText::new(" или ").color(TEXT));
+            mono(ui, "@getmyid_bot");
+            ui.label(RichText::new(", нажмите ").color(TEXT));
+            mono(ui, "/start");
+            ui.label(RichText::new(" — он пришлёт ваш числовой ID (например ").color(TEXT));
+            mono(ui, "570555962");
+            ui.label(RichText::new(").").color(TEXT));
+        });
+        ui.label(RichText::new("Скопируйте ID и вставьте в поле «Chat ID».").color(TEXT));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Если используете группу/канал: добавьте бота туда, напишите сообщение и узнайте ID группы через ").color(TEXT));
+            mono(ui, "@userinfobot");
+            ui.label(RichText::new(" (обычно отрицательное число, начинается с ").color(TEXT));
+            mono(ui, "-100...");
+            ui.label(RichText::new(").").color(TEXT));
+        });
+        ui.add_space(8.0);
+
+        ui.label(
+            RichText::new("3. Проверьте:")
+                .size(13.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(2.0);
+        ui.label(RichText::new("Нажмите «Сохранить», затем «Проверить Telegram».").color(TEXT));
+        ui.label(RichText::new("В Telegram должно прийти тестовое сообщение.").color(TEXT));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Если не пришло — проверьте, что вы написали боту ").color(TEXT));
+            mono(ui, "/start");
+            ui.label(RichText::new(", токен и Chat ID скопированы без пробелов.").color(TEXT));
+        });
+        ui.add_space(8.0);
+
+        ui.label(
+            RichText::new("Важно:")
+                .size(13.0)
+                .strong()
+                .color(AMBER),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Никому не передавайте токен бота — это ключ доступа.").color(TEXT),
+        );
+        ui.label(
+            RichText::new("Если бот не пишет в группу/канал — дайте ему права администратора.")
+                .color(TEXT),
+        );
     }
 }
 
