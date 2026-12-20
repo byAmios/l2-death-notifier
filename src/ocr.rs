@@ -3,10 +3,13 @@
 //!
 //! Движок: дочерний PowerShell с WinRT-проекцией Windows PowerShell 5.1
 //! (Windows.Storage.Streams → BitmapDecoder → OcrEngine.RecognizeAsync).
-//! Кадр чата записывается как BMP. Powershell перед OCR: апскейл мелкого
-//! текста в 2-3 раза (пропорции сохраняются, лимит ~2600 px соблюдается),
-//! grayscale, авто-инверсия (тёмный фон -> светлый), растяжка контраста и
-//! белое поле (padding) вокруг; затем WinRT OCR и распознанный текст в stdout.
+//! Кадр чата ПРЕДОБРАБАТЫВАЕТСЯ в Rust ([`preprocess_bgra`]): grayscale,
+//! авто-инверсия (тёмный фон -> светлый) и растяжка контраста — это быстро
+//! (единицы мс). Посимвольный цикл в PowerShell давал ~5 с на кроп ~1 млн px
+//! и ловил таймаут 6 с, поэтому он вынесен в Rust. Кадр записывается как BMP,
+//! а PowerShell делает только быстрые GDI-операции: апскейл мелкого текста
+//! в 2-3 раза (пропорции сохраняются, лимит ~2600 px соблюдается) и белое
+//! поле (padding) вокруг; затем WinRT OCR и распознанный текст в stdout.
 //!
 //! Порядок создания движка (зеркалится в [`pick_lang_tag`]):
 //! СНАЧАЛА AvailableRecognizerLanguages → сбор тегов; затем кандидаты по
@@ -22,7 +25,9 @@
 //! Если Windows OCR полностью недоступен (движок не создан / исключение /
 //! таймаут) и Tesseract установлен — распознавание повторяется через
 //! Tesseract ([`recognize_via_tesseract`]); результат помечается fallback'ом
-//! для UI («Использован fallback: Tesseract»).
+//! для UI («Использован fallback: Tesseract»). Если tesseract.exe НЕ найден,
+//! fallback молча пропускается — в основной статус ошибка tesseract не
+//! выводится (она не помогает пользователю).
 //!
 //! Карта кодов выхода скрипта (согласована с разбором в [`recognize_text`]):
 //! 0 — успех (текст в stdout, итоговая строка `diag engine=yes lang=…`);
@@ -91,6 +96,49 @@ pub fn write_bmp(path: &Path, bgra: &[u8], w: usize, h: usize) -> Result<(), Str
     std::fs::write(path, out).map_err(|e| format!("запись BMP чата: {e}"))
 }
 
+/// Предобработка кадра ПЕРЕД Windows OCR: grayscale + авто-инверсия (тёмный
+/// фон -> светлый, текст тёмный) + растяжка контраста вокруг 128.
+///
+/// Делается в Rust, а не в PowerShell: посимвольный цикл на кропе ~1 млн px
+/// в PS 5.1 занимал ~5 с и ловил таймаут 6 с (замер на 900×300 -> 1832×632).
+/// В Rust тот же объём — единицы миллисекунд. Жёсткая бинаризация порогом
+/// замерами ВРЕДИЛА распознаванию мелкого текста (терлись сглаженные края
+/// букв), поэтому только плавная растяжка контраста.
+///
+/// Возвращает (обработанный BGRA, invert, mean_яркость). Инверсия включается,
+/// когда средняя яркость кадра < 128 (тёмный полупрозрачный фон L2-чата).
+fn preprocess_bgra(bgra: &[u8], w: usize, h: usize) -> (Vec<u8>, bool, i32) {
+    let n = w.saturating_mul(h);
+    // Средняя яркость (люминанс Rec.601) для решения об инверсии.
+    let mut sum = 0.0f64;
+    for px in bgra.chunks_exact(4) {
+        sum += 0.299 * px[2] as f64 + 0.587 * px[1] as f64 + 0.114 * px[0] as f64;
+    }
+    let mean = if n > 0 { sum / n as f64 } else { 0.0 };
+    let invert = mean < 128.0;
+    let mut out = Vec::with_capacity(bgra.len());
+    for px in bgra.chunks_exact(4) {
+        let mut lum = 0.299 * px[2] as f64 + 0.587 * px[1] as f64 + 0.114 * px[0] as f64;
+        if invert {
+            lum = 255.0 - lum;
+        }
+        // Растяжка контраста вокруг 128 (коэффициент 1.8), с клампом 0..255.
+        let mut v = (lum - 128.0) * 1.8 + 128.0;
+        if v < 0.0 {
+            v = 0.0;
+        }
+        if v > 255.0 {
+            v = 255.0;
+        }
+        let v = v as u8;
+        out.push(v); // R
+        out.push(v); // G
+        out.push(v); // B
+        out.push(255); // A
+    }
+    (out, invert, mean.round() as i32)
+}
+
 const OCR_SCRIPT: &str = r#"
 param()
 $ErrorActionPreference = 'Stop'
@@ -105,10 +153,10 @@ try {
     # не находится (и весь OCR падает с исключением).
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $src = New-Object System.Drawing.Bitmap '__PATH__'
-    # Предобработка перед Windows OCR: светлый мелкий текст на тёмном
-    # полупрозрачном фоне плохо распознаётся. Апскейл 2-3x для мелкого текста
-    # (пропорции сохраняются), grayscale, инверсия (тёмный фон -> светлый,
-    # текст тёмный), бинаризация порогом яркости, белое поле (padding) вокруг.
+    # Предобработка ПИКСЕЛЕЙ (grayscale + авто-инверсия + контраст) выполнена
+    # в Rust до записи BMP: посимвольный цикл в PowerShell на кропе ~1 млн px
+    # занимал ~5 с и ловил таймаут 6 с. Здесь остаются только быстрые GDI-
+    # операции: апскейл 2-3x для мелкого текста и белое поле (padding).
     # Лимит Windows OCR ~2600 px соблюдается на любом разрешении/DPI.
     $srcW = [int]$src.Width
     $srcH = [int]$src.Height
@@ -126,38 +174,14 @@ try {
         $w = [int][Math]::Round($w * $hs)
         $h = [int]$maxContent
     }
-    # Контент: апскейл (Bilinear) -> grayscale -> инверсия -> бинаризация.
+    # Контент: апскейл уже предобработанного (grayscale/инверсия/контраст в
+    # Rust) кадра через GDI (быстро, без посимвольного цикла).
     $big = New-Object System.Drawing.Bitmap $w, $h
     $g = [System.Drawing.Graphics]::FromImage($big)
     $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
     $g.DrawImage($src, 0, 0, $w, $h)
     $g.Dispose(); $src.Dispose()
-    $rect = New-Object System.Drawing.Rectangle 0, 0, $w, $h
-    $fd = $big.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $bytes = New-Object byte[] ($w * $h * 4)
-    [System.Runtime.InteropServices.Marshal]::Copy($fd.Scan0, $bytes, 0, $bytes.Length)
-    $big.UnlockBits($fd)
-    # Средняя яркость контента: тёмный фон -> инвертируем (фон станет светлым).
-    $sum = 0.0
-    for ($i = 0; $i -lt $bytes.Length; $i += 4) {
-        $sum += 0.299 * $bytes[$i + 2] + 0.587 * $bytes[$i + 1] + 0.114 * $bytes[$i]
-    }
-    $mean = $sum / ($w * $h)
-    $invert = $mean -lt 128
-    [Console]::Error.WriteLine("diag prep invert=$([int]$invert) mean=$([int]$mean)")
-    for ($i = 0; $i -lt $bytes.Length; $i += 4) {
-        $lum = 0.299 * $bytes[$i + 2] + 0.587 * $bytes[$i + 1] + 0.114 * $bytes[$i]
-        if ($invert) { $lum = 255 - $lum }
-        # Повышение контраста (растяжка вокруг 128). Жёсткая бинаризация
-        # порогом замерами ВРЕДИЛА распознаванию мелкого текста (терлись
-        # сглаженные края букв) — поэтому только растяжка контраста.
-        $v = [int](($lum - 128) * 1.8 + 128)
-        if ($v -lt 0) { $v = 0 }; if ($v -gt 255) { $v = 255 }
-        $bytes[$i] = [byte]$v; $bytes[$i + 1] = [byte]$v; $bytes[$i + 2] = [byte]$v; $bytes[$i + 3] = 255
-    }
-    $fdw = $big.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::WriteOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    [System.Runtime.InteropServices.Marshal]::Copy($bytes, 0, $fdw.Scan0, $bytes.Length)
-    $big.UnlockBits($fdw)
+    [Console]::Error.WriteLine("diag prep invert=__INVERT__ mean=__MEAN__ (в Rust)")
     # Белое поле (padding) вокруг обработанного контента.
     $procW = $w + 2 * $pad
     $procH = $h + 2 * $pad
@@ -398,11 +422,18 @@ pub fn recognize_text(
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let path = dir.join(format!("chat_{millis}.bmp"));
-    write_bmp(&path, bgra, w, h)?;
-    // В скрипт уходит нормализованное предпочтение: auto | ru | en.
+    // Предобработка в Rust (быстро): grayscale + авто-инверсия + контраст.
+    // Посимвольный цикл в PowerShell давал ~5 с на кроп ~1 млн px и ловил
+    // таймаут 6 с — в Rust тот же шаг занимает единицы миллисекунд.
+    let (processed, invert, mean) = preprocess_bgra(bgra, w, h);
+    write_bmp(&path, &processed, w, h)?;
+    // В скрипт уходит нормализованное предпочтение: auto | ru | en; решение
+    // об инверсии и средняя яркость — из Rust-предобработки (для diag-строки).
     let script = OCR_SCRIPT
         .replace("__PATH__", &path.to_string_lossy().replace('\'', ""))
-        .replace("__LANG__", norm_lang_pref(lang));
+        .replace("__LANG__", norm_lang_pref(lang))
+        .replace("__INVERT__", &invert.to_string())
+        .replace("__MEAN__", &mean.to_string());
     let mut cmd = std::process::Command::new("powershell");
     cmd.args([
         "-NoProfile",
@@ -437,13 +468,15 @@ pub fn recognize_text(
             Ok(outcome)
         }
         Err(win_err) => {
-            // Fallback: Tesseract CLI, если он установлен. Ошибка Windows OCR
+            // Fallback: Tesseract CLI, если он установлен. Если НЕ найден —
+            // fallback просто пропускаем: в основной статус ошибку tesseract
+            // НЕ пишем (она не помогает пользователю). Ошибка Windows OCR
             // (нет движка/языка, таймаут) не должна ломать смерть/Telegram.
-            let fallback = if tesseract_path().is_some() {
-                recognize_via_tesseract(&path, lang)
-            } else {
-                Err("tesseract.exe не установлен".into())
-            };
+            if tesseract_path().is_none() {
+                let _ = std::fs::remove_file(&path);
+                return Err(win_err);
+            }
+            let fallback = recognize_via_tesseract(&path, lang);
             let _ = std::fs::remove_file(&path);
             match fallback {
                 Ok(text) => Ok(OcrOutcome {
@@ -471,13 +504,11 @@ fn run_with_timeout(
         .map_err(|e| format!("запуск процесса OCR: {e}"))?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        // COM/WinRT: рабочий поток инициализирует MTA сам и снимает в конце;
-        // на апартмент UI-потока не полагаемся.
-        let com_ok = crate::win::com_init_mta();
+        // COM/WinRT: рабочий поток инициализирует MTA сам (RAII-guard снимет
+        // apartment при выходе, даже при panic); на апартмент UI-потока не
+        // полагаемся.
+        let _com = crate::win::ComGuard::new_mta();
         let out = child.wait_with_output();
-        if com_ok {
-            crate::win::com_uninit();
-        }
         let _ = tx.send(out);
     });
     match rx.recv_timeout(timeout) {
@@ -541,7 +572,7 @@ fn format_ocr_error(code: Option<i32>, stderr: &str) -> String {
     let avail = extract_available_langs(stderr);
     let no_engine = code == Some(3) || stderr.contains("diag engine=null");
     if no_engine {
-        let mut s = String::from("Не удалось создать OcrEngine");
+        let mut s = String::from("Не удалось создать OCR-движок ни для одного языка");
         if let Some(hr) = extract_hr(stderr) {
             s.push_str(&format!(" (HRESULT: {hr})"));
         }
@@ -1021,7 +1052,7 @@ mod tests {
                       diag pick=- created=no hr=0x80070005\n\
                       diag engine=null available=[en-US, ru]\n";
         let msg = format_ocr_error(Some(3), stderr);
-        assert!(msg.contains("Не удалось создать OcrEngine"));
+        assert!(msg.contains("Не удалось создать OCR-движок ни для одного языка"));
         assert!(msg.contains("HRESULT: 0x80070005"));
         assert!(msg.contains("Доступные языки OCR: [en-US, ru]"));
         assert!(msg.contains("Windows OCR недоступен в этом приложении"));
@@ -1036,7 +1067,7 @@ mod tests {
         assert!(msg.contains("код Some(4)"));
         assert!(msg.contains("доступные языки OCR: [en-US, ru]"));
         assert!(msg.contains("diag wait-failed"));
-        assert!(!msg.contains("Не удалось создать OcrEngine"));
+        assert!(!msg.contains("Не удалось создать OCR-движок ни для одного языка"));
         assert_eq!(available_langs_from_error(&msg), "en-US, ru");
     }
 

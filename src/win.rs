@@ -155,6 +155,37 @@ pub fn com_uninit() {
     unsafe { CoUninitialize() };
 }
 
+/// RAII-guard COM: снимает apartment (`CoUninitialize`) при выходе из scope —
+/// даже при раннем `return` или panic. Создаётся ТОЛЬКО после успешной
+/// `com_init_mta` (S_OK): если COM в потоке уже был инициализирован ранее
+/// (S_FALSE), guard не владеет apartment'ом и при drop НЕ вызывает
+/// `CoUninitialize` (иначе счётчик ушёл бы в минус). Не полагается на то, что
+/// COM уже инициализирован в UI-потоке — рабочий поток инициализирует сам.
+pub struct ComGuard {
+    owns_apartment: bool,
+}
+
+impl ComGuard {
+    /// Инициализирует COM (MTA) в текущем потоке и возвращает guard.
+    /// `Some` — guard владеет apartment'ом (снимет при drop); `None` — COM в
+    /// потоке уже был инициализирован (drop ничего не делает).
+    pub fn new_mta() -> Option<ComGuard> {
+        if com_init_mta() {
+            Some(ComGuard { owns_apartment: true })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.owns_apartment {
+            com_uninit();
+        }
+    }
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
