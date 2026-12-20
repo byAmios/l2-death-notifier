@@ -196,7 +196,13 @@ fn preprocess_bgra_mode(bgra: &[u8], w: usize, h: usize, alt: bool) -> Prep {
         m
     };
     let invert = median < 128;
-    let inv = |v: u8| -> u8 { if invert { 255 - v } else { v } };
+    let inv = |v: u8| -> u8 {
+        if invert {
+            255 - v
+        } else {
+            v
+        }
+    };
     // Гистограмма после инверсии.
     let mut hist_inv = [0u32; 256];
     for (v, &c) in hist.iter().enumerate() {
@@ -735,13 +741,12 @@ fn run_ocr_script(script: &str, bmp: &[u8], lang: &str) -> Result<OcrPass, Strin
                 let raw = stdout.trim().to_string();
                 if !raw.is_empty() {
                     let chosen = extract_chosen_langs(stderr.as_bytes());
-                    let tag = chosen
-                        .split('+')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    let tag = if tag.is_empty() { "OCR".to_string() } else { tag };
+                    let tag = chosen.split('+').next().unwrap_or("").trim().to_string();
+                    let tag = if tag.is_empty() {
+                        "OCR".to_string()
+                    } else {
+                        tag
+                    };
                     engines.push((tag, raw));
                 }
             }
@@ -784,9 +789,7 @@ fn garbage_stats(engines: &[(String, String)]) -> (usize, usize) {
 /// Оценка результата прохода OCR для выбора лучшего: (есть ли разобранный
 /// убийца, −количество мусора). Больше — лучше.
 fn result_score(engines: &[(String, String)]) -> (i32, isize) {
-    let has = engines
-        .iter()
-        .any(|(_, t)| parse_killer(t).is_some()) as i32;
+    let has = engines.iter().any(|(_, t)| parse_killer(t).is_some()) as i32;
     let garb = garbage_stats(engines).0 as isize;
     (has, -garb)
 }
@@ -828,12 +831,7 @@ fn build_ocr_script(
 ///
 /// Если Windows OCR недоступен — Err с диагностикой (HRESULT, доступные
 /// языки, строки `diag`); вызывающий код просто пропускает строку «Убийца».
-pub fn recognize_text(
-    bgra: &[u8],
-    w: usize,
-    h: usize,
-    lang: &str,
-) -> Result<OcrOutcome, String> {
+pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<OcrOutcome, String> {
     if w < 8 || h < 8 {
         return Err("область чата слишком мала для OCR".into());
     }
@@ -1094,12 +1092,7 @@ fn lang_report(stderr: &str, pref: &str) -> String {
     }
     let fam = norm_lang_pref(pref);
     if fam != "auto" && !chosen.is_empty() {
-        let first = chosen
-            .split('+')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let first = chosen.split('+').next().unwrap_or("").trim().to_string();
         if !first.is_empty() && !tag_starts_with(&first, fam) {
             return format!(
                 "{chosen} (движок для «{}» не создан, использован: {first})",
@@ -1290,9 +1283,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
         cur[0] = i;
         for j in 1..=b.len() {
             let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            cur[j] = (prev[j] + 1)
-                .min(cur[j - 1] + 1)
-                .min(prev[j - 1] + cost);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
         }
         std::mem::swap(&mut prev, &mut cur);
     }
@@ -1525,10 +1516,12 @@ fn killer_from_damage_lines(lines: &[DamageLine], hint: Option<&str>) -> Option<
     }
     // Жертва самой нижней строки урона — мёртвый игрок (хронология чата L2:
     // сверху вниз; последняя строка — последний удар по игроку).
-    let player_key = lines
-        .iter()
-        .rev()
-        .find_map(|l| l.victim.as_ref().map(|v| name_key(v)).filter(|k| !k.is_empty()));
+    let player_key = lines.iter().rev().find_map(|l| {
+        l.victim
+            .as_ref()
+            .map(|v| name_key(v))
+            .filter(|k| !k.is_empty())
+    });
     if let Some(pk) = player_key {
         for l in lines.iter().rev() {
             let Some(v) = &l.victim else { continue };
@@ -1585,13 +1578,8 @@ fn parse_damage_structural(text: &str) -> Option<String> {
                 continue;
             }
             let t = core.trim_start_matches(['-', '+']);
-            let has_marker = toks
-                .iter()
-                .skip(i + 1)
-                .take(3)
-                .any(|m| is_damage_marker(m));
-            let large = t.contains(',')
-                || t.chars().filter(|c| c.is_ascii_digit()).count() >= 5;
+            let has_marker = toks.iter().skip(i + 1).take(3).any(|m| is_damage_marker(m));
+            let large = t.contains(',') || t.chars().filter(|c| c.is_ascii_digit()).count() >= 5;
             if !has_marker && !large {
                 continue;
             }
@@ -1727,11 +1715,7 @@ pub fn detect_killer(
                     let total: usize = if outcome.engines.is_empty() {
                         outcome.text.chars().count()
                     } else {
-                        outcome
-                            .engines
-                            .iter()
-                            .map(|(_, t)| t.chars().count())
-                            .sum()
+                        outcome.engines.iter().map(|(_, t)| t.chars().count()).sum()
                     };
                     (
                         None,
@@ -1744,6 +1728,17 @@ pub fn detect_killer(
         }
         Err(e) => (None, Some(format!("ошибка OCR: {e}"))),
     }
+}
+
+/// Окно «Воскрешение» узнаётся по его надписям: заголовок «Воскрешение» или
+/// кнопка «В ближайший город». Это подтверждение НАСТОЯЩЕЙ смерти: при баге /
+/// телепорте / ресинке (персонаж жив, а HP в HUD обнулилось) окна воскрешения
+/// нет, поэтому такую «смерть» не подтверждаем и ложное уведомление не шлём.
+/// Проверка нечувствительна к регистру и к OCR-искажению заголовка (ищем
+/// основу «…воскрешен…», а не полное слово).
+pub fn resurrection_text_found(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("воскрешен") || lower.contains("ближайший город")
 }
 
 #[cfg(test)]
@@ -1766,9 +1761,8 @@ mod tests {
             Some("Ghost Archer")
         );
         assert_eq!(
-            parse_killer("НЕВЗЯТЫЙ убит сервером")
-                .as_deref(),
-                Some("сервером")
+            parse_killer("НЕВЗЯТЫЙ убит сервером").as_deref(),
+            Some("сервером")
         );
         assert_eq!(
             parse_killer("you slain by DarkElven ").as_deref(),
@@ -1781,6 +1775,22 @@ mod tests {
         assert_eq!(parse_killer(""), None);
         assert_eq!(parse_killer("просто текст чата без шаблонов"), None);
         assert_eq!(parse_killer("slain by"), None);
+    }
+
+    #[test]
+    fn resurrection_text_found_matches_dialog_labels() {
+        // Заголовок + кнопка окна «Воскрешение» — настоящая смерть подтверждена.
+        assert!(resurrection_text_found("Воскрешение\nВ ближайший город"));
+        assert!(resurrection_text_found("воскрешение"));
+        assert!(resurrection_text_found("В БЛИЖАЙШИЙ ГОРОД"));
+        // Обычный чат/строки урона — окна воскрешения нет.
+        assert!(!resurrection_text_found(
+            "gavgrav_27 получает от цели объект279_45 3,296,687 ед. урона."
+        ));
+        assert!(!resurrection_text_found(
+            "You have been slain by DragonRider."
+        ));
+        assert!(!resurrection_text_found(""));
     }
 
     #[test]
@@ -1823,9 +1833,8 @@ mod tests {
         assert_eq!(parse_killer(chat).as_deref(), Some("PaaRizTpaBmaя_45"));
         assert_ne!(parse_killer(chat).as_deref(), Some("gavgrav_27"));
         // Плашка «Вы проиграли персонажу …» подтверждает того же убийцу.
-        let with_banner = format!(
-            "Вы проиграли персонажу PaaRizTpaBmaя_45 и теряете 1 ед. жизни!\n{chat}"
-        );
+        let with_banner =
+            format!("Вы проиграли персонажу PaaRizTpaBmaя_45 и теряете 1 ед. жизни!\n{chat}");
         assert_eq!(
             parse_killer(&with_banner).as_deref(),
             Some("PaaRizTpaBmaя_45")
@@ -1835,6 +1844,27 @@ mod tests {
         let ocr = "PaaRizTpaBmaя_45 nonyqaeT OT qenTv gavgrav_27 50,000 ea. YPHA.\n\
                    gavgrav_27 nonyqaeT OT qenTv PaaRizTpaBmaя_45 -2,147,483,648 ea. YPHA.";
         assert_eq!(parse_killer(ocr).as_deref(), Some("PaaRizTpaBmaя_45"));
+    }
+
+    #[test]
+    fn parse_killer_accepts_object_nick_as_player_killer() {
+        // «объект279_45» — ник игрока на этом сервере, а не суммон: никакого
+        // фильтра по шаблону «объект\d+_\d+» нет, ник выводится как есть.
+        assert_eq!(
+            parse_killer("gavgrav_27 получает от цели объект279_45 3,296,687 ед. урона.")
+                .as_deref(),
+            Some("объект279_45")
+        );
+        // Верхняя строка, где игрок сам бил этого игрока, не подменяет убийцу.
+        let chat = "объект279_45 получает от цели gavgrav_27 500 ед. урона.\n\
+                    gavgrav_27 получает от цели объект279_45 3,296,687 ед. урона.";
+        assert_eq!(parse_killer(chat).as_deref(), Some("объект279_45"));
+        // Минус перед числом урона и второй вариант ника сохраняются.
+        assert_eq!(
+            parse_killer("gavgrav_27 получает от цели объект261_45 -2,147,483,648 ед. урона.")
+                .as_deref(),
+            Some("объект261_45")
+        );
     }
 
     #[test]
@@ -1876,15 +1906,24 @@ mod tests {
             Some("Tippi")
         );
         // Крупное число с разделителем тысяч без маркера — тоже ник.
-        assert_eq!(parse_killer("\u{FFFD} Tippi 1,354,945").as_deref(), Some("Tippi"));
+        assert_eq!(
+            parse_killer("\u{FFFD} Tippi 1,354,945").as_deref(),
+            Some("Tippi")
+        );
         // Кириллический ник.
         assert_eq!(
             parse_killer("123 nonyqaeT OT qenTv Тёмный 50,000 ед. урона.").as_deref(),
             Some("Тёмный")
         );
         // Число урона без ника (перед ним только служебные слова) → None.
-        assert_eq!(parse_killer("375 получает от цели 1,354,945 ед. урона."), None);
-        assert_eq!(parse_killer("375 nonyqaeT OT qenTv 1,354,945 ea. YPHA."), None);
+        assert_eq!(
+            parse_killer("375 получает от цели 1,354,945 ед. урона."),
+            None
+        );
+        assert_eq!(
+            parse_killer("375 nonyqaeT OT qenTv 1,354,945 ea. YPHA."),
+            None
+        );
         // Строка без урона/ника → None.
         assert_eq!(parse_killer("просто строка без урона"), None);
         assert_eq!(parse_killer("375 Tippi"), None);
@@ -1950,10 +1989,17 @@ mod tests {
 
     #[test]
     fn extract_frame_parses_diag_frame_line() {
-        let stderr = "diag prep invert=1 mean=51\ndiag frame src=820x150 proc=2492x482 pad=16 factor=3\n";
-        assert_eq!(extract_frame(stderr), ("820x150".to_string(), "2492x482".to_string()));
+        let stderr =
+            "diag prep invert=1 mean=51\ndiag frame src=820x150 proc=2492x482 pad=16 factor=3\n";
+        assert_eq!(
+            extract_frame(stderr),
+            ("820x150".to_string(), "2492x482".to_string())
+        );
         // Нет строки frame — пустые строки.
-        assert_eq!(extract_frame("diag langs=[ru]\n"), (String::new(), String::new()));
+        assert_eq!(
+            extract_frame("diag langs=[ru]\n"),
+            (String::new(), String::new())
+        );
     }
 
     #[test]
@@ -2003,7 +2049,10 @@ mod tests {
     fn pick_lang_tag_auto_order_rules() {
         let mk = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
         // auto: ru* приоритетнее en*.
-        assert_eq!(pick_lang_tag(&mk(&["en-US", "ru"]), "auto"), Some("ru".to_string()));
+        assert_eq!(
+            pick_lang_tag(&mk(&["en-US", "ru"]), "auto"),
+            Some("ru".to_string())
+        );
         // auto: be* раньше uk*, uk* раньше en*.
         assert_eq!(
             pick_lang_tag(&mk(&["uk-UA", "be-BY", "en-US"]), "auto"),
@@ -2024,9 +2073,18 @@ mod tests {
             Some("de-DE".to_string())
         );
         // Пустое предпочтение / неизвестное — поведение auto.
-        assert_eq!(pick_lang_tag(&mk(&["en-US"]), ""), Some("en-US".to_string()));
-        assert_eq!(pick_lang_tag(&mk(&["en-US"]), "Авто"), Some("en-US".to_string()));
-        assert_eq!(pick_lang_tag(&mk(&["en-US"]), "xx-XX"), Some("en-US".to_string()));
+        assert_eq!(
+            pick_lang_tag(&mk(&["en-US"]), ""),
+            Some("en-US".to_string())
+        );
+        assert_eq!(
+            pick_lang_tag(&mk(&["en-US"]), "Авто"),
+            Some("en-US".to_string())
+        );
+        assert_eq!(
+            pick_lang_tag(&mk(&["en-US"]), "xx-XX"),
+            Some("en-US".to_string())
+        );
         // Пустой список тегов — None.
         assert_eq!(pick_lang_tag(&[], "auto"), None);
         assert_eq!(pick_lang_tag(&[], "ru"), None);
@@ -2102,7 +2160,10 @@ mod tests {
         assert_eq!(&data[54..57], &[10, 20, 30]);
         assert_eq!(&data[54 + w * 3..54 + w * 3 + row_pad], &[0, 0, 0]);
         // Никаких файлов: функция возвращает Vec<u8> и не трогает диск.
-        assert_eq!(encode_bmp(&[], 7, 4).unwrap_err(), "кадр чата слишком мал для BMP");
+        assert_eq!(
+            encode_bmp(&[], 7, 4).unwrap_err(),
+            "кадр чата слишком мал для BMP"
+        );
     }
 
     #[test]
@@ -2138,8 +2199,16 @@ mod tests {
         // текст (светлый в исходнике) — чёрный (0), а не наоборот.
         let bg = (0 * w + 0) * 4;
         let txt = (5 * w + 10) * 4;
-        assert!(p.pixels[bg] >= 250, "фон должен быть белым, а не {}", p.pixels[bg]);
-        assert!(p.pixels[txt] <= 5, "текст должен быть чёрным, а не {}", p.pixels[txt]);
+        assert!(
+            p.pixels[bg] >= 250,
+            "фон должен быть белым, а не {}",
+            p.pixels[bg]
+        );
+        assert!(
+            p.pixels[txt] <= 5,
+            "текст должен быть чёрным, а не {}",
+            p.pixels[txt]
+        );
     }
 
     #[test]
@@ -2155,7 +2224,11 @@ mod tests {
                 let (r, g, b) = (20u8, 42u8, 26u8); // тёмно-зелёный фон L2
                 let on_text = (y % 40 < 12) && (x % 6 < 4) && (x > 40) && (x < 700) && (y < 300);
                 let (r, g, b) = if on_text {
-                    if (y / 40) % 2 == 0 { (230, 210, 120) } else { (110, 220, 215) }
+                    if (y / 40) % 2 == 0 {
+                        (230, 210, 120)
+                    } else {
+                        (110, 220, 215)
+                    }
                 } else {
                     (r, g, b)
                 };
@@ -2168,9 +2241,17 @@ mod tests {
         let p = preprocess_bgra(&bgra, w, h);
         assert!(p.invert);
         assert!(p.dark_pct >= 1.0, "тёмных {}% — текст стёрт", p.dark_pct);
-        assert!(p.dark_pct <= 60.0, "тёмных {}% — подозрительно много", p.dark_pct);
+        assert!(
+            p.dark_pct <= 60.0,
+            "тёмных {}% — подозрительно много",
+            p.dark_pct
+        );
         // Угол кадра (фон) — белый.
-        assert!(p.pixels[0] >= 250, "фон {} — должен быть белым", p.pixels[0]);
+        assert!(
+            p.pixels[0] >= 250,
+            "фон {} — должен быть белым",
+            p.pixels[0]
+        );
     }
 
     #[test]
