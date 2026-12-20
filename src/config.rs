@@ -92,6 +92,12 @@ pub struct StartupConfig {
     /// Минимальный интервал между тревогами в секундах (ключ
     /// `"MinAlertIntervalSec"`, по умолчанию 300): защита от спама сообщений.
     pub min_alert_interval_sec: u32,
+    /// Определение убийцы по области чата (ключ `"EnableKillerOcr"`,
+    /// по умолчанию false): при выключенном флаге OCR не вызывается вовсе.
+    pub enable_killer_ocr: bool,
+    /// Область чата для OCR убийцы (ключ `"ChatRegion"`): те же доли
+    /// клиентской области, что и у `"scan_region"`.
+    pub chat_region: Option<ScanRegion>,
     /// Путь, откуда реально загружены настройки (для подписи в интерфейсе).
     pub source: Option<PathBuf>,
 }
@@ -105,6 +111,8 @@ impl Default for StartupConfig {
             hp_region: None,
             enable_disconnect_detection: true,
             min_alert_interval_sec: 300,
+            enable_killer_ocr: false,
+            chat_region: None,
             source: None,
         }
     }
@@ -195,6 +203,31 @@ fn write_min_alert_interval(path: &Path, sec: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Записывает/убирает ключ `EnableKillerOcr` в JSON-объект, сохраняя
+/// остальные ключи (запись атомарная, как и у прочих сохранений).
+fn write_enable_killer_ocr(path: &Path, enabled: bool) -> Result<(), String> {
+    let mut root = if path.exists() {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        match value {
+            serde_json::Value::Object(map) => map,
+            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
+        }
+    } else {
+        serde_json::Map::new()
+    };
+    root.insert(
+        "EnableKillerOcr".to_string(),
+        serde_json::Value::from(enabled),
+    );
+    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
+    text.push('\n');
+    write_json_atomic(path, &text)?;
+    Ok(())
+}
+
 /// Сохраняет (или убирает, если `region == None`) ручную область сканирования HP
 /// в config.json, не трогая остальные ключи (BotToken, ChatId и прочее).
 pub fn save_hp_region(
@@ -222,6 +255,38 @@ pub fn save_scan_region(
         None => default_config_path()?,
     };
     write_scan_region(&path, region)
+        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Сохраняет (или убирает, если `region == None`) область чата для OCR
+/// убийцы в ключ `"ChatRegion"` config.json, не трогая остальные ключи
+/// (BotToken, ChatId, scan_region и прочее).
+pub fn save_chat_region(
+    region: Option<&ScanRegion>,
+    source: Option<&str>,
+) -> Result<PathBuf, String> {
+    let path = match source {
+        Some(p) => PathBuf::from(p),
+        None => default_config_path()?,
+    };
+    write_chat_region(&path, region)
+        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Сохраняет (или убирает, если `enabled == false`) флаг определения убийцы
+/// в ключ `"EnableKillerOcr"` config.json, не трогая остальные ключи
+/// (BotToken, ChatId и прочее) — по образцу `save_min_alert_interval`.
+pub fn save_enable_killer_ocr(
+    enabled: bool,
+    current_source: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let path = match current_source {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    write_enable_killer_ocr(&path, enabled)
         .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -380,6 +445,51 @@ fn write_scan_region(path: &Path, region: Option<&ScanRegion>) -> Result<(), Str
     Ok(())
 }
 
+/// Записывает/убирает ключ `ChatRegion` в JSON-объект, сохраняя остальные
+/// ключи. Формат долей — тот же, что у `scan_region` (WindowTitle, RelX/Y/W/H).
+fn write_chat_region(path: &Path, region: Option<&ScanRegion>) -> Result<(), String> {
+    let mut root = if path.exists() {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        match value {
+            serde_json::Value::Object(map) => map,
+            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    match region {
+        Some(r) => {
+            let frac = |v: f64| -> serde_json::Value {
+                serde_json::Number::from_f64(v)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::from(0.0))
+            };
+            let mut m = serde_json::Map::new();
+            m.insert(
+                "WindowTitle".to_string(),
+                serde_json::Value::String(r.window_title.clone()),
+            );
+            m.insert("RelX".to_string(), frac(r.rel_x));
+            m.insert("RelY".to_string(), frac(r.rel_y));
+            m.insert("RelW".to_string(), frac(r.rel_w));
+            m.insert("RelH".to_string(), frac(r.rel_h));
+            root.insert("ChatRegion".to_string(), serde_json::Value::Object(m));
+        }
+        None => {
+            root.remove("ChatRegion");
+        }
+    }
+
+    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
+    text.push('\n');
+    write_json_atomic(path, &text)?;
+    Ok(())
+}
+
 /// Разбирает ключ `HpRegion` из JSON-значения config.json.
 fn parse_hp_region(value: &serde_json::Value) -> Option<HudRegion> {
     let obj = value.get("HpRegion")?;
@@ -415,6 +525,28 @@ fn parse_scan_region(value: &serde_json::Value) -> Option<ScanRegion> {
     Some(region)
 }
 
+/// Разбирает ключ `ChatRegion` из JSON-значения config.json — формат долей
+/// тот же, что у `scan_region`. Некорректные доли — область не загружается.
+fn parse_chat_region(value: &serde_json::Value) -> Option<ScanRegion> {
+    let obj = value.get("ChatRegion")?;
+    let rel = |key: &str| obj.get(key).and_then(|v| v.as_f64());
+    let region = ScanRegion {
+        window_title: obj
+            .get("WindowTitle")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        rel_x: rel("RelX")?,
+        rel_y: rel("RelY")?,
+        rel_w: rel("RelW")?,
+        rel_h: rel("RelH")?,
+    };
+    if !region.fractions_valid() {
+        return None;
+    }
+    Some(region)
+}
+
 fn read_config(path: &Path) -> Option<StartupConfig> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -431,12 +563,18 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
         _ => String::new(),
     };
     let scan_region = parse_scan_region(&value);
+    let chat_region = parse_chat_region(&value);
     let hp_region = parse_hp_region(&value);
     // Флаг детектора дисконнекта: отсутствует или не-bool — по умолчанию true.
     let enable_disconnect_detection = value
         .get("EnableDisconnectDetection")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    // Флаг OCR убийцы: отсутствует или не-bool — по умолчанию false.
+    let enable_killer_ocr = value
+        .get("EnableKillerOcr")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     // Минимальный интервал между тревогами: отсутствует/не-целое — по умолчанию 300.
     let min_alert_interval_sec = value
         .get("MinAlertIntervalSec")
@@ -449,6 +587,7 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
     if token.is_empty()
         && chat_id.is_empty()
         && scan_region.is_none()
+        && chat_region.is_none()
         && hp_region.is_none()
     {
         return None;
@@ -460,6 +599,8 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
         hp_region,
         enable_disconnect_detection,
         min_alert_interval_sec,
+        enable_killer_ocr,
+        chat_region,
         source: None,
     })
 }
@@ -606,6 +747,53 @@ mod tests {
         // Некорректные доли: область не загружается, файл без учётных данных
         // считается пустым.
         assert!(read_config(&path).is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn killer_ocr_keys_default_when_missing_and_roundtrip() {
+        let path = temp_config("ocr-keys");
+        // Ключи отсутствуют: EnableKillerOcr = false, ChatRegion = None.
+        std::fs::write(
+            &path,
+            r#"{"BotToken":"1:A","ChatId":"2"}"#,
+        )
+        .unwrap();
+        let cfg = read_config(&path).unwrap();
+        assert!(!cfg.enable_killer_ocr);
+        assert!(cfg.chat_region.is_none());
+
+        // Запись флага и области чата не трогает учётные данные.
+        write_enable_killer_ocr(&path, true).unwrap();
+        let region = ScanRegion {
+            window_title: "Lineage II".into(),
+            rel_x: 0.1,
+            rel_y: 0.6,
+            rel_w: 0.5,
+            rel_h: 0.25,
+        };
+        write_chat_region(&path, Some(&region)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["EnableKillerOcr"], true);
+        assert_eq!(value["ChatRegion"]["WindowTitle"], "Lineage II");
+        assert_eq!(value["ChatRegion"]["RelW"], 0.5);
+        assert_eq!(value["BotToken"], "1:A");
+        let cfg = read_config(&path).unwrap();
+        assert!(cfg.enable_killer_ocr);
+        let cr = cfg.chat_region.clone().expect("область чата должна загрузиться");
+        assert_eq!(cr.window_title, "Lineage II");
+        assert!((cr.rel_h - 0.25).abs() < 1e-9);
+
+        // Сброс области (None) убирает ключ, остальное оставляет.
+        write_chat_region(&path, None).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(value.get("ChatRegion").is_none());
+        assert_eq!(value["BotToken"], "1:A");
+        assert_eq!(value["EnableKillerOcr"], true);
+        let cfg = read_config(&path).unwrap();
+        assert!(cfg.chat_region.is_none());
         cleanup(&path);
     }
 

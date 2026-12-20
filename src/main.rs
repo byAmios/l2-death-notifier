@@ -53,6 +53,8 @@ fn main() {
         hp_region: startup.hp_region,
         enable_disconnect_detection: startup.enable_disconnect_detection,
         min_alert_interval_sec: startup.min_alert_interval_sec,
+        enable_killer_ocr: startup.enable_killer_ocr,
+        chat_region: startup.chat_region.clone(),
     }));
 
     let (tg_tx, tg_rx) = mpsc::channel::<TelegramRequest>();
@@ -62,6 +64,8 @@ fn main() {
     let (test_tx, test_rx) = mpsc::channel::<TestDeathEvent>();
     // Тестовые события «дисконнекта»: кнопка UI → фоновый монитор.
     let (test_disc_tx, test_disc_rx) = mpsc::channel::<TestDisconnectEvent>();
+    // Сигнал «Тест OCR»: кнопка UI → фоновый монитор (захват области чата + OCR).
+    let (test_ocr_tx, test_ocr_rx) = mpsc::channel::<()>();
     let stop = Arc::new(AtomicBool::new(false));
     let exit_requested = Arc::new(AtomicBool::new(false));
     let tg_tx_app = tg_tx.clone();
@@ -108,6 +112,7 @@ fn main() {
                 stop.clone(),
                 test_rx,
                 test_disc_rx,
+                test_ocr_rx,
             ) {
                 Ok(handle) => handle,
                 Err(err) => {
@@ -139,6 +144,7 @@ fn main() {
                 tg_tx_app,
                 test_tx,
                 test_disc_tx,
+                test_ocr_tx,
                 ui_rx,
                 stop,
                 tray,

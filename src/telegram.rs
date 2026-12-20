@@ -357,14 +357,23 @@ pub fn msg_test_death_caption(info: &TestDeathInfo) -> String {
     )
 }
 
-pub fn msg_live_alert(hp_percent: f32, pid: u32) -> String {
+/// Текст реальной тревоги о смерти. При `killer == Some` строка «Убийца: …»
+/// вставляется сразу после строки HP (до строки «Клиент L2 PID»); при None
+/// сообщение байт-в-байт прежнее.
+pub fn msg_live_alert(hp_percent: f32, pid: u32, killer: Option<&str>) -> String {
     let hp = format_hp(hp_percent);
     let now = win::local_time_hms();
+    let killer_line = match killer {
+        Some(name) => format!("\nУбийца: {name}"),
+        None => String::new(),
+    };
     if hp_percent < 0.5 {
-        format!("💀 L2: персонаж погиб!\nHP: {hp}\nКлиент L2 PID {pid} • {now}")
+        format!(
+            "💀 L2: персонаж погиб!\nHP: {hp}{killer_line}\nКлиент L2 PID {pid} • {now}"
+        )
     } else {
         format!(
-            "⚠️ L2: HP персонажа ниже 15%!\nHP: {hp} (порог 15%)\nКлиент L2 PID {pid} • {now}"
+            "⚠️ L2: HP персонажа ниже 15%!\nHP: {hp} (порог 15%){killer_line}\nКлиент L2 PID {pid} • {now}"
         )
     }
 }

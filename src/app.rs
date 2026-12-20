@@ -88,6 +88,28 @@ struct RegionThumb {
     h: usize,
 }
 
+/// Захватывает клиентскую область первого окна L2 в фоновом потоке и
+/// возвращает кадр вместе с заголовком окна (область привязывается к нему).
+fn capture_first_l2_window() -> Result<(win::CapturedImage, String), String> {
+    let windows = win::find_l2_windows();
+    let Some(w) = windows.first() else {
+        return Err(
+            "Окно Lineage II не найдено — запустите игру и попробуйте снова.".to_string()
+        );
+    };
+    match win::capture_screen_region(
+        w.origin_x,
+        w.origin_y,
+        w.client_w,
+        w.client_h,
+    ) {
+        Some(img) => Ok((img, w.title.clone())),
+        None => Err(
+            "Не удалось снять окно игры (окно вне экрана или GDI недоступен).".to_string()
+        ),
+    }
+}
+
 pub struct L2NotifierApp {
     token: String,
     chat_id: String,
@@ -112,12 +134,35 @@ pub struct L2NotifierApp {
     /// Асинхронный захват окна для редактора области: приёмник результата из
     /// фонового потока (None, пока захват не запущен или ещё не завершён).
     region_capture_rx: Option<mpsc::Receiver<Result<(win::CapturedImage, String), String>>>,
+    /// Флаг «Определять убийцу по чату (OCR)»: при false путь OCR не
+    /// выполняется вовсе (запись в config.json — сразу при переключении).
+    enable_killer_ocr: bool,
+    /// Область чата для OCR убийцы: доли клиентской области окна L2.
+    chat_region: Option<ScanRegion>,
+    /// Состояние второго (независимого) редактора — области чата.
+    chat_region_editor: Option<RegionEditor>,
+    /// Приёмник асинхронного захвата окна для редактора области чата.
+    chat_region_capture_rx: Option<mpsc::Receiver<Result<(win::CapturedImage, String), String>>>,
+    /// Миниатюра выбранной области чата и её текстура (None — не выбрана).
+    chat_region_thumb: Option<RegionThumb>,
+    chat_region_thumb_tex: Option<egui::TextureHandle>,
+    /// Результат операций карточки OCR (галочка, выбор/сброс области чата).
+    ocr_feedback: Option<SaveOutcome>,
+    /// Текст последней строки «Тест OCR» (распознанный текст или ошибка).
+    ocr_test_text: String,
+    /// Результат «Тест OCR» — ошибка (красная строка) или успех.
+    ocr_test_error: bool,
+    /// Превью области чата из «Тест OCR» (BGRA-байты + размер) и его текстура.
+    ocr_preview: Option<(Vec<u8>, usize, usize)>,
+    ocr_preview_tex: Option<egui::TextureHandle>,
     shared: Arc<Mutex<MonitorConfig>>,
     tg_tx: mpsc::Sender<TelegramRequest>,
     /// Канал тестовых событий «смерти» в фоновый монитор.
     test_tx: mpsc::Sender<TestDeathEvent>,
     /// Канал тестовых событий «дисконнекта» в фоновый монитор.
     test_disc_tx: mpsc::Sender<TestDisconnectEvent>,
+    /// Канал кнопки «Тест OCR» в фоновый монитор (сигнал без данных).
+    test_ocr_tx: mpsc::Sender<()>,
     /// Галочка «игнорировать кулдаун» для теста смерти.
     test_bypass_cooldown: bool,
     /// Детали последнего запущенного теста «смерти» (статус «последний тест»).
@@ -146,6 +191,7 @@ impl L2NotifierApp {
         tg_tx: mpsc::Sender<TelegramRequest>,
         test_tx: mpsc::Sender<TestDeathEvent>,
         test_disc_tx: mpsc::Sender<TestDisconnectEvent>,
+        test_ocr_tx: mpsc::Sender<()>,
         ui_rx: mpsc::Receiver<UiEvent>,
         stop: Arc<AtomicBool>,
         tray: Option<TrayHandle>,
@@ -170,10 +216,22 @@ impl L2NotifierApp {
             region_editor: None,
             region_feedback: None,
             region_capture_rx: None,
+            enable_killer_ocr: startup.enable_killer_ocr,
+            chat_region: startup.chat_region,
+            chat_region_editor: None,
+            chat_region_capture_rx: None,
+            chat_region_thumb: None,
+            chat_region_thumb_tex: None,
+            ocr_feedback: None,
+            ocr_test_text: String::new(),
+            ocr_test_error: false,
+            ocr_preview: None,
+            ocr_preview_tex: None,
             shared,
             tg_tx,
             test_tx,
             test_disc_tx,
+            test_ocr_tx,
             test_bypass_cooldown: false,
             test_notice: None,
             ui_rx,
@@ -191,7 +249,7 @@ impl L2NotifierApp {
         }
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.ui_rx.try_recv() {
             match ev {
                 UiEvent::Monitor(status) => self.status = status,
@@ -245,6 +303,18 @@ impl L2NotifierApp {
                         });
                     }
                 }
+                UiEvent::TestOcrResult(text, preview) => {
+                    // Результат «Тест OCR»: текст в строку под кнопкой; при
+                    // наличии кропа — мини-превью области чата (BGRA→RGBA).
+                    // Успех — когда монитор прислал кадр области (preview Some).
+                    self.ocr_test_error = preview.is_none();
+                    self.ocr_test_text = text;
+                    self.ocr_preview = preview;
+                    self.ocr_preview_tex = self
+                        .ocr_preview
+                        .as_ref()
+                        .map(|(bgra, w, h)| load_ocr_preview_texture(ctx, bgra, *w, *h));
+                }
             }
         }
         if let Some((kind, started)) = self.pending_test {
@@ -257,6 +327,57 @@ impl L2NotifierApp {
                         .into(),
                     hms: win::local_time_hms(),
                 });
+            }
+        }
+    }
+
+    /// Опрос приёмника асинхронного захвата окна: когда фоновый поток прислал
+    /// кадр — открыть редактор области (`chat == false` — редактор HP-области,
+    /// `chat == true` — редактор области чата); пока кадров нет — вернуть
+    /// приёмник на место и запросить перерисовку.
+    fn poll_region_capture(&mut self, ctx: &egui::Context, chat: bool) {
+        let rx = if chat {
+            self.chat_region_capture_rx.take()
+        } else {
+            self.region_capture_rx.take()
+        };
+        let Some(rx) = rx else { return };
+        match rx.try_recv() {
+            Ok(Ok((img, title))) => {
+                if chat {
+                    self.open_chat_region_editor_with_image(ctx, img, title);
+                } else {
+                    self.open_region_editor_with_image(ctx, img, title);
+                }
+            }
+            Ok(Err(err)) => {
+                if chat {
+                    self.ocr_feedback = Some(SaveOutcome { ok: false, text: err });
+                } else {
+                    self.region_feedback = Some(SaveOutcome { ok: false, text: err });
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                // Кадр ещё не готов: вернём приёмник и запросим перерисовку.
+                if chat {
+                    self.chat_region_capture_rx = Some(rx);
+                } else {
+                    self.region_capture_rx = Some(rx);
+                }
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if chat {
+                    self.ocr_feedback = Some(SaveOutcome {
+                        ok: false,
+                        text: "Не удалось получить снимок окна.".to_string(),
+                    });
+                } else {
+                    self.region_feedback = Some(SaveOutcome {
+                        ok: false,
+                        text: "Не удалось получить снимок окна.".to_string(),
+                    });
+                }
             }
         }
     }
@@ -335,6 +456,12 @@ impl L2NotifierApp {
                 if cfg.min_alert_interval_sec != v {
                     cfg.min_alert_interval_sec = v;
                 }
+            }
+            if cfg.enable_killer_ocr != self.enable_killer_ocr {
+                cfg.enable_killer_ocr = self.enable_killer_ocr;
+            }
+            if cfg.chat_region != self.chat_region {
+                cfg.chat_region = self.chat_region.clone();
             }
         }
     }
@@ -451,31 +578,8 @@ impl L2NotifierApp {
         let spawned = std::thread::Builder::new()
             .name("region-capture".into())
             .spawn(move || {
-                let result: Result<(win::CapturedImage, String), String> = (|| {
-                    let windows = win::find_l2_windows();
-                    let Some(w) = windows.first() else {
-                        return Err(
-                            "Окно Lineage II не найдено — запустите игру и попробуйте снова."
-                                .to_string(),
-                        );
-                    };
-                    match win::capture_screen_region(
-                        w.origin_x,
-                        w.origin_y,
-                        w.client_w,
-                        w.client_h,
-                    ) {
-                        // Заголовок окна уходит вместе с кадром: область
-                        // будет привязана к нему.
-                        Some(img) => Ok((img, w.title.clone())),
-                        None => Err(
-                            "Не удалось снять окно игры (окно вне экрана или GDI недоступен)."
-                                .to_string(),
-                        ),
-                    }
-                })();
                 // Приёмник мог быть уже сброшен — ошибку отправки игнорируем.
-                let _ = tx.send(result);
+                let _ = tx.send(capture_first_l2_window());
             });
         match spawned {
             Ok(_handle) => {
@@ -483,6 +587,29 @@ impl L2NotifierApp {
             }
             Err(err) => {
                 self.region_feedback = Some(SaveOutcome {
+                    ok: false,
+                    text: format!("Не удалось запустить захват окна: {err}"),
+                });
+            }
+        }
+    }
+
+    /// Открывает второй (независимый) редактор — области чата для OCR: тот же
+    /// фоновый захват окна, но результат уходит в `chat_region_editor`.
+    fn open_chat_region_editor(&mut self) {
+        self.ocr_feedback = None;
+        let (tx, rx) = mpsc::channel::<Result<(win::CapturedImage, String), String>>();
+        let spawned = std::thread::Builder::new()
+            .name("chat-region-capture".into())
+            .spawn(move || {
+                let _ = tx.send(capture_first_l2_window());
+            });
+        match spawned {
+            Ok(_handle) => {
+                self.chat_region_capture_rx = Some(rx);
+            }
+            Err(err) => {
+                self.ocr_feedback = Some(SaveOutcome {
                     ok: false,
                     text: format!("Не удалось запустить захват окна: {err}"),
                 });
@@ -512,6 +639,41 @@ impl L2NotifierApp {
             .min(1.0)
             .max(0.05);
         self.region_editor = Some(RegionEditor {
+            tex,
+            cw,
+            ch,
+            scale,
+            start: None,
+            cur: None,
+            error: None,
+            src: img,
+            window_title,
+        });
+    }
+
+    /// Создаёт превью-текстуру из захваченного кадра и открывает редактор
+    /// области чата (второй независимый редактор по образцу HP-области).
+    fn open_chat_region_editor_with_image(
+        &mut self,
+        ctx: &egui::Context,
+        img: win::CapturedImage,
+        window_title: String,
+    ) {
+        // Порядок байтов снимка — BGRA; ColorImage в egui ждёт пиксели Color32 (R, G, B, A).
+        let mut pixels: Vec<Color32> = Vec::with_capacity(img.width * img.height);
+        for px in img.bgra.chunks_exact(4) {
+            pixels.push(Color32::from_rgba_unmultiplied(px[2], px[1], px[0], 255));
+        }
+        let color = egui::ColorImage::new([img.width, img.height], pixels);
+        let tex = ctx.load_texture("chat_region_preview", color, egui::TextureOptions::LINEAR);
+        let cw = img.width;
+        let ch = img.height;
+        // Превью: максимум 560×420 px, без увеличения мелких окон.
+        let scale = (560.0 / cw.max(1) as f32)
+            .min(420.0 / ch.max(1) as f32)
+            .min(1.0)
+            .max(0.05);
+        self.chat_region_editor = Some(RegionEditor {
             tex,
             cw,
             ch,
@@ -566,7 +728,7 @@ impl L2NotifierApp {
         self.region_thumb_tex = self
             .region_thumb
             .as_ref()
-            .map(|t| load_thumb_texture(ctx, t));
+            .map(|t| load_thumb_texture(ctx, "region_thumb", t));
         self.region_editor = None;
     }
 
@@ -592,6 +754,130 @@ impl L2NotifierApp {
             Err(e) => {
                 self.region_feedback = Some(SaveOutcome { ok: false, text: e });
             }
+        }
+    }
+
+    /// Путь текущего config.json как &str (для `config::save_chat_region`).
+    fn config_source_str(&self) -> Option<&str> {
+        self.config_source.as_deref().and_then(|p| p.to_str())
+    }
+
+    /// Применяет выбранную область чата: пишет в config.json (`ChatRegion`)
+    /// и в общую конфигурацию монитора, сохраняет миниатюру, закрывает
+    /// редактор — по образцу `apply_region`, но без миграции `HpRegion`.
+    fn apply_chat_region(
+        &mut self,
+        region: ScanRegion,
+        thumb: Option<RegionThumb>,
+        ctx: &egui::Context,
+    ) {
+        self.chat_region = Some(region.clone());
+        if let Ok(mut cfg) = self.shared.lock() {
+            cfg.chat_region = Some(region.clone());
+        }
+        match config::save_chat_region(Some(&region), self.config_source_str()) {
+            Ok(path) => {
+                self.config_source = Some(path.clone());
+                let win_part = if region.window_title.is_empty() {
+                    String::new()
+                } else {
+                    format!(", окно «{}»", region.window_title)
+                };
+                self.ocr_feedback = Some(SaveOutcome {
+                    ok: true,
+                    text: format!(
+                        "Область чата {:.0}%×{:.0}% от размера окна{} сохранена в {}",
+                        region.rel_w * 100.0,
+                        region.rel_h * 100.0,
+                        win_part,
+                        path.display()
+                    ),
+                });
+            }
+            Err(e) => {
+                self.ocr_feedback = Some(SaveOutcome { ok: false, text: e });
+            }
+        }
+        self.chat_region_thumb = thumb;
+        self.chat_region_thumb_tex = self
+            .chat_region_thumb
+            .as_ref()
+            .map(|t| load_thumb_texture(ctx, "chat_region_thumb", t));
+        self.chat_region_editor = None;
+    }
+
+    /// Сброс области чата: убирает ключ `ChatRegion` из config.json и из
+    /// общей конфигурации монитора (остальные ключи не трогаются).
+    fn reset_chat_region(&mut self) {
+        self.chat_region = None;
+        self.chat_region_thumb = None;
+        self.chat_region_thumb_tex = None;
+        if let Ok(mut cfg) = self.shared.lock() {
+            cfg.chat_region = None;
+        }
+        match config::save_chat_region(None, self.config_source_str()) {
+            Ok(path) => {
+                self.config_source = Some(path.clone());
+                self.ocr_feedback = Some(SaveOutcome {
+                    ok: true,
+                    text: format!("Область чата сброшена (записано в {})", path.display()),
+                });
+            }
+            Err(e) => {
+                self.ocr_feedback = Some(SaveOutcome { ok: false, text: e });
+            }
+        }
+    }
+
+    /// Переключает флаг «Определять убийцу по чату (OCR)»: сразу пишет в
+    /// общую конфигурацию монитора и в config.json (один ключ `EnableKillerOcr`,
+    /// остальные не трогаются — по образцу `save_min_alert_interval`).
+    fn toggle_killer_ocr(&mut self) {
+        let target = !self.enable_killer_ocr;
+        self.enable_killer_ocr = target;
+        if let Ok(mut cfg) = self.shared.lock() {
+            cfg.enable_killer_ocr = target;
+        }
+        match config::save_enable_killer_ocr(target, self.config_source.as_deref()) {
+            Ok(path) => {
+                self.config_source = Some(path.clone());
+                let text = if target {
+                    format!("OCR включён: убийца будет определяться по области чата (записано в {})", path.display())
+                } else {
+                    "OCR выключен: уведомления о смерти приходят без строки «Убийца».".to_string()
+                };
+                self.ocr_feedback = Some(SaveOutcome { ok: true, text });
+            }
+            Err(e) => {
+                self.ocr_feedback = Some(SaveOutcome { ok: false, text: e });
+            }
+        }
+    }
+
+    /// Кнопка «Тест OCR»: отправляет сигнал в фоновый монитор тем же
+    /// конвейером каналов, что и кнопки тестов смерти/дисконнекта. Кулдауна
+    /// нет; результат придёт событием `UiEvent::TestOcrResult`.
+    fn start_ocr_test(&mut self) {
+        self.ocr_feedback = None;
+        match self.test_ocr_tx.send(()) {
+            Ok(()) => {
+                self.ocr_test_text = "Тест OCR запущен: снимаем область чата…".to_string();
+                self.ocr_test_error = false;
+            }
+            Err(_) => {
+                self.ocr_test_text = "Монитор недоступен. Перезапустите программу.".to_string();
+                self.ocr_test_error = true;
+            }
+        }
+    }
+
+    /// Карточка «Определение убийцы (OCR)»: элементы управления или открытый
+    /// редактор области чата.
+    fn ocr_card(&mut self, ui: &mut egui::Ui) {
+        if self.chat_region_editor.is_some() {
+            self.chat_region_editor_card(ui);
+        } else {
+            self.ocr_controls_card(ui);
         }
     }
 
@@ -703,6 +989,164 @@ impl L2NotifierApp {
         }
     }
 
+    /// Карточка «Определение убийцы (OCR)»: галочка, кнопки выбора/сброса
+    /// области чата, «Тест OCR», результат теста и мини-превью области.
+    fn ocr_controls_card(&mut self, ui: &mut egui::Ui) {
+        let mut ocr_toggle_clicked = false;
+        let mut pick_chat = false;
+        let mut reset_chat = false;
+        let mut test_clicked = false;
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ОПРЕДЕЛЕНИЕ УБИЙЦЫ (OCR)")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(if self.enable_killer_ocr { "включено" } else { "выключено" })
+                            .size(11.0)
+                            .color(if self.enable_killer_ocr { GREEN } else { DIM }),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            let desc = match &self.chat_region {
+                Some(r) => {
+                    let win_part = if r.window_title.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", окно «{}»", r.window_title)
+                    };
+                    format!(
+                        "Область чата: {:.0}%×{:.0}% от размера окна{}. После смерти встроенный Windows OCR читает из неё имя убийцы и добавляет строку «Убийца» в уведомление.",
+                        r.rel_w * 100.0,
+                        r.rel_h * 100.0,
+                        win_part
+                    )
+                }
+                None => "Область чата не выбрана — выделите её кнопкой «Выбрать область чата…»: именно там появляется сообщение «вы погибли от …».".to_string(),
+            };
+            ui.add(egui::Label::new(RichText::new(desc).size(11.5).color(DIM)).wrap());
+            // Миниатюра сохранённой области чата.
+            if self.chat_region_thumb.is_some() {
+                if let Some(tex) = &self.chat_region_thumb_tex {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Миниатюра выбранной области:").size(11.0).color(DIM),
+                    );
+                    let size = tex.resolution();
+                    ui.add(
+                        egui::Image::from_texture(tex)
+                            .fit_to_exact_size(egui::vec2(size[0] as f32, size[1] as f32)),
+                    );
+                }
+            }
+            if let Some(fb) = &self.ocr_feedback {
+                let color = if fb.ok { GREEN } else { Color32::from_rgb(240, 126, 116) };
+                let prefix = if fb.ok { "✓" } else { "×" };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{prefix} {}", fb.text))
+                            .size(11.5)
+                            .color(color),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(5.0);
+            let toggle = autostart_toggle(
+                ui,
+                self.enable_killer_ocr,
+                "Определять убийцу по чату (OCR)",
+            )
+            .on_hover_text(
+                "После смерти распознавать текст чата встроенным Windows OCR и добавлять имя убийцы в уведомление. При выключенном флаге OCR не вызывается вовсе.",
+            );
+            if toggle.clicked() {
+                ocr_toggle_clicked = true;
+            }
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                let pick_resp = ui.add(
+                    egui::Button::new(RichText::new("Выбрать область чата…").size(12.5).color(TEXT))
+                        .fill(INPUT_BG)
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(1.0, INPUT_BORDER)),
+                );
+                if pick_resp.clicked() {
+                    pick_chat = true;
+                }
+                if self.chat_region.is_some() {
+                    ui.add_space(6.0);
+                    let reset_resp = ui.add(
+                        egui::Button::new(RichText::new("Сбросить").size(12.5).color(MUTED))
+                            .frame(false),
+                    );
+                    if reset_resp.clicked() {
+                        reset_chat = true;
+                    }
+                }
+            });
+            ui.add_space(5.0);
+            let test_resp = ui.add(
+                egui::Button::new(RichText::new("Тест OCR").size(12.5).color(TEXT))
+                    .fill(INPUT_BG)
+                    .corner_radius(CornerRadius::same(8))
+                    .stroke(Stroke::new(1.0, INPUT_BORDER)),
+            )
+            .on_hover_text(
+                "Снять выбранную область чата и распознать её текст (без отправки в Telegram)",
+            );
+            if test_resp.clicked() {
+                test_clicked = true;
+            }
+            // Результат «Тест OCR»: распознанный текст или ошибка (красным).
+            if !self.ocr_test_text.is_empty() {
+                ui.add_space(4.0);
+                let color = if self.ocr_test_error {
+                    Color32::from_rgb(240, 126, 116)
+                } else {
+                    Color32::from_rgb(160, 222, 188)
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(self.ocr_test_text.clone()).size(11.5).color(color),
+                    )
+                    .wrap(),
+                );
+                // Мини-превью области чата из теста (BGRA→RGBA, ≤300×150 px).
+                if let Some(tex) = &self.ocr_preview_tex {
+                    if let Some((_, w, h)) = &self.ocr_preview {
+                        let scale =
+                            (300.0 / (*w).max(1) as f32).min(150.0 / (*h).max(1) as f32).min(1.0);
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Image::from_texture(tex).fit_to_exact_size(egui::vec2(
+                                *w as f32 * scale,
+                                *h as f32 * scale,
+                            )),
+                        );
+                    }
+                }
+            }
+        });
+        if ocr_toggle_clicked {
+            self.toggle_killer_ocr();
+        }
+        if pick_chat {
+            self.open_chat_region_editor();
+        }
+        if reset_chat {
+            self.reset_chat_region();
+        }
+        if test_clicked {
+            self.start_ocr_test();
+        }
+    }
+
     fn region_editor_card(&mut self, ui: &mut egui::Ui) {
         let mut cancel = false;
         let mut do_apply = false;
@@ -724,41 +1168,7 @@ impl L2NotifierApp {
             );
             ui.add_space(5.0);
             if let Some(ed) = &mut self.region_editor {
-                let img_size = egui::vec2(ed.cw as f32 * ed.scale, ed.ch as f32 * ed.scale);
-                let (rect, resp) = ui.allocate_exact_size(img_size, egui::Sense::drag());
-                ui.put(
-                    rect,
-                    egui::Image::from_texture(&ed.tex).fit_to_exact_size(img_size),
-                );
-                if let Some(ptr) = resp.interact_pointer_pos() {
-                    let local = (ptr - rect.min).clamp(egui::vec2(0.0, 0.0), img_size);
-                    if resp.drag_started() {
-                        ed.start = Some(local);
-                        ed.cur = Some(local);
-                        ed.error = None;
-                    } else if resp.dragged() {
-                        ed.cur = Some(local);
-                    }
-                }
-                if let (Some(s), Some(c)) = (ed.start, ed.cur) {
-                    let painter = ui.painter_at(rect);
-                    let sel = egui::Rect::from_two_pos(rect.min + s, rect.min + c);
-                    painter.rect_filled(
-                        sel,
-                        CornerRadius::same(2),
-                        Color32::from_rgba_unmultiplied(90, 190, 255, 46),
-                    );
-                    painter.rect_stroke(
-                        sel,
-                        CornerRadius::same(2),
-                        Stroke::new(1.5, Color32::from_rgb(96, 196, 255)),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                if let Some(e) = &ed.error {
-                    ui.add_space(3.0);
-                    ui.label(RichText::new(e).size(11.0).color(RED));
-                }
+                region_editor_canvas(ui, ed);
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -792,32 +1202,10 @@ impl L2NotifierApp {
         if cancel {
             self.region_editor = None;
         } else if do_apply {
-            let candidate = self.region_editor.as_ref().and_then(|ed| {
-                let (s, c) = (ed.start?, ed.cur?);
-                let (x0, y0) = to_client(ed, s);
-                let (x1, y1) = to_client(ed, c);
-                let rx = x0.min(x1);
-                let ry = y0.min(y1);
-                let rw = (x0.max(x1) - rx).max(0);
-                let rh = (y0.max(y1) - ry).max(0);
-                // Минимальный размер области — 20×20 px: меньшее не сохраняем.
-                if rw < 20 || rh < 20 {
-                    None
-                } else {
-                    Some((
-                        ScanRegion::from_px(
-                            ed.cw as i32,
-                            ed.ch as i32,
-                            rx,
-                            ry,
-                            rw,
-                            rh,
-                            &ed.window_title,
-                        ),
-                        (rx, ry, rw, rh),
-                    ))
-                }
-            });
+            let candidate = self
+                .region_editor
+                .as_ref()
+                .and_then(editor_candidate);
             match candidate {
                 Some((region, rect)) => {
                     // Миниатюра вырезанного фрагмента (≤100×100 px) — из
@@ -840,6 +1228,96 @@ impl L2NotifierApp {
                         "Сначала выделите область мышью."
                     };
                     if let Some(ed) = &mut self.region_editor {
+                        ed.error = Some(msg.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Карточка редактора области чата: зеркало `region_editor_card`, но
+    /// применение пишет `ChatRegion` через `config::save_chat_region`.
+    fn chat_region_editor_card(&mut self, ui: &mut egui::Ui) {
+        let mut cancel = false;
+        let mut do_apply = false;
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("ВЫБОР ОБЛАСТИ ЧАТА")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Протяните прямоугольник вокруг области чата, где появляется сообщение об убийце.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                )
+                .wrap(),
+            );
+            ui.add_space(5.0);
+            if let Some(ed) = &mut self.chat_region_editor {
+                region_editor_canvas(ui, ed);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Отмена").size(12.5).color(MUTED))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    cancel = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let apply_resp = ui.add_sized(
+                        [132.0, 30.0],
+                        egui::Button::new(
+                            RichText::new("Применить")
+                                .size(13.0)
+                                .color(Color32::from_rgb(232, 250, 240)),
+                        )
+                        .fill(Color32::from_rgb(30, 102, 74))
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(72, 184, 132))),
+                    );
+                    if apply_resp.clicked() {
+                        do_apply = true;
+                    }
+                });
+            });
+        });
+        if cancel {
+            self.chat_region_editor = None;
+        } else if do_apply {
+            let candidate = self
+                .chat_region_editor
+                .as_ref()
+                .and_then(editor_candidate);
+            match candidate {
+                Some((region, rect)) => {
+                    let thumb = self
+                        .chat_region_editor
+                        .as_ref()
+                        .and_then(|ed| crop_thumb(&ed.src, rect));
+                    self.apply_chat_region(region, thumb, ui.ctx());
+                }
+                None => {
+                    let has_drag = self
+                        .chat_region_editor
+                        .as_ref()
+                        .map(|ed| ed.start.is_some())
+                        .unwrap_or(false);
+                    let msg = if has_drag {
+                        "Минимальный размер области — 20×20 px."
+                    } else {
+                        "Сначала выделите область мышью."
+                    };
+                    if let Some(ed) = &mut self.chat_region_editor {
                         ed.error = Some(msg.to_string());
                     }
                 }
@@ -1510,32 +1988,14 @@ impl eframe::App for L2NotifierApp {
             self.start_hidden_pending = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        self.drain_events();
+        self.drain_events(ctx);
         self.sync_config();
 
-        // Асинхронный захват окна для редактора области: забираем результат,
-        // когда фоновый поток его прислал; пока кадров нет — просим перерисовку.
-        if let Some(rx) = self.region_capture_rx.take() {
-            match rx.try_recv() {
-                Ok(Ok((img, title))) => {
-                    self.open_region_editor_with_image(ctx, img, title);
-                }
-                Ok(Err(err)) => {
-                    self.region_feedback = Some(SaveOutcome { ok: false, text: err });
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    // Кадр ещё не готов: вернём приёмник и запросим перерисовку.
-                    self.region_capture_rx = Some(rx);
-                    ctx.request_repaint();
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.region_feedback = Some(SaveOutcome {
-                        ok: false,
-                        text: "Не удалось получить снимок окна.".to_string(),
-                    });
-                }
-            }
-        }
+        // Асинхронный захват окна для редакторов области (HP и чат): забираем
+        // результат, когда фоновый поток его прислал; пока кадров нет —
+        // просим перерисовку.
+        self.poll_region_capture(ctx, false);
+        self.poll_region_capture(ctx, true);
 
         if let Some(tray) = &self.tray {
             tray.set_info(tray::presentation(&self.token, &self.chat_id, &self.status));
@@ -1589,6 +2049,8 @@ impl eframe::App for L2NotifierApp {
                         self.hp_card(ui);
                         ui.add_space(5.0);
                         self.region_card(ui);
+                        ui.add_space(5.0);
+                        self.ocr_card(ui);
                         ui.add_space(5.0);
                         self.settings_card(ui);
                         ui.add_space(5.0);
@@ -1806,14 +2268,32 @@ fn crop_thumb(src: &win::CapturedImage, rect: (i32, i32, i32, i32)) -> Option<Re
     Some(RegionThumb { bgra: out, w: tw, h: th })
 }
 
-/// Создаёт текстуру миниатюры области (BGRA → Color32).
-fn load_thumb_texture(ctx: &egui::Context, t: &RegionThumb) -> egui::TextureHandle {
+/// Создаёт текстуру миниатюры области (BGRA → Color32) под указанным id
+/// (id у миниатюр HP-области и области чата разные, иначе текстуры затирали
+/// бы друг друга).
+fn load_thumb_texture(ctx: &egui::Context, id: &str, t: &RegionThumb) -> egui::TextureHandle {
     let mut pixels: Vec<Color32> = Vec::with_capacity(t.w * t.h);
     for px in t.bgra.chunks_exact(4) {
         pixels.push(Color32::from_rgba_unmultiplied(px[2], px[1], px[0], 255));
     }
     let color = egui::ColorImage::new([t.w, t.h], pixels);
-    ctx.load_texture("region_thumb", color, egui::TextureOptions::LINEAR)
+    ctx.load_texture(id.to_string(), color, egui::TextureOptions::LINEAR)
+}
+
+/// Текстура мини-превью из «Тест OCR»: кадр области чата (BGRA) → Color32,
+/// id отдельный от миниатюр редакторов.
+fn load_ocr_preview_texture(
+    ctx: &egui::Context,
+    bgra: &[u8],
+    w: usize,
+    h: usize,
+) -> egui::TextureHandle {
+    let mut pixels: Vec<Color32> = Vec::with_capacity(w * h);
+    for px in bgra.chunks_exact(4) {
+        pixels.push(Color32::from_rgba_unmultiplied(px[2], px[1], px[0], 255));
+    }
+    let color = egui::ColorImage::new([w, h], pixels);
+    ctx.load_texture("ocr_preview", color, egui::TextureOptions::LINEAR)
 }
 
 /// Переводит точку выделения из координат превью в пиксели клиентской области окна L2.
@@ -1824,6 +2304,76 @@ fn to_client(ed: &RegionEditor, p: egui::Vec2) -> (i32, i32) {
         cx.clamp(0, ed.cw as i32),
         cy.clamp(0, ed.ch as i32),
     )
+}
+
+/// Холст редактора области: скриншот окна + выделение прямоугольника.
+/// Общий для редактора HP-области и редактора области чата.
+fn region_editor_canvas(ui: &mut egui::Ui, ed: &mut RegionEditor) {
+    let img_size = egui::vec2(ed.cw as f32 * ed.scale, ed.ch as f32 * ed.scale);
+    let (rect, resp) = ui.allocate_exact_size(img_size, egui::Sense::drag());
+    ui.put(
+        rect,
+        egui::Image::from_texture(&ed.tex).fit_to_exact_size(img_size),
+    );
+    if let Some(ptr) = resp.interact_pointer_pos() {
+        let local = (ptr - rect.min).clamp(egui::vec2(0.0, 0.0), img_size);
+        if resp.drag_started() {
+            ed.start = Some(local);
+            ed.cur = Some(local);
+            ed.error = None;
+        } else if resp.dragged() {
+            ed.cur = Some(local);
+        }
+    }
+    if let (Some(s), Some(c)) = (ed.start, ed.cur) {
+        let painter = ui.painter_at(rect);
+        let sel = egui::Rect::from_two_pos(rect.min + s, rect.min + c);
+        painter.rect_filled(
+            sel,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(90, 190, 255, 46),
+        );
+        painter.rect_stroke(
+            sel,
+            CornerRadius::same(2),
+            Stroke::new(1.5, Color32::from_rgb(96, 196, 255)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(e) = &ed.error {
+        ui.add_space(3.0);
+        ui.label(RichText::new(e).size(11.0).color(RED));
+    }
+}
+
+/// Кандидат на применение из выделения: доли клиентской области через
+/// `ScanRegion::from_px` + пиксели для миниатюры. `None`, если выделения нет
+/// или оно меньше минимума 20×20 px (общий для обоих редакторов).
+fn editor_candidate(ed: &RegionEditor) -> Option<(ScanRegion, (i32, i32, i32, i32))> {
+    let (s, c) = (ed.start?, ed.cur?);
+    let (x0, y0) = to_client(ed, s);
+    let (x1, y1) = to_client(ed, c);
+    let rx = x0.min(x1);
+    let ry = y0.min(y1);
+    let rw = (x0.max(x1) - rx).max(0);
+    let rh = (y0.max(y1) - ry).max(0);
+    // Минимальный размер области — 20×20 px: меньшее не сохраняем.
+    if rw < 20 || rh < 20 {
+        None
+    } else {
+        Some((
+            ScanRegion::from_px(
+                ed.cw as i32,
+                ed.ch as i32,
+                rx,
+                ry,
+                rw,
+                rh,
+                &ed.window_title,
+            ),
+            (rx, ry, rw, rh),
+        ))
+    }
 }
 
 fn card_frame() -> egui::Frame {

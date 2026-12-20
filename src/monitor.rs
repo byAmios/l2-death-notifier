@@ -166,6 +166,9 @@ pub enum UiEvent {
     /// Тестовый дисконнект запущен: имитация нарисована на копии кадра,
     /// детектор распознал её сам, запрос поставлен в очередь Telegram.
     TestDisconnectFired(TestDeathNotice),
+    /// Результат кнопки «Тест OCR»: распознанный текст + опциональный кроп
+    /// области чата (BGRA-байты, ширина, высота) для мини-превью в интерфейсе.
+    TestOcrResult(String, Option<(Vec<u8>, usize, usize)>),
 }
 
 /// Детали запущенной тестовой «смерти» — для статуса «последний тест» в UI.
@@ -226,6 +229,13 @@ pub struct MonitorConfig {
     /// перед отправкой любой тревоги (смерть/дисконнект) проверяется, сколько
     /// времени прошло с последней отправки.
     pub min_alert_interval_sec: u32,
+    /// Определение убийцы по области чата (OCR): при false путь OCR не
+    /// выполняется вовсе (ни захвата, ни процесса PowerShell), текст тревоги
+    /// о смерти не меняется.
+    pub enable_killer_ocr: bool,
+    /// Область чата для OCR убийцы: доли клиентской области окна L2
+    /// (None — область не выбрана, OCR не вызывается).
+    pub chat_region: Option<ScanRegion>,
 }
 
 impl Default for MonitorConfig {
@@ -237,6 +247,8 @@ impl Default for MonitorConfig {
             hp_region: None,
             enable_disconnect_detection: true,
             min_alert_interval_sec: 300,
+            enable_killer_ocr: false,
+            chat_region: None,
         }
     }
 }
@@ -318,6 +330,21 @@ fn resolve_disconnect_rect(client_w: i32, client_h: i32) -> Result<(i32, i32, i3
         ));
     }
     Ok((x0, y0, cw, ch))
+}
+
+/// Разрешает область чата для OCR в пиксели клиентской области окна L2:
+/// доли `region` → пиксели текущего размера клиента, срезка по границам окна.
+/// `None`, если область меньше 8×8 px — на таком кадре OCR бессмысленен.
+fn resolve_chat_rect(w: &L2Window, region: &ScanRegion) -> Option<(i32, i32, i32, i32)> {
+    let (x, y, pw, ph) = region.to_px(w.client_w, w.client_h);
+    let x = x.clamp(0, w.client_w.saturating_sub(1));
+    let y = y.clamp(0, w.client_h.saturating_sub(1));
+    let cw = pw.clamp(1, (w.client_w - x).max(1));
+    let ch = ph.clamp(1, (w.client_h - y).max(1));
+    if cw < 8 || ch < 8 {
+        return None;
+    }
+    Some((x, y, cw, ch))
 }
 
 /// Снимает область HUD окна L2 и ищет в ней полоски. Только чтение экрана.
@@ -597,8 +624,10 @@ fn suppress_alert(
 
 /// Подпись тревоги смерти: когда в том же скане видно окно «Переподключение»,
 /// смерть и дисконнект объединяются в ОДНО сообщение (а не два подряд).
-fn merged_death_text(hp: f32, pid: u32, disc_seen: bool) -> String {
-    let mut text = telegram::msg_live_alert(hp, pid);
+/// `killer` — имя убийцы из OCR чата (None — строка «Убийца» не добавляется,
+/// сообщение остаётся прежним).
+fn merged_death_text(hp: f32, pid: u32, disc_seen: bool, killer: Option<&str>) -> String {
+    let mut text = telegram::msg_live_alert(hp, pid, killer);
     if disc_seen {
         text.push_str("\nТакже обнаружено окно «Переподключение» — связь с сервером потеряна.");
     }
@@ -655,6 +684,16 @@ fn reject_test_discord(ui_tx: &mpsc::Sender<UiEvent>, text: &str) {
     let _ = ui_tx.send(UiEvent::TestDisconnectRejected(text.to_string()));
 }
 
+/// Сообщает интерфейсу результат кнопки «Тест OCR»: распознанный текст или
+/// причину отклонения + опциональный кроп области чата для мини-превью.
+fn send_test_ocr(
+    ui_tx: &mpsc::Sender<UiEvent>,
+    text: String,
+    preview: Option<(Vec<u8>, usize, usize)>,
+) {
+    let _ = ui_tx.send(UiEvent::TestOcrResult(text, preview));
+}
+
 struct MonitorEngine {
     states: HashMap<usize, ClientState>,
     /// Кулдаун тестовой «смерти»: отдельное состояние, не смешивается с окнами.
@@ -679,6 +718,9 @@ struct MonitorEngine {
     test_rx: mpsc::Receiver<TestDeathEvent>,
     /// Канал тестовых событий дисконнекта из интерфейса (кнопка «Тест дисконнекта»).
     test_disc_rx: mpsc::Receiver<TestDisconnectEvent>,
+    /// Канал кнопки «Тест OCR» из интерфейса: сигнал без данных — кулдауна
+    /// у этого теста нет, монитор просто снимает область чата и распознаёт её.
+    test_ocr_rx: mpsc::Receiver<()>,
     /// Чёрный кадр (exclusive fullscreen): предупреждение отправлено при
     /// ПОЯВЛении состояния и снято при возврате к обычному кадру — не спамим.
     black_frame_warned: bool,
@@ -700,6 +742,7 @@ pub fn spawn_monitor(
     stop: Arc<AtomicBool>,
     test_rx: mpsc::Receiver<TestDeathEvent>,
     test_disc_rx: mpsc::Receiver<TestDisconnectEvent>,
+    test_ocr_rx: mpsc::Receiver<()>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("l2-monitor".into())
@@ -719,6 +762,7 @@ pub fn spawn_monitor(
                 ctx,
                 test_rx,
                 test_disc_rx,
+                test_ocr_rx,
                 black_frame_warned: false,
                 last_alert_time: None,
                 alert_suppressed_note: None,
@@ -729,6 +773,7 @@ pub fn spawn_monitor(
                 engine.handle_acks(now);
                 engine.poll_test_event(now);
                 engine.poll_test_disc_event(now);
+                engine.poll_test_ocr();
                 if now >= next_tick {
                     engine.scan_once(now);
                     next_tick = Instant::now() + SCAN_INTERVAL;
@@ -906,6 +951,81 @@ impl MonitorEngine {
         while let Ok(event) = self.test_disc_rx.try_recv() {
             self.run_test_disconnect(event, now, false);
         }
+    }
+
+    /// Забирает сигналы кнопки «Тест OCR» из интерфейса. Кулдауна у теста
+    /// нет: каждый сигнал — один захват области чата и один прогон OCR.
+    fn poll_test_ocr(&mut self) {
+        while self.test_ocr_rx.try_recv().is_ok() {
+            self.run_test_ocr();
+        }
+    }
+
+    /// «Тест OCR»: снимает выбранную область чата первого окна L2 и
+    /// распознаёт её текстом (без отправки в Telegram). Порядок проверок —
+    /// как у остальных тестов: сначала причина «OCR выключен», затем
+    /// «область не выбрана», затем поиск окна и захват.
+    fn run_test_ocr(&mut self) {
+        let cfg = self
+            .shared
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        if !cfg.enable_killer_ocr {
+            send_test_ocr(&self.ui_tx, "OCR отключён переключателем".to_string(), None);
+            self.ctx.request_repaint();
+            return;
+        }
+        let Some(region) = cfg.chat_region.clone() else {
+            send_test_ocr(&self.ui_tx, "Область чата не выбрана".to_string(), None);
+            self.ctx.request_repaint();
+            return;
+        };
+        let windows = win::find_l2_windows();
+        let Some(w) = windows.first() else {
+            send_test_ocr(
+                &self.ui_tx,
+                "Окно Lineage II не найдено — запустите игру и попробуйте снова.".to_string(),
+                None,
+            );
+            self.ctx.request_repaint();
+            return;
+        };
+        let Some((cx, cy, cw, ch)) = resolve_chat_rect(&w, &region) else {
+            send_test_ocr(
+                &self.ui_tx,
+                "Область чата слишком мала (<8×8 px) — увеличьте область.".to_string(),
+                None,
+            );
+            self.ctx.request_repaint();
+            return;
+        };
+        let Some(img) = win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch)
+        else {
+            send_test_ocr(
+                &self.ui_tx,
+                "Не удалось снять область чата (окно вне экрана или GDI недоступен).".to_string(),
+                None,
+            );
+            self.ctx.request_repaint();
+            return;
+        };
+        match crate::ocr::recognize_text(&img.bgra, img.width, img.height) {
+            Ok(text) => {
+                eprintln!(
+                    "[OCR] Тест: распознано {} символов, область {}×{} px",
+                    text.chars().count(),
+                    cw,
+                    ch
+                );
+                send_test_ocr(&self.ui_tx, text, Some((img.bgra, img.width, img.height)));
+            }
+            Err(e) => {
+                eprintln!("[OCR] Тест: ошибка распознавания: {e}");
+                send_test_ocr(&self.ui_tx, format!("Ошибка OCR: {e}"), None);
+            }
+        }
+        self.ctx.request_repaint();
     }
 
     /// Тестовая «смерть» через боевой конвейер: реальный скриншот области
@@ -1551,7 +1671,55 @@ impl MonitorEngine {
                         "смерть",
                     );
                 } else {
-                    let text = merged_death_text(hp, w.pid, disc_seen_any);
+                    // Определение убийцы (OCR): ТОЛЬКО здесь, в цепочке
+                    // подтверждённой смерти (защёлка death_latched гарантирует
+                    // один прогон на событие) — на обычных сканах OCR не
+                    // вызывается. При enable_killer_ocr=false блок не
+                    // выполняется вовсе: ни захвата, ни процесса PowerShell,
+                    // текст тревоги остаётся прежним.
+                    let killer: Option<String> = if cfg.enable_killer_ocr {
+                        match cfg.chat_region.as_ref() {
+                            Some(region) => match resolve_chat_rect(w, region) {
+                                Some((cx, cy, cw, ch)) => {
+                                    match win::capture_screen_region(
+                                        w.origin_x + cx,
+                                        w.origin_y + cy,
+                                        cw,
+                                        ch,
+                                    ) {
+                                        Some(img) => {
+                                            let (name, reason) = crate::ocr::detect_killer(
+                                                true,
+                                                &img.bgra,
+                                                img.width,
+                                                img.height,
+                                            );
+                                            if name.is_none() {
+                                                let why = reason.unwrap_or_else(|| "причина неизвестна".into());
+                                                eprintln!("[OCR] убийца не определён ({why}) — уведомление отправлено без строки «Убийца»");
+                                            }
+                                            name
+                                        }
+                                        None => {
+                                            eprintln!("[OCR] захват области чата не удался — уведомление отправлено без убийцы");
+                                            None
+                                        }
+                                    }
+                                }
+                                None => {
+                                    eprintln!("[OCR] область чата меньше 8×8 px — уведомление отправлено без убийцы");
+                                    None
+                                }
+                            },
+                            None => {
+                                eprintln!("[OCR] область чата не выбрана — уведомление отправлено без убийцы");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let text = merged_death_text(hp, w.pid, disc_seen_any, killer.as_deref());
                     // Полный кадр клиента — только в память, для отправки фото в Telegram.
                     let photo = win::capture_screen_region(
                         w.origin_x,
@@ -1843,16 +2011,33 @@ mod tests {
 
     #[test]
     fn death_and_disconnect_same_scan_produce_one_message() {
-        let merged = merged_death_text(0.0, 6088, true);
+        let merged = merged_death_text(0.0, 6088, true, None);
         assert!(merged.contains("погиб"), "смерть должна быть в подписи");
         assert!(
             merged.contains("Переподключение"),
             "окно дисконнекта объединяется в ту же подпись"
         );
-        let plain = merged_death_text(0.0, 6088, false);
+        let plain = merged_death_text(0.0, 6088, false, None);
         assert!(
             !plain.contains("Переподключение"),
             "без окна дисконнекта подпись остаётся обычной"
         );
+    }
+
+    #[test]
+    fn killer_line_inserted_between_hp_and_pid() {
+        let with_killer = merged_death_text(0.0, 6088, false, Some("Барон Сир"));
+        assert!(
+            with_killer.contains("HP: 0%\nУбийца: Барон Сир\nКлиент L2 PID 6088"),
+            "строка «Убийца» стоит сразу после HP и до строки PID"
+        );
+        let without = merged_death_text(0.0, 6088, false, None);
+        assert!(
+            !without.contains("Убийца"),
+            "без имени убийцы сообщение остаётся прежним"
+        );
+        // Ветка «HP ниже 15%» (не смерть): тот же порядок строк.
+        let low_hp = merged_death_text(10.0, 6088, false, Some("Ghost Archer"));
+        assert!(low_hp.contains("HP: 10.0% (порог 15%)\nУбийца: Ghost Archer\nКлиент L2"));
     }
 }
