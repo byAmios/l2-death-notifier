@@ -786,6 +786,8 @@ impl ClientState {
             self.killer_ocr_started = false;
             self.killer_ocr_pending = None;
             self.killer_ocr_started_at = None;
+            self.killer_ocr_retry_at = None;
+            self.killer_ocr_attempts = 0;
             self.disconnect_seen_streak = 0;
         }
         self.last_pid = pid;
@@ -3591,6 +3593,27 @@ mod tests {
         st.death_latched = true;
         st.note_pid(222);
         assert!(st.death_latched, "тот же PID защёлку держит");
+    }
+
+    #[test]
+    fn pid_change_resets_killer_ocr_retry_state_for_new_client() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.last_pid = 100;
+        st.killer_ocr_started = true;
+        st.killer_ocr_pending = Some(KillerOcrPending { request_id: 7, pid: 100 });
+        st.killer_ocr_started_at = Some(now);
+        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        st.killer_ocr_attempts = KILLER_OCR_MAX_ATTEMPTS;
+
+        st.note_pid(200);
+
+        assert!(!st.killer_ocr_started);
+        assert!(st.killer_ocr_pending.is_none());
+        assert!(st.killer_ocr_started_at.is_none());
+        assert!(st.killer_ocr_retry_at.is_none());
+        assert_eq!(st.killer_ocr_attempts, 0);
+        assert!(killer_ocr_attempt_due(&st, now));
     }
 
     #[test]
