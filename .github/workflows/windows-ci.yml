@@ -28,8 +28,8 @@ jobs:
       - name: Cargo check
         run: cargo check --locked
 
-      - name: Cargo tests
-        run: cargo test --locked
+      - name: Cargo tests (sequential, WinRT OCR is resource-intensive)
+        run: cargo test --locked -- --test-threads=1
 
       - name: Clippy
         run: cargo clippy --locked --all-targets
