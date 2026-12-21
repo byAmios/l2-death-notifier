@@ -992,6 +992,16 @@ fn fire_alert(
     sent
 }
 
+/// Переносит автономное уведомление о дисконнекте в реально отправляемую
+/// тревогу смерти. Вызывается только в момент формирования LiveAlert, когда
+/// смерть уже прошла проверку «Воскрешение» (или включён fail-open).
+fn prepare_disconnect_for_live_alert(st: &mut ClientState, disc_seen_any: bool) -> bool {
+    if disc_seen_any {
+        st.consume_disconnect_into_death();
+    }
+    disc_seen_any || st.disconnect_merge_pending
+}
+
 fn fire_death_alert(
     tg_tx: &mpsc::SyncSender<TelegramRequest>,
     ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
@@ -1006,7 +1016,8 @@ fn fire_death_alert(
     chat_id: String,
     now: Instant,
 ) -> bool {
-    let text = merged_death_text(hp, w.pid, disc_seen_any || st.disconnect_merge_pending, None);
+    let include_disconnect = prepare_disconnect_for_live_alert(st, disc_seen_any);
+    let text = merged_death_text(hp, w.pid, include_disconnect, None);
     let photo =
         win::capture_screen_region(w.origin_x, w.origin_y, w.client_w, w.client_h).map(|img| {
             Arc::new(RawFrame {
@@ -2958,11 +2969,12 @@ impl MonitorEngine {
                                     .into(),
                             );
                         } else if death_due {
-                            // Смерть и дисконнект в одном скане: отправляется
-                            // ОДНО объединённое сообщение из тревоги смерти
-                            // (с пометкой о окне переподключения), дисконнект
-                            // не дублируется.
-                            st.consume_disconnect_into_death();
+                            // Не отправляем отдельный дисконнект, пока смерть
+                            // проверяется. Самостоятельный взвод пока сохраняем:
+                            // если OCR отклонит ложную смерть, дисконнект ещё
+                            // сможет отправиться отдельно. Объединение и
+                            // потребление взвода происходят только когда
+                            // LiveAlert действительно сформирован.
                             suppress_alert(
                                 &mut self.alert_suppressed_note,
                                 st.last_alert_at,
@@ -3830,6 +3842,38 @@ mod tests {
             !death_due_now(&states, hwnd_b),
             "окно B не должно объединяться"
         );
+    }
+
+    #[test]
+    fn disconnect_is_consumed_only_when_live_alert_is_prepared() {
+        let mut st = ClientState::new();
+        st.disconnect_armed = true;
+        st.disconnect_seen_streak = CONFIRM_SCANS;
+
+        // Пока смерть только проверяется OCR, отдельное состояние не теряется.
+        assert!(!st.disconnect_merge_pending);
+        assert!(st.disconnect_armed);
+
+        // Как только подтверждённая смерть формирует LiveAlert, событие
+        // объединяется, а самостоятельная отправка отключается.
+        assert!(prepare_disconnect_for_live_alert(&mut st, true));
+        assert!(st.disconnect_merge_pending);
+        assert!(!st.disconnect_armed);
+
+        // Если очередь не приняла запрос, повтор LiveAlert всё ещё несёт
+        // маркер даже когда окно дисконнекта уже исчезло.
+        assert!(prepare_disconnect_for_live_alert(&mut st, false));
+    }
+
+    #[test]
+    fn false_death_without_disconnect_merge_keeps_standalone_trigger_armed() {
+        let mut st = ClientState::new();
+        st.disconnect_armed = true;
+
+        // Обычная проверка OCR/ожидание смерти не формирует LiveAlert.
+        assert!(!prepare_disconnect_for_live_alert(&mut st, false));
+        assert!(st.disconnect_armed);
+        assert!(!st.disconnect_merge_pending);
     }
 
     #[test]
