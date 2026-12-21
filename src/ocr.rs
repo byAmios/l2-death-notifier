@@ -3042,8 +3042,14 @@ mod tests {
             .expect("запустить тестовый процесс");
         let pid = child.id();
 
-        let error = require_job_object(child, pid, Err("simulated assignment failure".into()))
-            .expect_err("без Job Object OCR запуск должен отменяться");
+        let error = match require_job_object(
+            child,
+            pid,
+            Err("simulated assignment failure".into()),
+        ) {
+            Err(error) => error,
+            Ok((_child, _job)) => panic!("без Job Object OCR запуск должен отменяться"),
+        };
         assert_eq!(error.1, pid);
         assert!(error.0.contains("Job Object"));
         assert!(
