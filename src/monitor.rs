@@ -812,6 +812,7 @@ impl ClientState {
             self.resurrection_fail_open = false;
             self.resurrection_check_at = None;
             self.reset_resurrection_in_flight();
+            self.resurrection_disc_seen = false;
 
             self.killer_ocr_started = false;
             self.killer_ocr_pending = None;
@@ -3526,6 +3527,48 @@ mod tests {
             st.death_latched,
             "пропадание HUD, взвод и дисконнект не снимают защёлку смерти"
         );
+    }
+
+    #[test]
+    fn fire_alert_records_id_used_to_correlate_ack() {
+        let (tx, rx) = mpsc::channel();
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        assert!(fire_alert(
+            &tx,
+            &mut st,
+            TgKind::LiveAlert,
+            123,
+            "token".into(),
+            "chat".into(),
+            "alert".into(),
+            None,
+            now,
+        ));
+        let request = rx.try_recv().expect("alert entered queue");
+        assert_eq!(st.alert_request_id, Some(request.id));
+        assert!(ack_matches_request(st.alert_request_id, request.id));
+    }
+
+    #[test]
+    fn fire_disconnect_records_id_used_to_correlate_ack() {
+        let (tx, rx) = mpsc::channel();
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        assert!(fire_disconnect(
+            &tx,
+            &mut st,
+            TgKind::Disconnect,
+            123,
+            "token".into(),
+            "chat".into(),
+            "disconnect".into(),
+            None,
+            now,
+        ));
+        let request = rx.try_recv().expect("disconnect entered queue");
+        assert_eq!(st.disconnect_request_id, Some(request.id));
+        assert!(ack_matches_request(st.disconnect_request_id, request.id));
     }
 
     #[test]
