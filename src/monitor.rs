@@ -450,11 +450,27 @@ fn resolve_scan_rect(
             (x, y, cw, ch)
         }
         (None, Some(r)) => {
-            let x = r.x.clamp(0, w.client_w.saturating_sub(1));
-            let y = r.y.clamp(0, w.client_h.saturating_sub(1));
-            let cw = r.w.clamp(1, (w.client_w - x).max(1));
-            let ch = r.h.clamp(1, (w.client_h - y).max(1));
-            (x, y, cw, ch)
+            let client_w = w.client_w.max(1);
+            let client_h = w.client_h.max(1);
+            let x0 = r.x.clamp(0, client_w);
+            let y0 = r.y.clamp(0, client_h);
+            let x1 = r.x.saturating_add(r.w).clamp(0, client_w);
+            let y1 = r.y.saturating_add(r.h).clamp(0, client_h);
+            if x1 > x0 && y1 > y0 {
+                // Устаревший HpRegion задавался абсолютными пикселями.
+                // Сохраняем только его пересечение с реальной областью клиента.
+                (x0, y0, x1 - x0, y1 - y0)
+            } else {
+                // Полностью внешняя/повреждённая область не должна создать
+                // кроп вне окна: возвращаем стандартную область автопоиска.
+                let cw = (client_w * CAPTURE_W_PERCENT / 100)
+                    .max(120)
+                    .min(client_w);
+                let ch = (client_h * CAPTURE_H_PERCENT / 100)
+                    .max(60)
+                    .min(client_h);
+                (0, 0, cw, ch)
+            }
         }
         (None, None) => {
             let cw = (w.client_w * CAPTURE_W_PERCENT / 100)
@@ -3524,6 +3540,55 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn legacy_scan_rect_clips_negative_origin_to_actual_intersection() {
+        let w = L2Window {
+            hwnd: 1,
+            pid: 1,
+            title: "Lineage II".to_string(),
+            origin_x: 0,
+            origin_y: 0,
+            client_w: 640,
+            client_h: 480,
+        };
+        let legacy = HudRegion {
+            x: -10,
+            y: -5,
+            w: 100,
+            h: 50,
+        };
+        assert_eq!(
+            resolve_scan_rect(&w, None, Some(legacy)),
+            (0, 0, 90, 45)
+        );
+    }
+
+    #[test]
+    fn legacy_scan_rect_fully_outside_client_falls_back_to_auto_region() {
+        let w = L2Window {
+            hwnd: 1,
+            pid: 1,
+            title: "Lineage II".to_string(),
+            origin_x: 0,
+            origin_y: 0,
+            client_w: 640,
+            client_h: 480,
+        };
+        let legacy = HudRegion {
+            x: 900,
+            y: 700,
+            w: 100,
+            h: 100,
+        };
+        let fallback = (
+            0,
+            0,
+            (640 * CAPTURE_W_PERCENT / 100).max(120).min(640),
+            (480 * CAPTURE_H_PERCENT / 100).max(60).min(480),
+        );
+        assert_eq!(resolve_scan_rect(&w, None, Some(legacy)), fallback);
     }
 
     #[test]
