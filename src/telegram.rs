@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use image::codecs::jpeg::JpegEncoder;
 use serde_json::{json, Value};
@@ -57,6 +57,13 @@ pub struct TelegramRequest {
     pub notify_monitor: bool,
     pub client_key: Option<usize>,
     pub photo: Option<Arc<RawFrame>>,
+    /// Не отправлять устаревшие ручные тесты, которые слишком долго ждали
+    /// в общей очереди Telegram. Для обычных тревог срок не задаётся.
+    pub expires_at: Option<Instant>,
+}
+
+fn request_is_expired(expires_at: Option<Instant>, now: Instant) -> bool {
+    expires_at.is_some_and(|deadline| now >= deadline)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +139,15 @@ pub fn spawn_telegram_worker(
             };
 
             while let Ok(req) = rx.recv() {
-                let outcome = send_request(&client, &req);
+                // Проверяем срок не при постановке в очередь, а перед реальной
+                // отправкой: предыдущие запросы могли задержаться из-за сети.
+                let outcome = if request_is_expired(req.expires_at, Instant::now()) {
+                    Err(TgError::Rejected(
+                        "Срок тестового уведомления истёк до отправки (2 мин)".into(),
+                    ))
+                } else {
+                    send_request(&client, &req)
+                };
                 let (ok, error, retry_after) = match outcome {
                     Ok(()) => (true, None, None),
                     Err(error) => {
@@ -506,7 +521,19 @@ mod tests {
             notify_monitor: false,
             client_key: None,
             photo: None,
+            expires_at: None,
         }
+    }
+
+    #[test]
+    fn request_expiry_is_checked_at_the_deadline() {
+        let created = Instant::now();
+        let deadline = created + Duration::from_secs(120);
+        assert!(!request_is_expired(None, deadline + Duration::from_secs(1)));
+        assert!(!request_is_expired(Some(deadline), created));
+        assert!(!request_is_expired(Some(deadline), deadline - Duration::from_nanos(1)));
+        assert!(request_is_expired(Some(deadline), deadline));
+        assert!(request_is_expired(Some(deadline), deadline + Duration::from_secs(1)));
     }
 
     #[test]
