@@ -3045,7 +3045,7 @@ impl MonitorEngine {
                                 cfg.min_alert_interval_sec,
                                 "дисконнект",
                             );
-                        } else if let Some(img) = img {
+                        } else {
                             let text = telegram::msg_disconnect(&telegram::DisconnectInfo {
                                 window: format!(
                                     "Окно: {}×{} px, PID {}",
