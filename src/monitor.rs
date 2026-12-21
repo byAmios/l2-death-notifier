@@ -578,6 +578,15 @@ fn make_simulated_disconnect_frame(real_crop: &RawFrame) -> Result<RawFrame, Str
 }
 
 /// Состояние тревоги для одного клиента L2 (по HWND).
+///
+/// SAFETY: доступ только из потока мониторинга. `MonitorEngine.states`
+/// (`HashMap<usize, ClientState>`) создаётся внутри потока "l2-monitor" и
+/// мутабельный доступ имеют только его методы одного цикла: `scan_once`,
+/// `poll_ocr_responses`, `handle_acks` и опрос тестовых событий. OCR-воркер
+/// (`resurrection_ocr_worker`) `ClientState` не видит — он работает только
+/// через каналы `OcrRequest`/`OcrResponse`, а ответы сливаются этим же
+/// потоком мониторинга. Полей `Cell`/`RefCell` нет, `unsafe`-код к этим
+/// полям не обращается.
 struct ClientState {
     low_streak: u32,
     high_streak: u32,
