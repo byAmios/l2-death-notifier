@@ -83,7 +83,7 @@ fn retry_delay(retry_after: Option<u64>, attempts: u32) -> Duration {
         // Retry-After задаётся Telegram в секундах. Не сокращаем его:
         // повтор раньше указанного времени снова получит 429.
         Some(seconds) => Duration::from_secs(seconds.max(1)),
-        None => Duration::from_secs(u64::from((3 * attempts).min(15))),
+        None => Duration::from_secs(u64::from(attempts).saturating_mul(3).min(15)),
     }
 }
 
@@ -3350,6 +3350,7 @@ mod tests {
         assert_eq!(retry_delay(Some(0), 1), Duration::from_secs(1));
         assert_eq!(retry_delay(None, 2), Duration::from_secs(6));
         assert_eq!(retry_delay(None, 10), Duration::from_secs(15));
+        assert_eq!(retry_delay(None, u32::MAX), Duration::from_secs(15));
         // Даже большой Retry-After соблюдается без прежнего усечения до пяти минут.
         assert_eq!(retry_delay(Some(3600), 1), Duration::from_secs(3600));
         assert_eq!(retry_delay(Some(300), 1), Duration::from_secs(300));
