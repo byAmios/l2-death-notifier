@@ -42,6 +42,17 @@ const RESURRECTION_TIMEOUT: Duration = Duration::from_secs(15);
 /// 20 секунд покрывают худший легитимный случай (legacy-fallback: 2 прохода
 /// × `OCR_TIMEOUT`=6 c + предобработка); in-process WinRT обычно <2 c.
 const OCR_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Предел одновременно живых потоков OCR-запросов (обрабатывается + зависло).
+/// Зависший поток нельзя вернуть: WinRT `join()` — блокирующее ожидание на
+/// стороне ОС, дескриптор операции лежит внутри этого потока (не `Send`),
+/// внешний `Cancel` ненадёжен. Пул ограничивает неограниченное накопление
+/// ресурсов (потоки, захваченные кадры, контексты WinRT/COM): когда пул
+/// заполнен зависшими запросами, новые отклоняются сразу с ошибкой, без
+/// спавна потока — монитор воспринимает это как обычный сбой OCR (fail-open
+/// воскрешения, ошибка статуса у killer/test). Обычная одновременность — 2–3
+/// запроса (воскрешение + убийца + тест), 4 даёт запас.
+const OCR_POOL_LIMIT: usize = 4;
 /// Безопасный порог HP для снятия защёлки тревоги смерти: защёлка снимается,
 /// только пока HP стабильно держится выше этого порога несколько сканов подряд.
 const HP_SAFE_PERCENT: f32 = 30.0;
@@ -1200,17 +1211,40 @@ fn process_ocr_request(request: OcrRequest) -> OcrResponse {
 
 /// Цикл OCR-воркера: каждый запрос обрабатывается в отдельном потоке, ожидание
 /// — не дольше `timeout`. Если запрос завис (WinRT `join()` может не вернуться
-/// никогда), его поток бросается — утекает вместе с кадром, но воркер
-/// продолжает обслуживать следующие запросы (Resurrection / Killer / Test OCR):
-/// одно зависшее распознавание больше не блокирует все уведомления.
+/// никогда), его поток бросается, но воркер продолжает обслуживать следующие
+/// запросы (Resurrection / Killer / Test OCR): одно зависшее распознавание
+/// больше не блокирует все уведомления. Бросенные потоки вернуть нельзя,
+/// поэтому их число ограничено пулом (`OCR_POOL_LIMIT`): когда пул заполнен
+/// зависшими запросами, новые отклоняются сразу с ошибкой, без спавна потока
+/// — ресурсы (потоки, кадры, контексты WinRT/COM) не накапливаются без
+/// ограничения.
 fn ocr_worker_loop(
     request_rx: mpsc::Receiver<OcrRequest>,
     response_tx: mpsc::Sender<OcrResponse>,
     timeout: Duration,
     process: impl Fn(OcrRequest) -> OcrResponse + Clone + Send + 'static,
 ) {
+    // Число живых потоков-запросов (обрабатывается + зависло). Зависший поток
+    // слот не возвращает — именно пул их и считает.
+    let mut live: usize = 0;
     while let Ok(request) = request_rx.recv() {
         let meta = ocr_request_meta(&request);
+        if live >= OCR_POOL_LIMIT {
+            eprintln!(
+                "[OCR] пул заполнен зависшими запросами ({live}/{OCR_POOL_LIMIT}) — запрос отклонён, новый поток не создаётся"
+            );
+            let rejected = ocr_error_response(
+                &meta,
+                &format!(
+                    "пул OCR заполнен зависшими запросами ({live}/{OCR_POOL_LIMIT}) — запрос отклонён"
+                ),
+                0,
+            );
+            if response_tx.send(rejected).is_err() {
+                break;
+            }
+            continue;
+        }
         let process = process.clone();
         let (done_tx, done_rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -1219,21 +1253,30 @@ fn ocr_worker_loop(
                 let _ = done_tx.send(process(request));
             });
         let response = match spawned {
-            Ok(_) => match done_rx.recv_timeout(timeout) {
-                Ok(response) => response,
-                Err(_) => {
-                    eprintln!(
-                        "[OCR] зависший запрос (> {} c, WinRT не вернул) — поток запроса брошен, воркер продолжает обработку",
-                        timeout.as_secs()
-                    );
-                    ocr_error_response(
-                        &meta,
-                        &format!("OCR завис: нет ответа за {} c", timeout.as_secs()),
-                        timeout.as_millis(),
-                    )
+            Ok(_) => {
+                live += 1;
+                match done_rx.recv_timeout(timeout) {
+                    Ok(response) => {
+                        // Поток завершился — слот освобождён.
+                        live -= 1;
+                        response
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "[OCR] зависший запрос (> {} c, WinRT не вернул) — поток запроса брошен, воркер продолжает обработку",
+                            timeout.as_secs()
+                        );
+                        // Слот НЕ освобождается: поток завис и ответ не вернёт.
+                        ocr_error_response(
+                            &meta,
+                            &format!("OCR завис: нет ответа за {} c", timeout.as_secs()),
+                            timeout.as_millis(),
+                        )
+                    }
                 }
-            },
+            }
             Err(error) => {
+                // Поток не запущен — слот не израсходован.
                 eprintln!("[OCR] не удалось запустить поток OCR-запроса: {error}");
                 ocr_error_response(&meta, &format!("не удалось запустить поток OCR-запроса: {error}"), 0)
             }
@@ -1253,7 +1296,9 @@ fn resurrection_ocr_worker(
     // `init_winrt_mta` там (thread_local OnceCell). Блокирующие ожидания
     // (`join()`) идут только на фоновых потоках, никогда — на UI-потоке.
     // Зависший запрос не блокирует воркер: после OCR_REQUEST_TIMEOUT поток
-    // запроса бросается, а цикл продолжает работу.
+    // запроса бросается, а цикл продолжает работу. Зависшие потоки ограничены
+    // пулом (OCR_POOL_LIMIT): когда пул заполнен, новые запросы отклоняются
+    // с ошибкой без спавна потока — ресурсы не накапливаются.
     ocr_worker_loop(request_rx, response_tx, OCR_REQUEST_TIMEOUT, process_ocr_request);
 }
 
@@ -3470,6 +3515,67 @@ mod tests {
                 assert!(reason.is_some(), "крошечный кадр — причина, почему убийца не найден");
             }
             _ => panic!("ожидался ответ Killer"),
+        }
+
+        drop(req_tx);
+        worker.join().expect("поток воркера должен завершиться штатно");
+    }
+
+    #[test]
+    fn ocr_pool_limit_rejects_requests_when_full_of_hung() {
+        let (req_tx, req_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // Все запросы «висят» (спят дольше таймаута) — пул заполняется.
+            ocr_worker_loop(req_rx, resp_tx, Duration::from_millis(100), |request| {
+                std::thread::sleep(Duration::from_millis(500));
+                ocr_error_response(&ocr_request_meta(&request), "поздний ответ", 0)
+            });
+        });
+
+        // Заполняем пул: каждый зависший запрос отдаёт ошибку «завис» по таймауту.
+        for i in 0..OCR_POOL_LIMIT {
+            req_tx
+                .send(OcrRequest::Resurrection {
+                    hwnd: 100 + i,
+                    bgra: vec![0u8; 16],
+                    w: 2,
+                    h: 2,
+                    lang: "auto".into(),
+                })
+                .unwrap();
+            match resp_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("ошибка таймаута должна прийти")
+            {
+                OcrResponse::Resurrection { error, .. } => {
+                    let err = error.expect("ошибка должна быть");
+                    assert!(err.contains("завис"), "сообщение таймаута: {err}");
+                }
+                _ => panic!("ожидалась ошибка таймаута Resurrection"),
+            }
+        }
+
+        // Пул полон: следующий запрос отклоняется СРАЗУ, без спавна потока.
+        req_tx
+            .send(OcrRequest::Killer {
+                hwnd: 200,
+                request_id: 9,
+                bgra: vec![0u8; 16],
+                w: 2,
+                h: 2,
+                lang: "auto".into(),
+            })
+            .unwrap();
+        match resp_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("отклонение должно прийти сразу (пул полон)")
+        {
+            OcrResponse::Killer { reason, .. } => {
+                let reason = reason.expect("причина отклонения должна быть");
+                assert!(reason.contains("пул"), "сообщение отклонения: {reason}");
+            }
+            _ => panic!("ожидалось мгновенное отклонение Killer"),
         }
 
         drop(req_tx);
