@@ -158,6 +158,56 @@ fn group_rows(values: &[f32], base: usize, threshold: f32, bridge: usize) -> Vec
     groups
 }
 
+/// Построчные счётчики пикселей трёх цветовых предикатов, посчитанные за
+/// один проход по кадру (вместо отдельных проходов в каждом детекторе).
+struct RowCounters {
+    /// Количество пикселей `is_blue` в строке.
+    blue: Vec<f32>,
+    /// Количество пикселей `is_bar_blue` в строке.
+    bar_blue: Vec<f32>,
+    /// Количество пикселей `is_red` в строке.
+    red: Vec<f32>,
+}
+
+/// Один проход по BGRA-кадру: одновременно считает построчные счётчики
+/// `is_blue`, `is_bar_blue` и `is_red`. Значения совпадают с раздельными
+/// проходами (те же предикаты и приведение `count as f32`).
+fn row_counters(data: &[u8], width: usize, height: usize) -> RowCounters {
+    let mut blue = vec![0f32; height];
+    let mut bar_blue = vec![0f32; height];
+    let mut red = vec![0f32; height];
+    for y in 0..height {
+        let mut n_blue = 0usize;
+        let mut n_bar_blue = 0usize;
+        let mut n_red = 0usize;
+        let row_start = y * width * 4;
+        let row = &data[row_start..row_start + width * 4];
+        for x in 0..width {
+            let i = x * 4;
+            let r = row[i + 2] as i32;
+            let g = row[i + 1] as i32;
+            let b = row[i] as i32;
+            if is_blue(r, g, b) {
+                n_blue += 1;
+            }
+            if is_bar_blue(r, g, b) {
+                n_bar_blue += 1;
+            }
+            if is_red(r, g, b) {
+                n_red += 1;
+            }
+        }
+        blue[y] = n_blue as f32;
+        bar_blue[y] = n_bar_blue as f32;
+        red[y] = n_red as f32;
+    }
+    RowCounters {
+        blue,
+        bar_blue,
+        red,
+    }
+}
+
 /// Ищет HUD в изображении `data` (BGRA, top-down).
 /// `client_w` — полная ширина клиента L2, нужна для масштабно-независимых порогов.
 ///
@@ -165,20 +215,33 @@ fn group_rows(values: &[f32], base: usize, threshold: f32, bridge: usize) -> Vec
 /// углу экрана: это свой HUD игрока. Полоски панели группы и рамки цели лежат
 /// дальше от угла, поэтому не могут подменить свой HUD, когда игрок в группе.
 pub fn detect_hud(data: &[u8], width: usize, height: usize, client_w: usize) -> Option<HudDetection> {
-    let mut cands = detect_candidates(data, width, height, client_w);
+    if width < 120 || height < 60 || client_w < 320 || data.len() < width * height * 4 {
+        return None;
+    }
+    // Построчные счётчики считаем один раз на кадр для всех детекторов.
+    let counters = row_counters(data, width, height);
+    let mut cands = detect_candidates(data, &counters, width, client_w);
     // Второй детектор (якорь на красную заливку HP) покрывает кастомные
     // полупрозрачные HUD, где основной (синяя MP) ломается в синих локациях.
     // Кандидаты объединяются, а pick_own_hud выбирает ближайший к левому
     // верхнему углу — свой HUD прижат к углу, панель группы дальше.
-    cands.extend(detect_candidates_custom(data, width, height, client_w));
+    cands.extend(detect_candidates_custom(
+        data, &counters, width, height, client_w,
+    ));
     pick_own_hud(&cands)
 }
 
 /// Все подходящие кандидаты HUD, отсортированные по близости к левому
 /// верхнему углу (ближайшие первыми). Для диагностики и тестов на скриншотах.
 pub fn detect_hud_all(data: &[u8], width: usize, height: usize, client_w: usize) -> Vec<HudDetection> {
-    let mut cands = detect_candidates(data, width, height, client_w);
-    cands.extend(detect_candidates_custom(data, width, height, client_w));
+    if width < 120 || height < 60 || client_w < 320 || data.len() < width * height * 4 {
+        return Vec::new();
+    }
+    let counters = row_counters(data, width, height);
+    let mut cands = detect_candidates(data, &counters, width, client_w);
+    cands.extend(detect_candidates_custom(
+        data, &counters, width, height, client_w,
+    ));
     cands.sort_by(|a, b| {
         corner_dist(a)
             .partial_cmp(&corner_dist(b))
@@ -189,28 +252,17 @@ pub fn detect_hud_all(data: &[u8], width: usize, height: usize, client_w: usize)
 
 /// Собирает все валидные кандидаты HUD: свой HUD, полоски панели группы,
 /// рамку цели и прочие совпадения по структуре «MP снизу, HP и CP сверху».
-fn detect_candidates(data: &[u8], width: usize, height: usize, client_w: usize) -> Vec<HudDetection> {
-    if width < 120 || height < 60 || client_w < 320 || data.len() < width * height * 4 {
-        return Vec::new();
-    }
-
+fn detect_candidates(
+    data: &[u8],
+    counters: &RowCounters,
+    width: usize,
+    client_w: usize,
+) -> Vec<HudDetection> {
     // 1. Ищем синие полосы MP: строки с заметным количеством синих пикселей.
     let min_blue_row = (((client_w as f32) * 0.0125).round() as usize).max(6);
-    let mut blue_rows = vec![0f32; height];
-    for y in 0..height {
-        let mut count = 0usize;
-        let row_start = y * width * 4;
-        let row = &data[row_start..row_start + width * 4];
-        for x in 0..width {
-            let i = x * 4;
-            if is_blue(row[i + 2] as i32, row[i + 1] as i32, row[i] as i32) {
-                count += 1;
-            }
-        }
-        blue_rows[y] = count as f32;
-    }
+    let blue_rows = &counters.blue;
 
-    let bands = group_rows(&blue_rows, 0, min_blue_row as f32, 1);
+    let bands = group_rows(blue_rows, 0, min_blue_row as f32, 1);
     let min_bar_w = ((client_w * 32) / 1000).max(24);
     let max_bar_w = (client_w * 16) / 100;
     let mut candidates: Vec<HudDetection> = Vec::new();
@@ -584,41 +636,26 @@ fn red_runs(col_red: &[u32], width: usize, gap_contig: usize) -> Vec<(usize, usi
 /// от заливки. Заполнение = ширина заливки / ширина канала.
 fn detect_candidates_custom(
     data: &[u8],
+    counters: &RowCounters,
     width: usize,
     height: usize,
     client_w: usize,
 ) -> Vec<HudDetection> {
-    if width < 120 || height < 60 || client_w < 320 || data.len() < width * height * 4 {
-        return Vec::new();
-    }
-
     let min_bar_w = ((client_w * 32) / 1000).max(24);
     let max_bar_w = (client_w * 16) / 100;
 
     // 1. Строки с красной заливкой HP — якорь детектора. «Мягкий» красный
     //    (верхняя подсветка заливки) считается позже в x-диапазоне якоря.
-    let mut red_rows = vec![0f32; height];
-    for y in 0..height {
-        let mut count = 0usize;
-        let row_start = y * width * 4;
-        let row = &data[row_start..row_start + width * 4];
-        for x in 0..width {
-            let i = x * 4;
-            let (r, g, b) = (row[i + 2] as i32, row[i + 1] as i32, row[i] as i32);
-            if is_red(r, g, b) {
-                count += 1;
-            }
-        }
-        red_rows[y] = count as f32;
-    }
-
+    //    Готовый построчный счётчик is_red приходит из общего прохода.
     let min_red_row = (((client_w as f32) * 0.002).round() as usize).max(4);
-    let bands = group_rows(&red_rows, 0, min_red_row as f32, 2);
+    let bands = group_rows(&counters.red, 0, min_red_row as f32, 2);
 
     let mut candidates: Vec<HudDetection> = Vec::new();
     for band in bands {
         // Отрезки заливки в сырой полосе: самый широкий — якорь.
-        let col_red_raw = col_red_over(data, width, band.start, band.end);
+        let raw_start = band.start;
+        let raw_end = band.end;
+        let col_red_raw = col_red_over(data, width, raw_start, raw_end);
         let gap_contig0 = ((band.end - band.start + 1) * 2).max(12);
         let runs0 = red_runs(&col_red_raw, width, gap_contig0);
         if runs0.is_empty() {
@@ -703,7 +740,14 @@ fn detect_candidates_custom(
         if band_h < 3 {
             continue;
         }
-        let col_red = col_red_over(data, width, band.start, band.end);
+        // Кэш в рамках band: если уточнённая полоса совпала с сырой по
+        // y-диапазону, столбцовый счётчик уже посчитан выше — не повторяем
+        // проход по тем же строкам и тому же x-диапазону.
+        let col_red = if band.start == raw_start && band.end == raw_end {
+            col_red_raw
+        } else {
+            col_red_over(data, width, band.start, band.end)
+        };
         let gap_contig = (band_h * 2).max(12);
         let runs = red_runs(&col_red, width, gap_contig);
 
@@ -830,7 +874,7 @@ fn detect_candidates_custom(
     // кандидаты мира не должны маскировать пустой канал. Дедупликация не нужна:
     // pick_own_hud выбирает по близости к углу, а ничьи выигрывает кандидат с
     // красной заливкой (у zero-кандидатов score занижен).
-    candidates.extend(detect_zero_hp(data, width, height, client_w));
+    candidates.extend(detect_zero_hp(data, counters, width, client_w));
     candidates
 }
 
@@ -843,31 +887,17 @@ fn detect_candidates_custom(
 /// внутри полосы track.
 fn detect_zero_hp(
     data: &[u8],
+    counters: &RowCounters,
     width: usize,
-    height: usize,
     client_w: usize,
 ) -> Vec<HudDetection> {
     let min_bar_w = ((client_w * 32) / 1000).max(24);
     let max_bar_w = (client_w * 16) / 100;
 
-    // 1. Построчный счётчик насыщенной сини (MP).
-    let mut blue_rows = vec![0f32; height];
-    for y in 0..height {
-        let mut count = 0usize;
-        let row_start = y * width * 4;
-        let row = &data[row_start..row_start + width * 4];
-        for x in 0..width {
-            let i = x * 4;
-            if is_bar_blue(row[i + 2] as i32, row[i + 1] as i32, row[i] as i32) {
-                count += 1;
-            }
-        }
-        blue_rows[y] = count as f32;
-    }
-
+    // 1. Построчный счётчик насыщенной сини (MP) из общего прохода по кадру.
     let mut out: Vec<HudDetection> = Vec::new();
     // 2. Каждая полоса MP сверху вниз: пробуем стек «тёмный канал над MP».
-    for mp in group_rows(&blue_rows, 0, 4.0, 1) {
+    for mp in group_rows(&counters.bar_blue, 0, 4.0, 1) {
         if mp.start < 4 {
             continue;
         }
@@ -2419,5 +2449,62 @@ mod tests {
                 None => println!("  => ничего не выбрано"),
             }
         }
+    }
+
+    /// Объединённый проход построчных счётчиков должен давать ровно те же
+    /// значения, что и три раздельных прохода по тем же предикатам.
+    #[test]
+    fn combined_row_counters_match_separate_passes() {
+        let (w, h) = (97usize, 43usize);
+        let mut data = vec![0u8; w * h * 4];
+        // Детерминированный «шум» BGRA, чтобы покрыть разные сочетания каналов.
+        let mut seed = 0x9e37_79b9u32;
+        for i in 0..w * h {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let px = seed.to_le_bytes();
+            data[i * 4] = px[0];
+            data[i * 4 + 1] = px[1];
+            data[i * 4 + 2] = px[2];
+            data[i * 4 + 3] = 255;
+        }
+        // Явные образцы: только is_blue, is_bar_blue и is_red.
+        put_px(&mut data, w, h, 0, 0, 50, 60, 100);
+        put_px(&mut data, w, h, 1, 0, 5, 30, 130);
+        put_px(&mut data, w, h, 2, 0, 118, 22, 13);
+        put_px(&mut data, w, h, 3, 0, 43, 24, 21);
+
+        let merged = row_counters(&data, w, h);
+
+        // Раздельные проходы — эталон (как было до объединения).
+        let mut blue = Vec::with_capacity(h);
+        let mut bar_blue = Vec::with_capacity(h);
+        let mut red = Vec::with_capacity(h);
+        for y in 0..h {
+            let mut nb = 0usize;
+            let mut nbb = 0usize;
+            let mut nr = 0usize;
+            for x in 0..w {
+                let (r, g, b) = pixel(&data, w, x, y);
+                if is_blue(r, g, b) {
+                    nb += 1;
+                }
+                if is_bar_blue(r, g, b) {
+                    nbb += 1;
+                }
+                if is_red(r, g, b) {
+                    nr += 1;
+                }
+            }
+            blue.push(nb as f32);
+            bar_blue.push(nbb as f32);
+            red.push(nr as f32);
+        }
+
+        assert_eq!(merged.blue, blue);
+        assert_eq!(merged.bar_blue, bar_blue);
+        assert_eq!(merged.red, red);
+        assert!(merged.blue.iter().sum::<f32>() > 0.0);
+        assert!(merged.bar_blue.iter().sum::<f32>() > 0.0);
+        assert!(merged.red.iter().sum::<f32>() > 0.0);
     }
 }

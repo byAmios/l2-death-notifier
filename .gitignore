@@ -11,3 +11,6 @@ L2DeathNotifier.exe
 *.rar
 *.zip
 examples/
+
+# Экспорт сессии OpenCode (содержит токен бота) — только локально, не для коммита
+l2-death-notifier-copy.json

@@ -8,14 +8,14 @@
 //! с нарастающей паузой, пока HP остаётся низким. На диск ничего не пишется.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{HudRegion, ScanRegion};
 use crate::detector::{
     analyze_disconnect, detect_disconnect, detect_hud, simulate_death_hp_zero,
-    simulate_disconnect_dialog, HudDetection,
+    simulate_disconnect_dialog, BarRect, HudDetection,
 };
 use crate::telegram::{self, RawFrame, TelegramRequest, TelegramResult, TgKind};
 use crate::win::{self, L2Window};
@@ -26,6 +26,7 @@ pub const HP_ALERT_PERCENT: f32 = 15.0;
 const SCAN_INTERVAL: Duration = Duration::from_millis(500);
 /// Сколько сканов подряд нужно для подтверждения низкого HP / восстановления.
 const CONFIRM_SCANS: u32 = 2;
+const RESURRECTION_FAIL_OPEN: u32 = 5;
 /// Безопасный порог HP для снятия защёлки тревоги смерти: защёлка снимается,
 /// только пока HP стабильно держится выше этого порога несколько сканов подряд.
 const HP_SAFE_PERCENT: f32 = 30.0;
@@ -47,9 +48,37 @@ const TEST_SENTINEL: usize = 0;
 /// повторными тестами. В окне TEST_COOLDOWN новое нажатие отклоняется (если
 /// не включена галочка «игнорировать кулдаун»).
 const TEST_COOLDOWN: Duration = Duration::from_secs(60);
+const TEST_RETRY_TTL: Duration = Duration::from_secs(120);
+
+fn retry_delay(retry_after: Option<u64>, attempts: u32) -> Duration {
+    match retry_after {
+        Some(seconds) => Duration::from_secs(seconds.max(1)),
+        None => Duration::from_secs(u64::from((3 * attempts).min(15))),
+    }
+}
 
 /// Кулдаун тестового дисконнекта после успешной доставки (как TEST_COOLDOWN).
 const TEST_DISCONNECT_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn test_retry_expired(created: Instant, now: Instant) -> bool {
+    now.duration_since(created) > TEST_RETRY_TTL
+}
+
+fn state_should_retain(
+    window_present: bool,
+    missing_streak: u32,
+    awaiting_ack: bool,
+    disconnect_awaiting: bool,
+) -> bool {
+    window_present
+        || missing_streak < PRUNE_SCANS
+        || disconnect_awaiting
+        || (awaiting_ack && missing_streak < PRUNE_SCANS * 10)
+}
+
+fn region_title_matches(region_title: &str, window_title: &str) -> bool {
+    region_title.is_empty() || window_title.eq_ignore_ascii_case(region_title)
+}
 
 /// Сколько сканов окно переподключения должно исчезнуть, чтобы состояние
 /// сбросилось и следующее появление снова вызвало уведомление.
@@ -59,6 +88,48 @@ const DISCONNECT_REARM_SCANS: u32 = 2;
 /// подтверждения: OCR дорогой (~0.4 c), поэтому при отсутствии окна его не
 /// дёргаем на каждом скане, а ждём этот интервал. Первая проверка — сразу.
 const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
+static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alert_requires_resurrection(hp: f32) -> bool {
+    hp < 1.0
+}
+
+fn next_killer_ocr_request_id() -> u64 {
+    KILLER_OCR_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn killer_follow_up_text(name: &str, pid: u32) -> String {
+    format!("Убийца: {name} (клиент L2 PID {pid})")
+}
+
+fn killer_response_matches(
+    expected_request_id: Option<u64>,
+    response_request_id: u64,
+    expected_pid: u32,
+    current_pid: Option<u32>,
+) -> bool {
+    expected_request_id == Some(response_request_id) && current_pid == Some(expected_pid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResurrectionAction {
+    Confirmed,
+    Hold(u32),
+    FailOpen,
+}
+
+fn resurrection_response_action(result: Result<bool, ()>, fail_streak: u32) -> ResurrectionAction {
+    if result == Ok(true) {
+        ResurrectionAction::Confirmed
+    } else {
+        let next_streak = fail_streak.saturating_add(1);
+        if next_streak >= RESURRECTION_FAIL_OPEN {
+            ResurrectionAction::FailOpen
+        } else {
+            ResurrectionAction::Hold(next_streak)
+        }
+    }
+}
 
 /// Захватываемая часть клиента: 60% ширины и 50% высоты (верхний левый угол).
 const CAPTURE_W_PERCENT: i32 = 60;
@@ -127,6 +198,19 @@ fn is_black_frame(img: &win::CapturedImage) -> bool {
     (sum as f32 / n as f32) < 3.0 && (max - min) <= 8
 }
 
+/// Снимок состояния одного отслеживаемого клиента L2 для компактного списка в UI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientStatus {
+    pub hwnd: usize,
+    pub title: String,
+    pub pid: u32,
+    /// Текущий HP в процентах, если HUD этого окна виден в последнем скане.
+    pub hp_percent: Option<f32>,
+    pub state: MonitorState,
+    /// Краткое пояснение состояния для строки списка.
+    pub headline: String,
+}
+
 /// Состояние мониторинга для отображения в интерфейсе.
 #[derive(Clone, Debug)]
 pub struct MonitorStatus {
@@ -139,6 +223,8 @@ pub struct MonitorStatus {
     pub hp_percent: Option<f32>,
     pub pid: Option<u32>,
     pub updated: String,
+    /// Снимки всех найденных окон L2 (по одному на клиент).
+    pub clients: Vec<ClientStatus>,
 }
 
 impl Default for MonitorStatus {
@@ -151,6 +237,7 @@ impl Default for MonitorStatus {
             hp_percent: None,
             pid: None,
             updated: String::new(),
+            clients: Vec::new(),
         }
     }
 }
@@ -175,11 +262,13 @@ pub enum UiEvent {
     /// итоговая строка убийцы/причины + опциональный кроп области чата
     /// (BGRA-байты, ширина, высота) для мини-превью + время распознавания
     /// в миллисекундах + выбранные теги языков OCR + размер кадра
-    /// до/после предобработки («WxH → WxH», пусто если нет).
+    /// до/после предобработки («WxH → WxH», пусто если нет) + фактический
+    /// бэкенд OCR («winrt» / «powershell-fallback»).
     TestOcrResult(
         String,
         Option<(Vec<u8>, usize, usize)>,
         u128,
+        String,
         String,
         String,
         String,
@@ -210,6 +299,7 @@ pub struct TestDeathEvent {
     pub window_title: String,
     /// Время нажатия кнопки в интерфейсе.
     pub requested_at: SystemTime,
+    pub created: Instant,
     /// Обойти кулдаун (галочка «игнорировать кулдаун»): тест отправляется и
     /// внутри окна кулдауна, с пометкой в сообщении и логе.
     pub bypass_cooldown: bool,
@@ -296,8 +386,7 @@ fn resolve_scan_rect(
     region: Option<&ScanRegion>,
     legacy: Option<HudRegion>,
 ) -> (i32, i32, i32, i32) {
-    let region = region
-        .filter(|r| r.window_title.is_empty() || w.title.eq_ignore_ascii_case(&r.window_title));
+    let region = region.filter(|r| region_title_matches(&r.window_title, &w.title));
     match (region, legacy) {
         (Some(r), _) => {
             // Доли → пиксели текущего размера клиента: область не «съезжает»
@@ -329,6 +418,25 @@ fn resolve_scan_rect(
     }
 }
 
+/// Точки проверки перекрытия в координатах клиентской области.
+fn hud_check_points(hp: &BarRect, mp: &BarRect, client_w: i32, client_h: i32) -> Vec<(i32, i32)> {
+    let max_x = client_w.saturating_sub(1).max(0);
+    let max_y = client_h.saturating_sub(1).max(0);
+    let clamp_point = |x: i32, y: i32| (x.clamp(0, max_x), y.clamp(0, max_y));
+
+    let mut points = Vec::with_capacity(6);
+    for rect in [hp, mp] {
+        let (x, y) = rect.center();
+        points.push(clamp_point(x, y));
+    }
+    for rect in [hp, mp] {
+        let y = (rect.y0 + rect.y1) / 2;
+        points.push(clamp_point(rect.x0.saturating_add(2), y));
+        points.push(clamp_point(rect.x1.saturating_sub(2), y));
+    }
+    points
+}
+
 /// Центральный кроп клиентской области для детектора дисконнекта: 60% ширины
 /// и 55% высоты по центру (x: 20%..80%, y: 20%..75%). Окно «Переподключение»
 /// появляется в центре клиента, поэтому детектор НЕ зависит от ручной области
@@ -351,9 +459,12 @@ fn resolve_disconnect_rect(client_w: i32, client_h: i32) -> Result<(i32, i32, i3
 }
 
 /// Разрешает область чата для OCR в пиксели клиентской области окна L2:
-/// доли `region` → пиксели текущего размера клиента, срезка по границам окна.
-/// `None`, если область меньше 8×8 px — на таком кадре OCR бессмысленен.
+/// Доли `region` → пиксели текущего размера клиента, срезка по границам окна.
+/// `None`, если заголовок не совпадает или область меньше 8×8 px.
 fn resolve_chat_rect(w: &L2Window, region: &ScanRegion) -> Option<(i32, i32, i32, i32)> {
+    if !region_title_matches(&region.window_title, &w.title) {
+        return None;
+    }
     let (x, y, pw, ph) = region.to_px(w.client_w, w.client_h);
     let x = x.clamp(0, w.client_w.saturating_sub(1));
     let y = y.clamp(0, w.client_h.saturating_sub(1));
@@ -393,10 +504,21 @@ pub fn scan_window(
     let detected = detect_hud(&img.bgra, img.width, img.height, w.client_w as usize);
     let on_top = match &detected {
         Some(d) => {
-            let (hx, hy) = d.hp_rect.center();
-            let (mx, my) = d.mp_rect.center();
-            win::is_l2_on_top_at(w.hwnd, w.origin_x + ox + hx, w.origin_y + oy + hy)
-                && win::is_l2_on_top_at(w.hwnd, w.origin_x + ox + mx, w.origin_y + oy + my)
+            let hp = BarRect {
+                x0: d.hp_rect.x0.saturating_add(ox),
+                y0: d.hp_rect.y0.saturating_add(oy),
+                x1: d.hp_rect.x1.saturating_add(ox),
+                y1: d.hp_rect.y1.saturating_add(oy),
+            };
+            let mp = BarRect {
+                x0: d.mp_rect.x0.saturating_add(ox),
+                y0: d.mp_rect.y0.saturating_add(oy),
+                x1: d.mp_rect.x1.saturating_add(ox),
+                y1: d.mp_rect.y1.saturating_add(oy),
+            };
+            hud_check_points(&hp, &mp, w.client_w, w.client_h)
+                .into_iter()
+                .all(|(x, y)| win::is_l2_on_top_at(w.hwnd, w.origin_x + x, w.origin_y + y))
         }
         None => false,
     };
@@ -464,6 +586,8 @@ struct ClientState {
     // --- смешивается с тревогой смерти.
     /// Сколько сканов подряд окно переподключения не видно (для сброса взвода).
     disconnect_missing: u32,
+    /// Сколько сканов подряд окно переподключения видно.
+    disconnect_seen_streak: u32,
     /// Уведомление о дисконнекте взведено: при появлении окна можно отправлять.
     disconnect_armed: bool,
     /// Уведомление о дисконнекте отправлено в очередь и ждёт ответа.
@@ -473,6 +597,7 @@ struct ClientState {
     disconnect_attempts: u32,
     disconnect_next_retry: Option<Instant>,
     disconnect_last_error: Option<String>,
+    last_alert_at: Option<Instant>,
     /// Последний известный PID окна: смена PID = персонаж/окно сменились.
     last_pid: u32,
     /// Защёлка тревоги смерти: пока true, повторные уведомления о смерти не
@@ -488,6 +613,20 @@ struct ClientState {
     /// но окна нет (баг/телепорт/ресинк — персонаж жив). Тревога не стреляет,
     /// и дисконнект не объединяется с «зависшей» тревогой смерти.
     death_hold: bool,
+    resurrection_fail_streak: u32,
+    resurrection_fail_open: bool,
+    resurrection_in_flight: bool,
+    resurrection_stale_responses: u32,
+    resurrection_disc_seen: bool,
+    last_hp_percent: Option<f32>,
+    killer_ocr_started: bool,
+    killer_ocr_pending: Option<KillerOcrPending>,
+}
+
+#[derive(Clone, Copy)]
+struct KillerOcrPending {
+    request_id: u64,
+    pid: u32,
 }
 
 impl ClientState {
@@ -505,17 +644,27 @@ impl ClientState {
             last_error: None,
             last_alert_hms: None,
             disconnect_missing: 0,
+            disconnect_seen_streak: 0,
             disconnect_armed: true,
             disconnect_awaiting: false,
             disconnect_retry_pending: false,
             disconnect_attempts: 0,
             disconnect_next_retry: None,
             disconnect_last_error: None,
+            last_alert_at: None,
             last_pid: 0,
             death_latched: false,
             latch_recovery_streak: 0,
             resurrection_check_at: None,
             death_hold: false,
+            resurrection_fail_streak: 0,
+            resurrection_fail_open: false,
+            resurrection_in_flight: false,
+            resurrection_stale_responses: 0,
+            resurrection_disc_seen: false,
+            last_hp_percent: None,
+            killer_ocr_started: false,
+            killer_ocr_pending: None,
         }
     }
 
@@ -524,6 +673,7 @@ impl ClientState {
     /// HUD и окно переподключения защёлку НЕ снимают: метод вызывается только
     /// при видимом HUD.
     fn track_hp(&mut self, hp: f32) {
+        self.last_hp_percent = Some(hp);
         if hp < HP_ALERT_PERCENT {
             self.low_streak = self.low_streak.saturating_add(1);
             self.high_streak = 0;
@@ -534,7 +684,12 @@ impl ClientState {
             // Персонаж снова жив (HP восстановился после бага/ресинка):
             // сняаем удержание ложной смерти и таймер перепроверки окна.
             self.death_hold = false;
+            self.resurrection_fail_streak = 0;
+            self.resurrection_fail_open = false;
             self.resurrection_check_at = None;
+            self.reset_resurrection_in_flight();
+            self.killer_ocr_started = false;
+            self.killer_ocr_pending = None;
             if hp > HP_SAFE_PERCENT {
                 self.latch_recovery_streak = self.latch_recovery_streak.saturating_add(1);
                 if self.latch_recovery_streak >= LATCH_RECOVERY_SCANS && self.death_latched {
@@ -554,7 +709,13 @@ impl ClientState {
             self.death_latched = false;
             self.latch_recovery_streak = 0;
             self.death_hold = false;
+            self.resurrection_fail_streak = 0;
+            self.resurrection_fail_open = false;
             self.resurrection_check_at = None;
+            self.reset_resurrection_in_flight();
+            self.killer_ocr_started = false;
+            self.killer_ocr_pending = None;
+            self.disconnect_seen_streak = 0;
         }
         self.last_pid = pid;
     }
@@ -568,7 +729,12 @@ impl ClientState {
         self.last_ack_ok = None;
         self.last_alert_hms = None;
         self.death_hold = false;
+        self.resurrection_fail_streak = 0;
+        self.resurrection_fail_open = false;
         self.resurrection_check_at = None;
+        self.reset_resurrection_in_flight();
+        self.killer_ocr_started = false;
+        self.killer_ocr_pending = None;
     }
 
     /// Пора ли проверять окно «Воскрешение» в этом скане: удержания нет —
@@ -578,14 +744,31 @@ impl ClientState {
         !self.death_hold || self.resurrection_check_at.is_none_or(|t| now >= t)
     }
 
+    fn reset_resurrection_in_flight(&mut self) {
+        if self.resurrection_in_flight {
+            self.resurrection_stale_responses = self.resurrection_stale_responses.saturating_add(1);
+        }
+        self.resurrection_in_flight = false;
+    }
+
     /// Сбрасывает взвод уведомления о дисконнекте (окно исчезло — следующее
     /// появление снова вызовёт уведомление).
     fn rearm_disconnect(&mut self) {
+        self.disconnect_seen_streak = 0;
         self.disconnect_armed = true;
         self.disconnect_retry_pending = false;
         self.disconnect_attempts = 0;
         self.disconnect_next_retry = None;
         self.disconnect_last_error = None;
+    }
+
+    fn track_disconnect_seen(&mut self, seen: bool) -> bool {
+        if seen {
+            self.disconnect_seen_streak = self.disconnect_seen_streak.saturating_add(1);
+        } else {
+            self.disconnect_seen_streak = 0;
+        }
+        self.disconnect_seen_streak >= CONFIRM_SCANS
     }
 }
 
@@ -636,6 +819,85 @@ fn fire_alert(
     sent
 }
 
+fn fire_death_alert(
+    tg_tx: &mpsc::Sender<TelegramRequest>,
+    ocr_request_tx: &mpsc::Sender<OcrRequest>,
+    st: &mut ClientState,
+    w: &L2Window,
+    enable_killer_ocr: bool,
+    chat_region: Option<&ScanRegion>,
+    ocr_language: &str,
+    hp: f32,
+    disc_seen_any: bool,
+    token: String,
+    chat_id: String,
+    now: Instant,
+) -> bool {
+    let text = merged_death_text(hp, w.pid, disc_seen_any, None);
+    let photo =
+        win::capture_screen_region(w.origin_x, w.origin_y, w.client_w, w.client_h).map(|img| {
+            Arc::new(RawFrame {
+                width: img.width,
+                height: img.height,
+                bgra: img.bgra,
+            })
+        });
+    let sent = fire_alert(
+        tg_tx,
+        st,
+        TgKind::LiveAlert,
+        w.hwnd,
+        token,
+        chat_id,
+        text,
+        photo,
+        now,
+    );
+    if sent && hp < 1.0 && enable_killer_ocr && !st.killer_ocr_started {
+        st.killer_ocr_started = true;
+        match chat_region {
+            Some(region) => match resolve_chat_rect(w, region) {
+                Some((cx, cy, cw, ch)) => {
+                    match win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) {
+                        Some(img) => {
+                            let request_id = next_killer_ocr_request_id();
+                            let request = OcrRequest::Killer {
+                                hwnd: w.hwnd,
+                                request_id,
+                                bgra: img.bgra,
+                                w: img.width,
+                                h: img.height,
+                                lang: ocr_language.to_string(),
+                            };
+                            match ocr_request_tx.send(request) {
+                                Ok(()) => {
+                                    st.killer_ocr_pending = Some(KillerOcrPending {
+                                        request_id,
+                                        pid: w.pid,
+                                    });
+                                }
+                                Err(error) => {
+                                    eprintln!("[OCR] не удалось поставить распознавание убийцы в очередь: {error}");
+                                }
+                            }
+                        }
+                        None => {
+                            eprintln!("[OCR] захват области чата не удался");
+                        }
+                    }
+                }
+                None => {
+                    eprintln!("[OCR] область чата не подходит окну или меньше 8×8 px");
+                }
+            },
+            None => {
+                eprintln!("[OCR] область чата не выбрана");
+            }
+        }
+    }
+    sent
+}
+
 /// Минимальный интервал между тревогами: true, если новая тревога подавлена
 /// (прошло меньше `min_sec` секунд с последней отправки).
 fn alert_interval_suppressed(last: Option<Instant>, now: Instant, min_sec: u32) -> bool {
@@ -674,17 +936,167 @@ fn death_state_due(st: &ClientState) -> bool {
         && (st.armed || st.retry_pending)
 }
 
-/// Проверка окна «Воскрешение» в центральной области клиента (тот же кроп,
-/// что и у детектора дисконнекта): захват → OCR → поиск надписей заголовка
-/// «Воскрешение» или кнопки «В ближайший город». Это подтверждение НАСТОЯЩЕЙ
-/// смерти: при HP 0% без окна (баг/телепорт/ресинк — персонаж жив) ложное
-/// уведомление не отправляется. Err — захват/OCR не удался (детали в логе).
-fn resurrection_dialog_present(w: &L2Window, lang: &str) -> Result<bool, String> {
+fn death_due_now(states: &HashMap<usize, ClientState>, hwnd: usize) -> bool {
+    states
+        .get(&hwnd)
+        .is_some_and(|st| death_state_due(st) && st.low_streak.saturating_add(1) >= CONFIRM_SCANS)
+}
+
+fn apply_resurrection_result(
+    st: &mut ClientState,
+    result: Result<bool, ()>,
+    error: Option<&str>,
+    hp: f32,
+    now: Instant,
+) -> bool {
+    if let Some(error) = error {
+        eprintln!("[RESURRECTION] проверка окна «Воскрешение» не удалась: {error}");
+    }
+    match resurrection_response_action(result, st.resurrection_fail_streak) {
+        ResurrectionAction::Confirmed => {
+            st.resurrection_fail_streak = 0;
+            st.resurrection_fail_open = false;
+            st.death_hold = false;
+            true
+        }
+        ResurrectionAction::Hold(fail_streak) => {
+            st.resurrection_fail_streak = fail_streak;
+            st.resurrection_fail_open = false;
+            st.death_hold = true;
+            st.resurrection_check_at = Some(now + RESURRECTION_RECHECK);
+            eprintln!(
+                "[RESURRECTION] HP {:.1}%, но окно «Воскрешение» не подтверждено — тревога отложена, перепроверка через 1 с",
+                hp
+            );
+            false
+        }
+        ResurrectionAction::FailOpen => {
+            st.death_hold = false;
+            st.resurrection_fail_streak = 0;
+            st.resurrection_fail_open = true;
+            eprintln!("[RESURRECTION] окно Воскрешение не подтверждено (OCR недоступен), отправляю без подтверждения");
+            true
+        }
+    }
+}
+
+enum OcrRequest {
+    Resurrection {
+        hwnd: usize,
+        bgra: Vec<u8>,
+        w: usize,
+        h: usize,
+        lang: String,
+    },
+    Killer {
+        hwnd: usize,
+        request_id: u64,
+        bgra: Vec<u8>,
+        w: usize,
+        h: usize,
+        lang: String,
+    },
+    /// «Тест OCR»: захваченный кадр области чата распознаётся в OCR-воркере
+    /// (блокирующие WinRT-ожидания не выполняются на потоке монитора).
+    Test {
+        bgra: Vec<u8>,
+        w: usize,
+        h: usize,
+        lang: String,
+    },
+}
+
+enum OcrResponse {
+    Resurrection {
+        hwnd: usize,
+        confirmed: bool,
+        error: Option<String>,
+    },
+    Killer {
+        hwnd: usize,
+        request_id: u64,
+        name: Option<String>,
+        reason: Option<String>,
+    },
+    Test {
+        result: Result<crate::ocr::OcrOutcome, String>,
+        millis: u128,
+    },
+}
+
+fn resurrection_ocr_worker(
+    request_rx: mpsc::Receiver<OcrRequest>,
+    response_tx: mpsc::Sender<OcrResponse>,
+) {
+    // WinRT (MTA) инициализируется на OCR-воркере один раз за жизнь потока.
+    // Блокирующие ожидания WinRT-операций (`join()`) идут только здесь и в
+    // других фоновых потоках, никогда — на UI-потоке.
+    if let Err(err) = crate::ocr::init_winrt_mta() {
+        eprintln!("[OCR] WinRT MTA не инициализирован: {err} (останется legacy PowerShell-fallback)");
+    }
+    while let Ok(request) = request_rx.recv() {
+        match request {
+            OcrRequest::Resurrection {
+                hwnd,
+                bgra,
+                w,
+                h,
+                lang,
+            } => {
+                let response = match crate::ocr::recognize_text(&bgra, w, h, &lang) {
+                    Ok(out) => OcrResponse::Resurrection {
+                        hwnd,
+                        confirmed: crate::ocr::resurrection_text_found(&out.text),
+                        error: None,
+                    },
+                    Err(error) => OcrResponse::Resurrection {
+                        hwnd,
+                        confirmed: false,
+                        error: Some(error),
+                    },
+                };
+                if response_tx.send(response).is_err() {
+                    break;
+                }
+            }
+            OcrRequest::Killer {
+                hwnd,
+                request_id,
+                bgra,
+                w,
+                h,
+                lang,
+            } => {
+                let (name, reason) = crate::ocr::detect_killer(true, &bgra, w, h, &lang);
+                let response = OcrResponse::Killer {
+                    hwnd,
+                    request_id,
+                    name,
+                    reason,
+                };
+                if response_tx.send(response).is_err() {
+                    break;
+                }
+            }
+            OcrRequest::Test { bgra, w, h, lang } => {
+                let started = Instant::now();
+                let result = crate::ocr::recognize_text(&bgra, w, h, &lang);
+                let millis = started.elapsed().as_millis();
+                let response = OcrResponse::Test { result, millis };
+                if response_tx.send(response).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Захватывает центральную область окна для последующего распознавания в OCR-воркере.
+fn capture_resurrection_frame(w: &L2Window) -> Result<(Vec<u8>, usize, usize), String> {
     let (cx, cy, cw, ch) = resolve_disconnect_rect(w.client_w, w.client_h)?;
     let img = win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch)
         .ok_or_else(|| "захват центральной области клиента не удался".to_string())?;
-    let out = crate::ocr::recognize_text(&img.bgra, img.width, img.height, lang)?;
-    Ok(crate::ocr::resurrection_text_found(&out.text))
+    Ok((img.bgra, img.width, img.height))
 }
 
 /// Подпись тревоги смерти: когда в том же скане видно окно «Переподключение»,
@@ -749,21 +1161,70 @@ fn reject_test_discord(ui_tx: &mpsc::Sender<UiEvent>, text: &str) {
     let _ = ui_tx.send(UiEvent::TestDisconnectRejected(text.to_string()));
 }
 
-/// Сообщает интерфейсу результат кнопки «Тест OCR»: распознанный текст или
-/// причину отклонения + опциональный кроп области чата для мини-превью +
-/// время распознавания (мс) + выбранные теги языков + размер кадра.
-fn send_test_ocr(
-    ui_tx: &mpsc::Sender<UiEvent>,
-    text: String,
-    preview: Option<(Vec<u8>, usize, usize)>,
-    millis: u128,
-    langs: String,
-    frame: String,
-    stats: String,
-) {
-    let _ = ui_tx.send(UiEvent::TestOcrResult(
-        text, preview, millis, langs, frame, stats,
-    ));
+/// Собирает снимки всех найденных окон L2 для компактного списка клиентов в UI.
+/// Чистая функция: состояния берутся из `states` по HWND, HP — из результатов
+/// последнего скана (`detected`); окно без видимого HUD получает `HudNotFound`.
+fn client_statuses(
+    windows: &[L2Window],
+    detected: &[(L2Window, HudDetection)],
+    states: &HashMap<usize, ClientState>,
+) -> Vec<ClientStatus> {
+    windows
+        .iter()
+        .map(|w| {
+            let hp = detected
+                .iter()
+                .find(|(dw, _)| dw.hwnd == w.hwnd)
+                .map(|(_, d)| d.hp_percent);
+            let st = states.get(&w.hwnd);
+            let (state, headline) = match hp {
+                None => (MonitorState::HudNotFound, "HUD не найден".to_string()),
+                Some(hp) if hp < HP_ALERT_PERCENT => match st {
+                    Some(s) if s.awaiting_ack => {
+                        (MonitorState::SendingAlert, "Отправка в Telegram…".into())
+                    }
+                    Some(s) if s.death_hold => (
+                        MonitorState::LowHpConfirming,
+                        "Ожидание окна «Воскрешение»".into(),
+                    ),
+                    Some(s) if s.retry_pending => (
+                        MonitorState::AlertSendFailed,
+                        "Ошибка отправки — повтор".into(),
+                    ),
+                    Some(s) if !s.armed => {
+                        if s.last_ack_ok == Some(true) {
+                            (MonitorState::AlertSent, "Уведомление отправлено".into())
+                        } else {
+                            (MonitorState::AlertArmed, "Тревога активна".into())
+                        }
+                    }
+                    _ => (
+                        MonitorState::LowHpConfirming,
+                        "Подтверждение низкого HP".into(),
+                    ),
+                },
+                Some(_) => {
+                    let recovering = st.is_some_and(|s| !s.armed && s.high_streak < CONFIRM_SCANS);
+                    let headline = if recovering {
+                        "Восстановление HP"
+                    } else if st.is_some_and(|s| !s.armed) {
+                        "Ожидание восстановления HP"
+                    } else {
+                        "Мониторинг активен"
+                    };
+                    (MonitorState::Monitoring, headline.to_string())
+                }
+            };
+            ClientStatus {
+                hwnd: w.hwnd,
+                title: w.title.clone(),
+                pid: w.pid,
+                hp_percent: hp,
+                state,
+                headline,
+            }
+        })
+        .collect()
 }
 
 struct MonitorEngine {
@@ -793,12 +1254,11 @@ struct MonitorEngine {
     /// Канал кнопки «Тест OCR» из интерфейса: сигнал без данных — кулдауна
     /// у этого теста нет, монитор просто снимает область чата и распознаёт её.
     test_ocr_rx: mpsc::Receiver<()>,
+    ocr_request_tx: mpsc::Sender<OcrRequest>,
+    ocr_response_rx: mpsc::Receiver<OcrResponse>,
     /// Чёрный кадр (exclusive fullscreen): предупреждение отправлено при
     /// ПОЯВЛении состояния и снято при возврате к обычному кадру — не спамим.
     black_frame_warned: bool,
-    /// Время последней отправленной тревоги (смерть/дисконнект) — для
-    /// глобального минимального интервала между тревогами (MinAlertIntervalSec).
-    last_alert_time: Option<Instant>,
     /// Заметка «подавлено по интервалу» для статуса интерфейса (строится
     /// заново каждым сканом).
     alert_suppressed_note: Option<String>,
@@ -819,6 +1279,11 @@ pub fn spawn_monitor(
     std::thread::Builder::new()
         .name("l2-monitor".into())
         .spawn(move || {
+            let (ocr_request_tx, ocr_request_rx) = mpsc::channel();
+            let (ocr_response_tx, ocr_response_rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                resurrection_ocr_worker(ocr_request_rx, ocr_response_tx);
+            });
             let mut engine = MonitorEngine {
                 states: HashMap::new(),
                 test_state: None,
@@ -835,14 +1300,16 @@ pub fn spawn_monitor(
                 test_rx,
                 test_disc_rx,
                 test_ocr_rx,
+                ocr_request_tx,
+                ocr_response_rx,
                 black_frame_warned: false,
-                last_alert_time: None,
                 alert_suppressed_note: None,
             };
             let mut next_tick = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
                 engine.handle_acks(now);
+                engine.poll_ocr_responses(now);
                 engine.poll_test_event(now);
                 engine.poll_test_disc_event(now);
                 engine.poll_test_ocr();
@@ -857,6 +1324,180 @@ pub fn spawn_monitor(
 }
 
 impl MonitorEngine {
+    fn poll_ocr_responses(&mut self, now: Instant) {
+        while let Ok(response) = self.ocr_response_rx.try_recv() {
+            let (hwnd, confirmed, error) = match response {
+                OcrResponse::Test { result, millis } => {
+                    self.finish_test_ocr(result, millis);
+                    continue;
+                }
+                OcrResponse::Resurrection {
+                    hwnd,
+                    confirmed,
+                    error,
+                } => (hwnd, confirmed, error),
+                OcrResponse::Killer {
+                    hwnd,
+                    request_id,
+                    name,
+                    reason,
+                } => {
+                    self.handle_killer_response(hwnd, request_id, name, reason);
+                    continue;
+                }
+            };
+            let Some(st) = self.states.get_mut(&hwnd) else {
+                continue;
+            };
+            if st.resurrection_stale_responses > 0 {
+                st.resurrection_stale_responses -= 1;
+                continue;
+            }
+            if !st.resurrection_in_flight {
+                continue;
+            }
+            st.resurrection_in_flight = false;
+
+            let Some(hp) = st.last_hp_percent else {
+                continue;
+            };
+            if !st.armed
+                || st.death_latched
+                || st.awaiting_ack
+                || st.low_streak < CONFIRM_SCANS
+                || hp >= HP_ALERT_PERCENT
+            {
+                continue;
+            }
+            let disc_seen = st.resurrection_disc_seen;
+            let last_alert_at = st.last_alert_at;
+            let windows = win::find_l2_windows();
+            let Some(w) = windows.into_iter().find(|w| w.hwnd == hwnd) else {
+                continue;
+            };
+            if st.last_pid != 0 && st.last_pid != w.pid {
+                st.note_pid(w.pid);
+                continue;
+            }
+
+            let cfg = self.shared.lock().map(|c| c.clone()).unwrap_or_default();
+            if alert_interval_suppressed(last_alert_at, now, cfg.min_alert_interval_sec) {
+                suppress_alert(
+                    &mut self.alert_suppressed_note,
+                    last_alert_at,
+                    now,
+                    cfg.min_alert_interval_sec,
+                    "смерть",
+                );
+                continue;
+            }
+
+            let result = if error.is_some() {
+                Err(())
+            } else {
+                Ok(confirmed)
+            };
+            let should_send = if alert_requires_resurrection(hp) {
+                apply_resurrection_result(st, result, error.as_deref(), hp, now)
+            } else {
+                st.death_hold = false;
+                st.resurrection_fail_streak = 0;
+                st.resurrection_fail_open = false;
+                true
+            };
+            if !should_send {
+                continue;
+            }
+
+            let token = cfg.token.trim().to_string();
+            let chat_id = cfg.chat_id.trim().to_string();
+            if token.is_empty() || chat_id.is_empty() {
+                st.armed = false;
+                st.retry_pending = true;
+                st.next_retry = Some(now + Duration::from_secs(5));
+                st.last_ack_ok = None;
+                st.last_error =
+                    Some("Не заданы токен бота или Chat ID — уведомление не отправлено".into());
+                continue;
+            }
+
+            fire_death_alert(
+                &self.tg_tx,
+                &self.ocr_request_tx,
+                st,
+                &w,
+                cfg.enable_killer_ocr,
+                cfg.chat_region.as_ref(),
+                &cfg.ocr_language,
+                hp,
+                disc_seen,
+                token,
+                chat_id,
+                now,
+            );
+        }
+    }
+
+    fn handle_killer_response(
+        &mut self,
+        hwnd: usize,
+        request_id: u64,
+        name: Option<String>,
+        reason: Option<String>,
+    ) {
+        let Some(st) = self.states.get_mut(&hwnd) else {
+            return;
+        };
+        let Some(pending) = st.killer_ocr_pending else {
+            return;
+        };
+        if pending.request_id != request_id {
+            return;
+        }
+        st.killer_ocr_pending = None;
+
+        let current_pid = win::find_l2_windows()
+            .into_iter()
+            .find(|window| window.hwnd == hwnd)
+            .map(|window| window.pid);
+        if !killer_response_matches(
+            Some(pending.request_id),
+            request_id,
+            pending.pid,
+            current_pid,
+        ) || st.last_pid != pending.pid
+        {
+            return;
+        }
+
+        let Some(name) = name else {
+            let reason = reason.unwrap_or_else(|| "причина неизвестна".into());
+            eprintln!("[OCR] убийца не определён ({reason})");
+            return;
+        };
+
+        let cfg = self.shared.lock().map(|c| c.clone()).unwrap_or_default();
+        let token = cfg.token.trim().to_string();
+        let chat_id = cfg.chat_id.trim().to_string();
+        if token.is_empty() || chat_id.is_empty() {
+            eprintln!("[OCR] имя убийцы распознано, но follow-up не отправлен: не заданы токен бота или Chat ID");
+            return;
+        }
+        let request = TelegramRequest {
+            id: telegram::next_request_id(),
+            kind: TgKind::KillerFollowUp,
+            token,
+            chat_id,
+            text: killer_follow_up_text(&name, pending.pid),
+            notify_monitor: false,
+            client_key: None,
+            photo: None,
+        };
+        if let Err(error) = self.tg_tx.send(request) {
+            eprintln!("[OCR] не удалось поставить follow-up об убийце в очередь Telegram: {error}");
+        }
+    }
+
     fn handle_acks(&mut self, now: Instant) {
         while let Ok(res) = self.ack_rx.try_recv() {
             match (res.kind, res.client_key) {
@@ -869,12 +1510,12 @@ impl MonitorEngine {
                         st.next_retry = None;
                         st.last_error = None;
                         st.last_ack_ok = Some(true);
+                        st.last_alert_at = Some(now);
                     } else {
                         st.retry_pending = true;
                         st.last_ack_ok = Some(false);
                         let attempts = st.attempts.max(1);
-                        let secs = (3 * attempts).min(15) as u64;
-                        st.next_retry = Some(now + Duration::from_secs(secs));
+                        st.next_retry = Some(now + retry_delay(res.retry_after, attempts));
                         st.last_error = Some(
                             res.error
                                 .clone()
@@ -903,8 +1544,7 @@ impl MonitorEngine {
                             st.retry_pending = true;
                             st.last_ack_ok = Some(false);
                             let attempts = st.attempts.max(1);
-                            let secs = (3 * attempts).min(15) as u64;
-                            st.next_retry = Some(now + Duration::from_secs(secs));
+                            st.next_retry = Some(now + retry_delay(res.retry_after, attempts));
                             st.last_error = Some(
                                 res.error
                                     .clone()
@@ -926,16 +1566,18 @@ impl MonitorEngine {
                         st.disconnect_attempts = 0;
                         st.disconnect_next_retry = None;
                         st.disconnect_last_error = None;
+                        st.last_alert_at = Some(now);
                         eprintln!("[DISCONNECT] delivered (hwnd 0x{:X})", hwnd);
                     } else {
                         st.disconnect_retry_pending = true;
                         let attempts = st.disconnect_attempts.max(1);
-                        let secs = (3 * attempts).min(15) as u64;
+                        let delay = retry_delay(res.retry_after, attempts);
+                        let secs = delay.as_secs();
                         let err = res
                             .error
                             .clone()
                             .unwrap_or_else(|| "неизвестная ошибка Telegram".into());
-                        st.disconnect_next_retry = Some(now + Duration::from_secs(secs));
+                        st.disconnect_next_retry = Some(now + delay);
                         st.disconnect_last_error = Some(err.clone());
                         eprintln!(
                             "[DISCONNECT] delivery failed (hwnd 0x{:X}): {err} — retry in {secs}s",
@@ -961,8 +1603,8 @@ impl MonitorEngine {
                         } else {
                             st.disconnect_retry_pending = true;
                             let attempts = st.disconnect_attempts.max(1);
-                            let secs = (3 * attempts).min(15) as u64;
-                            st.disconnect_next_retry = Some(now + Duration::from_secs(secs));
+                            st.disconnect_next_retry =
+                                Some(now + retry_delay(res.retry_after, attempts));
                             st.disconnect_last_error = Some(
                                 res.error
                                     .clone()
@@ -992,7 +1634,20 @@ impl MonitorEngine {
             .unwrap_or(false);
         if retry_due {
             if let Some(event) = self.last_test_event.clone() {
-                self.run_test_death(event, now, true);
+                if test_retry_expired(event.created, now) {
+                    let message = "Тест не доставлен: истёк лимит повторов (2 мин)";
+                    if let Some(st) = self.test_state.as_mut() {
+                        st.retry_pending = false;
+                        st.next_retry = None;
+                        st.attempts = 0;
+                        st.last_ack_ok = Some(false);
+                        st.last_error = Some(message.into());
+                    }
+                    eprintln!("[TEST] {message}");
+                    reject_test(&self.ui_tx, message);
+                } else {
+                    self.run_test_death(event, now, true);
+                }
             }
         }
 
@@ -1041,11 +1696,11 @@ impl MonitorEngine {
     fn run_test_ocr(&mut self) {
         let cfg = self.shared.lock().map(|c| c.clone()).unwrap_or_default();
         let Some(region) = cfg.chat_region.clone() else {
-            send_test_ocr(
-                &self.ui_tx,
+            self.send_test_ocr(
                 "Область чата не выбрана".to_string(),
                 None,
                 0,
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1055,11 +1710,11 @@ impl MonitorEngine {
         };
         let windows = win::find_l2_windows();
         let Some(w) = windows.first() else {
-            send_test_ocr(
-                &self.ui_tx,
+            self.send_test_ocr(
                 "Окно Lineage II не найдено — запустите игру и попробуйте снова.".to_string(),
                 None,
                 0,
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1068,11 +1723,11 @@ impl MonitorEngine {
             return;
         };
         let Some((cx, cy, cw, ch)) = resolve_chat_rect(&w, &region) else {
-            send_test_ocr(
-                &self.ui_tx,
-                "Область чата слишком мала (<8×8 px) — увеличьте область.".to_string(),
+            self.send_test_ocr(
+                "Область чата не подходит этому окну или слишком мала (<8×8 px).".to_string(),
                 None,
                 0,
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1081,11 +1736,11 @@ impl MonitorEngine {
             return;
         };
         let Some(img) = win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) else {
-            send_test_ocr(
-                &self.ui_tx,
+            self.send_test_ocr(
                 "Не удалось снять область чата (окно вне экрана или GDI недоступен).".to_string(),
                 None,
                 0,
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1093,9 +1748,38 @@ impl MonitorEngine {
             self.ctx.request_repaint();
             return;
         };
-        // Время распознавания меряем вокруг самого OCR (до/после вызова).
-        let started = Instant::now();
-        match crate::ocr::recognize_text(&img.bgra, img.width, img.height, &cfg.ocr_language) {
+        // Распознавание уходит в OCR-воркер: блокирующие WinRT-ожидания
+        // (join/бывший get) выполняются только на его потоке, не на потоке
+        // монитора и не на UI-потоке. Ответ придёт в poll_ocr_responses.
+        let request = OcrRequest::Test {
+            bgra: img.bgra,
+            w: img.width,
+            h: img.height,
+            lang: cfg.ocr_language,
+        };
+        if self.ocr_request_tx.send(request).is_err() {
+            eprintln!("[OCR] Тест: OCR-воркер недоступен");
+            self.send_test_ocr(
+                "OCR-воркер недоступен. Перезапустите программу.".to_string(),
+                None,
+                0,
+                "движок не создан".to_string(),
+                String::new(),
+                String::new(),
+                "ошибка".to_string(),
+            );
+            self.ctx.request_repaint();
+        }
+    }
+
+    /// Завершение «Теста OCR»: форматирует ответ OCR-воркера, пишет
+    /// диагностику (бэкенд + время) в лог и отправляет результат в UI.
+    fn finish_test_ocr(
+        &mut self,
+        result: Result<crate::ocr::OcrOutcome, String>,
+        millis: u128,
+    ) {
+        match result {
             Ok(crate::ocr::OcrOutcome {
                 text,
                 engines,
@@ -1104,10 +1788,13 @@ impl MonitorEngine {
                 frame_proc,
                 preview,
                 stats,
+                backend,
+                millis: ocr_millis,
             }) => {
-                let millis = started.elapsed().as_millis();
+                let millis = if millis == 0 { ocr_millis } else { millis };
                 eprintln!(
-                    "[OCR] Тест: распознано {} символов за {} мс, язык [{}], кадр {}→{} px, движков {}",
+                    "[OCR] Тест: бэкенд={}, распознано {} символов за {} мс, язык [{}], кадр {}→{} px, движков {}",
+                    backend,
                     text.chars().count(),
                     millis,
                     langs,
@@ -1178,19 +1865,21 @@ impl MonitorEngine {
                 let payload = format!("{raw}\n{killer_line}");
                 // Превью — именно тот кадр, что ушёл в OCR (после grayscale/
                 // инверсии/контраста/апскейла/padding), а не исходный кроп.
-                send_test_ocr(
-                    &self.ui_tx,
+                self.send_test_ocr(
                     payload,
                     Some(preview),
                     millis,
                     langs,
                     frame,
                     stats,
+                    backend.to_string(),
                 );
             }
             Err(e) => {
-                let millis = started.elapsed().as_millis();
-                eprintln!("[OCR] Тест: ошибка распознавания: {e}");
+                eprintln!(
+                    "[OCR] Тест: ошибка распознавания за {} мс (бэкенд не определён): {e}",
+                    millis
+                );
                 // Доступные языки OCR из диагностики — в строку «Язык: …»,
                 // чтобы в UI было видно и список, и что движок не создан.
                 let avail = crate::ocr::available_langs_from_error(&e);
@@ -1199,18 +1888,37 @@ impl MonitorEngine {
                 } else {
                     format!("движок не создан; доступны: {avail}")
                 };
-                send_test_ocr(
-                    &self.ui_tx,
+                self.send_test_ocr(
                     format!("Ошибка OCR: {e}"),
                     None,
                     millis,
                     langs,
                     String::new(),
                     String::new(),
+                    "ошибка".to_string(),
                 );
             }
         }
         self.ctx.request_repaint();
+    }
+
+    /// Сообщает интерфейсу результат кнопки «Тест OCR»: распознанный текст
+    /// или причину, превью, время (мс), язык, кадр, статистику и бэкенд.
+    // Вызов один: UI-событие TestOcrResult принимает ровно эти поля.
+    #[allow(clippy::too_many_arguments)]
+    fn send_test_ocr(
+        &self,
+        text: String,
+        preview: Option<(Vec<u8>, usize, usize)>,
+        millis: u128,
+        langs: String,
+        frame: String,
+        stats: String,
+        backend: String,
+    ) {
+        let _ = self.ui_tx.send(UiEvent::TestOcrResult(
+            text, preview, millis, langs, frame, stats, backend,
+        ));
     }
 
     /// Тестовая «смерть» через боевой конвейер: реальный скриншот области
@@ -1296,7 +2004,7 @@ impl MonitorEngine {
         let region_used = cfg
             .scan_region
             .as_ref()
-            .filter(|r| r.window_title.is_empty() || w.title.eq_ignore_ascii_case(&r.window_title));
+            .filter(|r| region_title_matches(&r.window_title, &w.title));
         let (ox, oy, cw, ch) = resolve_scan_rect(w, region_used, cfg.hp_region);
         let Some(crop) = win::capture_screen_region(w.origin_x + ox, w.origin_y + oy, cw, ch)
         else {
@@ -1629,9 +2337,9 @@ impl MonitorEngine {
 
         let mut detected: Vec<(L2Window, HudDetection)> = Vec::new();
         let enable_disc = cfg.enable_disconnect_detection;
-        // В этом скане видно окно «Переподключения» (для объединения смерти и
-        // дисконнекта в одно сообщение).
-        let mut disc_seen_any = false;
+        // HWND окон с видимым диалогом «Переподключение».
+        let mut disc_seen: HashSet<usize> = HashSet::new();
+        let mut disconnect_confirming = false;
         // Заметка «подавлено по интервалу» перестраивается каждым сканом.
         self.alert_suppressed_note = None;
         for w in &windows {
@@ -1687,15 +2395,26 @@ impl MonitorEngine {
                     .is_some_and(|i| detect_disconnect(&i.bgra, i.width, i.height));
                 // Решения о подавлении принимаются ДО взятия мутабельного
                 // доступа к состоянию (иначе конфликтовать borrow'ы).
-                let death_due = self.death_due_now(&detected);
-                let interval_ok = self.alert_interval_ok(now, cfg.min_alert_interval_sec);
+                let death_due = death_due_now(&self.states, w.hwnd);
+                let interval_ok = !alert_interval_suppressed(
+                    self.states.get(&w.hwnd).and_then(|st| st.last_alert_at),
+                    now,
+                    cfg.min_alert_interval_sec,
+                );
                 let st = self.states.entry(w.hwnd).or_insert_with(ClientState::new);
                 if seen {
-                    disc_seen_any = true;
+                    disc_seen.insert(w.hwnd);
                     st.disconnect_missing = 0;
+                    let disconnect_confirmed = st.track_disconnect_seen(true);
+                    if !disconnect_confirmed && st.disconnect_armed && !st.disconnect_awaiting {
+                        disconnect_confirming = true;
+                    }
                     let retry_due = st.disconnect_retry_pending
                         && st.disconnect_next_retry.is_none_or(|t| now >= t);
-                    if !st.disconnect_awaiting && (st.disconnect_armed || retry_due) {
+                    if disconnect_confirmed
+                        && !st.disconnect_awaiting
+                        && (st.disconnect_armed || retry_due)
+                    {
                         let token = cfg.token.trim().to_string();
                         let chat_id = cfg.chat_id.trim().to_string();
                         if token.is_empty() || chat_id.is_empty() {
@@ -1714,7 +2433,7 @@ impl MonitorEngine {
                             // не дублируется.
                             suppress_alert(
                                 &mut self.alert_suppressed_note,
-                                self.last_alert_time,
+                                st.last_alert_at,
                                 now,
                                 cfg.min_alert_interval_sec,
                                 "дисконнект (объединён с тревогой смерти)",
@@ -1722,7 +2441,7 @@ impl MonitorEngine {
                         } else if !interval_ok {
                             suppress_alert(
                                 &mut self.alert_suppressed_note,
-                                self.last_alert_time,
+                                st.last_alert_at,
                                 now,
                                 cfg.min_alert_interval_sec,
                                 "дисконнект",
@@ -1745,7 +2464,7 @@ impl MonitorEngine {
                                 height: img.height,
                                 bgra: img.bgra,
                             });
-                            let disc_fired = fire_disconnect(
+                            fire_disconnect(
                                 &self.tg_tx,
                                 st,
                                 TgKind::Disconnect,
@@ -1756,12 +2475,10 @@ impl MonitorEngine {
                                 Some(photo),
                                 now,
                             );
-                            if disc_fired {
-                                self.last_alert_time = Some(now);
-                            }
                         }
                     }
                 } else {
+                    st.track_disconnect_seen(false);
                     // Окно перекрыто/свёрнуто, захват не удался или диалог
                     // исчез: через DISCONNECT_REARM_SCANS сканов взводим
                     // триггер, чтобы следующее появление снова вызвало
@@ -1784,8 +2501,13 @@ impl MonitorEngine {
             if !detected_hwnds.contains(&hwnd) {
                 st.low_streak = 0;
                 st.high_streak = 0;
+                st.last_hp_percent = None;
                 st.missing_streak = st.missing_streak.saturating_add(1);
                 let window_gone = !all_hwnds.contains(&hwnd);
+                if window_gone {
+                    st.reset_resurrection_in_flight();
+                    st.killer_ocr_pending = None;
+                }
                 let rearm_after = if window_gone {
                     CLOSED_REARM_SCANS
                 } else {
@@ -1805,7 +2527,11 @@ impl MonitorEngine {
             let hp = d.hp_percent;
             // Решение о подавлении по интервалу — до мутабельного доступа
             // к состоянию (иначе конфликтовать borrow'ы).
-            let interval_ok = self.alert_interval_ok(now, cfg.min_alert_interval_sec);
+            let interval_ok = !alert_interval_suppressed(
+                self.states.get(&w.hwnd).and_then(|st| st.last_alert_at),
+                now,
+                cfg.min_alert_interval_sec,
+            );
             let st = self.states.entry(w.hwnd).or_insert_with(ClientState::new);
             st.missing_streak = 0;
             // Смена PID окна (персонаж/окно сменились) снимает защёлку смерти.
@@ -1837,129 +2563,91 @@ impl MonitorEngine {
                     st.last_error =
                         Some("Не заданы токен бота или Chat ID — уведомление не отправлено".into());
                 } else if !interval_ok {
-                    // Глобальный минимальный интервал: тревога не отправляется,
+                    // Минимальный интервал этого окна: тревога не отправляется,
                     // взвод остаётся — выстрелит, когда интервал истечёт.
                     suppress_alert(
                         &mut self.alert_suppressed_note,
-                        self.last_alert_time,
+                        st.last_alert_at,
                         now,
                         cfg.min_alert_interval_sec,
                         "смерть",
                     );
-                } else if !st.resurrection_check_due(now) {
-                    // Удержание ложной смерти: окно «Воскрешение» ещё не
-                    // подтверждено, таймер перепроверки не истёк — OCR не дёргаем.
                 } else {
-                    // Подтверждение НАСТОЯЩЕЙ смерти окном «Воскрешение»:
-                    // при HP 0% без окна (баг/телепорт/ресинк — персонаж
-                    // жив) ложное уведомление не отправляем; перепроверка
-                    // окна раз в RESURRECTION_RECHECK.
-                    st.resurrection_check_at = Some(now + RESURRECTION_RECHECK);
-                    let confirmed = match resurrection_dialog_present(w, &cfg.ocr_language) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            eprintln!("[RESURRECTION] проверка окна «Воскрешение» не удалась: {e} — тревога отложена");
-                            false
-                        }
-                    };
-                    if !confirmed {
-                        st.death_hold = true;
-                        eprintln!(
-                            "[RESURRECTION] HP {:.1}%, но окна «Воскрешение» нет — ложная смерть (баг/телепорт/ресинк), тревога отложена, перепроверка через 1 с",
-                            hp
-                        );
-                    } else {
-                        st.death_hold = false;
-                        // Определение убийцы (OCR): ТОЛЬКО здесь, в цепочке
-                        // подтверждённой смерти (защёлка death_latched гарантирует
-                        // один прогон на событие) — на обычных сканах OCR не
-                        // вызывается. При enable_killer_ocr=false блок не
-                        // выполняется вовсе: ни захвата, ни процесса PowerShell,
-                        // текст тревоги остаётся прежним.
-                        let killer: Option<String> = if cfg.enable_killer_ocr {
-                            match cfg.chat_region.as_ref() {
-                                Some(region) => match resolve_chat_rect(w, region) {
-                                    Some((cx, cy, cw, ch)) => {
-                                        match win::capture_screen_region(
-                                            w.origin_x + cx,
-                                            w.origin_y + cy,
-                                            cw,
-                                            ch,
-                                        ) {
-                                            Some(img) => {
-                                                let (name, reason) = crate::ocr::detect_killer(
-                                                    true,
-                                                    &img.bgra,
-                                                    img.width,
-                                                    img.height,
-                                                    &cfg.ocr_language,
-                                                );
-                                                if name.is_none() {
-                                                    let why = reason.unwrap_or_else(|| {
-                                                        "причина неизвестна".into()
-                                                    });
-                                                    eprintln!("[OCR] убийца не определён ({why}) — уведомление отправлено без строки «Убийца»");
-                                                }
-                                                name
-                                            }
-                                            None => {
-                                                eprintln!("[OCR] захват области чата не удался — уведомление отправлено без убийцы");
-                                                None
-                                            }
-                                        }
+                    let mut send_alert = true;
+                    if alert_requires_resurrection(hp) && !retry_due {
+                        send_alert = false;
+                        if !st.resurrection_in_flight && st.resurrection_check_due(now) {
+                            st.resurrection_check_at = Some(now + RESURRECTION_RECHECK);
+                            st.resurrection_disc_seen = disc_seen.contains(&w.hwnd);
+                            match capture_resurrection_frame(w) {
+                                Ok((bgra, width, height)) => {
+                                    let request = OcrRequest::Resurrection {
+                                        hwnd: w.hwnd,
+                                        bgra,
+                                        w: width,
+                                        h: height,
+                                        lang: cfg.ocr_language.clone(),
+                                    };
+                                    if let Err(e) = self.ocr_request_tx.send(request) {
+                                        let error = e.to_string();
+                                        send_alert = apply_resurrection_result(
+                                            st,
+                                            Err(()),
+                                            Some(&error),
+                                            hp,
+                                            now,
+                                        );
+                                    } else {
+                                        st.resurrection_in_flight = true;
                                     }
-                                    None => {
-                                        eprintln!("[OCR] область чата меньше 8×8 px — уведомление отправлено без убийцы");
-                                        None
-                                    }
-                                },
-                                None => {
-                                    eprintln!("[OCR] область чата не выбрана — уведомление отправлено без убийцы");
-                                    None
+                                }
+                                Err(e) => {
+                                    send_alert =
+                                        apply_resurrection_result(st, Err(()), Some(&e), hp, now);
                                 }
                             }
-                        } else {
-                            None
-                        };
-                        let text = merged_death_text(hp, w.pid, disc_seen_any, killer.as_deref());
-                        // Полный кадр клиента — только в память, для отправки фото в Telegram.
-                        let photo = win::capture_screen_region(
-                            w.origin_x, w.origin_y, w.client_w, w.client_h,
-                        )
-                        .map(|img| {
-                            Arc::new(RawFrame {
-                                width: img.width,
-                                height: img.height,
-                                bgra: img.bgra,
-                            })
-                        });
-                        // Тот же боевой пайплайн, что и у тестовой «смерти».
-                        let death_fired = fire_alert(
+                        }
+                    } else {
+                        st.death_hold = false;
+                        st.resurrection_fail_streak = 0;
+                    }
+                    if send_alert {
+                        fire_death_alert(
                             &self.tg_tx,
+                            &self.ocr_request_tx,
                             st,
-                            TgKind::LiveAlert,
-                            w.hwnd,
+                            w,
+                            cfg.enable_killer_ocr,
+                            cfg.chat_region.as_ref(),
+                            &cfg.ocr_language,
+                            hp,
+                            disc_seen.contains(&w.hwnd),
                             token,
                             chat_id,
-                            text,
-                            photo,
                             now,
                         );
-                        if death_fired {
-                            self.last_alert_time = Some(now);
-                        }
                     }
                 }
             }
         }
 
-        // Забываем состояния давно закрытых окон (кроме тех, что ждут ответа Telegram).
+        // Забываем старые состояния; не удаляем окно с ожидающим дисконнектом.
         let states = &mut self.states;
         states.retain(|hwnd, st| {
-            all_hwnds.contains(hwnd) || st.missing_streak < PRUNE_SCANS || st.awaiting_ack
+            state_should_retain(
+                all_hwnds.contains(hwnd),
+                st.missing_streak,
+                st.awaiting_ack,
+                st.disconnect_awaiting,
+            )
         });
 
         let mut status = self.build_status(&windows, &detected);
+        if disconnect_confirming {
+            status.state = MonitorState::LowHpConfirming;
+            status.severity = Severity::Warn;
+            status.headline = "Окно Переподключение обнаружено, подтверждение…".into();
+        }
         if let Some(note) = &self.alert_suppressed_note {
             status.detail.push_str("\n");
             status.detail.push_str(note);
@@ -1968,28 +2656,13 @@ impl MonitorEngine {
         self.ctx.request_repaint();
     }
 
-    /// Минимальный интервал между тревогами истёк: можно отправлять тревогу.
-    fn alert_interval_ok(&self, now: Instant, min_sec: u32) -> bool {
-        !alert_interval_suppressed(self.last_alert_time, now, min_sec)
-    }
-
-    /// Тревога смерти выстрелит в этом скане (для объединения дисконнекта в
-    /// одно сообщение): HP низкий, защёлка не висит, взвод есть, серия подтверждена.
-    fn death_due_now(&self, detected: &[(L2Window, HudDetection)]) -> bool {
-        detected.iter().any(|(w, d)| {
-            d.hp_percent < HP_ALERT_PERCENT
-                && self.states.get(&w.hwnd).is_some_and(|st| {
-                    death_state_due(st) && st.low_streak.saturating_add(1) >= CONFIRM_SCANS
-                })
-        })
-    }
-
     fn build_status(
         &self,
         windows: &[L2Window],
         detected: &[(L2Window, HudDetection)],
     ) -> MonitorStatus {
         let updated = win::local_time_hms();
+        let clients = client_statuses(windows, detected, &self.states);
 
         if windows.is_empty() {
             return MonitorStatus {
@@ -2000,6 +2673,7 @@ impl MonitorEngine {
                 hp_percent: None,
                 pid: None,
                 updated,
+                clients,
             };
         }
 
@@ -2022,6 +2696,7 @@ impl MonitorEngine {
                 hp_percent: None,
                 pid: Some(w.pid),
                 updated,
+                clients,
             };
         }
 
@@ -2111,11 +2786,16 @@ impl MonitorEngine {
             (Severity::Ok, "Мониторинг активен".to_string())
         };
 
-        let detail = if extra.is_empty() {
+        let mut detail = if extra.is_empty() {
             base
         } else {
             format!("{base} • {extra}")
         };
+        if st.is_some_and(|s| s.resurrection_fail_open) {
+            detail.push_str(
+                " • окно Воскрешение не подтверждено (OCR недоступен), отправляю без подтверждения",
+            );
+        }
 
         let state = if hp < HP_ALERT_PERCENT {
             match st {
@@ -2142,6 +2822,7 @@ impl MonitorEngine {
             hp_percent: Some(hp),
             pid: Some(primary_w.pid),
             updated,
+            clients,
         }
     }
 }
@@ -2149,6 +2830,157 @@ impl MonitorEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_statuses_snapshot_lists_all_windows() {
+        let win = |hwnd: usize, pid: u32, title: &str| L2Window {
+            hwnd,
+            pid,
+            title: title.to_string(),
+            origin_x: 0,
+            origin_y: 0,
+            client_w: 1920,
+            client_h: 1080,
+        };
+        let det = |hp: f32| HudDetection {
+            hp_percent: hp,
+            bar_width: 100,
+            bar_height: 10,
+            hp_rect: BarRect { x0: 0, y0: 0, x1: 0, y1: 0 },
+            cp_rect: BarRect { x0: 0, y0: 0, x1: 0, y1: 0 },
+            mp_rect: BarRect { x0: 0, y0: 0, x1: 0, y1: 0 },
+            score: 1.0,
+        };
+        let w1 = win(0x10, 1001, "L2 One");
+        let w2 = win(0x20, 1002, "L2 Two");
+        let w3 = win(0x30, 1003, "L2 Three");
+        let windows = vec![w1.clone(), w2.clone(), w3.clone()];
+        let detected = vec![(w1.clone(), det(5.0)), (w2.clone(), det(80.0))];
+        let mut low = ClientState::new();
+        low.awaiting_ack = true;
+        let ok = ClientState::new();
+        let states = HashMap::from([(w1.hwnd, low), (w2.hwnd, ok)]);
+
+        let snap = client_statuses(&windows, &detected, &states);
+
+        assert_eq!(snap.len(), 3);
+        assert_eq!(snap[0].hwnd, 0x10);
+        assert_eq!(snap[0].title, "L2 One");
+        assert_eq!(snap[0].pid, 1001);
+        assert_eq!(snap[0].hp_percent, Some(5.0));
+        assert_eq!(snap[0].state, MonitorState::SendingAlert);
+        assert!(snap[0].headline.contains("Telegram"));
+        assert_eq!(snap[1].hwnd, 0x20);
+        assert_eq!(snap[1].hp_percent, Some(80.0));
+        assert_eq!(snap[1].state, MonitorState::Monitoring);
+        assert_eq!(snap[2].hwnd, 0x30);
+        assert_eq!(snap[2].hp_percent, None);
+        assert_eq!(snap[2].state, MonitorState::HudNotFound);
+        assert_eq!(snap[2].headline, "HUD не найден");
+    }
+
+    #[test]
+    fn state_should_retain_obeys_window_and_ack_limits() {
+        assert!(state_should_retain(true, PRUNE_SCANS * 20, false, false));
+        assert!(state_should_retain(false, PRUNE_SCANS - 1, false, false));
+        assert!(state_should_retain(false, PRUNE_SCANS * 20, false, true));
+        assert!(state_should_retain(
+            false,
+            PRUNE_SCANS * 10 - 1,
+            true,
+            false
+        ));
+        assert!(!state_should_retain(false, PRUNE_SCANS * 10, true, false));
+        assert!(!state_should_retain(
+            false,
+            PRUNE_SCANS * 10 + 1,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn region_title_matches_any_matching_or_empty_title() {
+        assert!(region_title_matches("", "Lineage II"));
+        assert!(region_title_matches("Lineage II", "Lineage II"));
+        assert!(region_title_matches("lineage ii", "Lineage II"));
+        assert!(!region_title_matches("Другой клиент", "Lineage II"));
+    }
+
+    #[test]
+    fn retry_delay_honors_rate_limit_and_keeps_regular_backoff() {
+        assert_eq!(retry_delay(Some(30), 1), Duration::from_secs(30));
+        assert_eq!(retry_delay(Some(0), 1), Duration::from_secs(1));
+        assert_eq!(retry_delay(None, 2), Duration::from_secs(6));
+        assert_eq!(retry_delay(None, 10), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn hud_check_points_include_centers_and_inner_edges() {
+        let hp = BarRect {
+            x0: 10,
+            y0: 20,
+            x1: 50,
+            y1: 24,
+        };
+        let mp = BarRect {
+            x0: 12,
+            y0: 40,
+            x1: 52,
+            y1: 44,
+        };
+        assert_eq!(
+            hud_check_points(&hp, &mp, 100, 80),
+            vec![(30, 22), (32, 42), (12, 22), (48, 22), (14, 42), (50, 42)]
+        );
+    }
+
+    #[test]
+    fn hud_check_points_clamp_to_client_bounds() {
+        let hp = BarRect {
+            x0: -5,
+            y0: -8,
+            x1: 102,
+            y1: 84,
+        };
+        let mp = BarRect {
+            x0: 98,
+            y0: 75,
+            x1: 120,
+            y1: 90,
+        };
+        let points = hud_check_points(&hp, &mp, 100, 80);
+
+        assert!(points
+            .iter()
+            .all(|(x, y)| (0..100).contains(x) && (0..80).contains(y)));
+        assert_eq!(points[2], (0, 38));
+        assert_eq!(points[3], (99, 38));
+        assert_eq!(points[4], (99, 79));
+        assert_eq!(points[5], (99, 79));
+    }
+
+    #[test]
+    fn test_retry_expired_checks_ttl_boundary() {
+        let created = Instant::now();
+        assert!(!test_retry_expired(
+            created,
+            created + TEST_RETRY_TTL - Duration::from_secs(1)
+        ));
+        assert!(!test_retry_expired(created, created + TEST_RETRY_TTL));
+        assert!(test_retry_expired(
+            created,
+            created + TEST_RETRY_TTL + Duration::from_nanos(1)
+        ));
+    }
+
+    #[test]
+    fn alert_requires_resurrection_only_below_one_percent() {
+        assert!(alert_requires_resurrection(0.0));
+        assert!(alert_requires_resurrection(0.4));
+        assert!(!alert_requires_resurrection(1.0));
+        assert!(!alert_requires_resurrection(10.0));
+    }
 
     #[test]
     fn death_latch_blocks_repeats_until_hp_recovers() {
@@ -2193,10 +3025,15 @@ mod tests {
         let mut st = ClientState::new();
         st.note_pid(111);
         st.death_latched = true;
+        st.disconnect_seen_streak = 1;
         st.note_pid(222);
         assert!(
             !st.death_latched,
             "смена PID (персонаж/окно) снимает защёлку"
+        );
+        assert_eq!(
+            st.disconnect_seen_streak, 0,
+            "смена PID сбрасывает серию обнаружения дисконнекта"
         );
         st.death_latched = true;
         st.note_pid(222);
@@ -2218,6 +3055,60 @@ mod tests {
             now,
             300
         ));
+    }
+
+    #[test]
+    fn client_alert_intervals_are_independent() {
+        let now = Instant::now();
+        let mut client_a = ClientState::new();
+        let client_b = ClientState::new();
+        client_a.last_alert_at = Some(now);
+
+        assert!(alert_interval_suppressed(client_a.last_alert_at, now, 300));
+        assert!(!alert_interval_suppressed(client_b.last_alert_at, now, 300));
+    }
+
+    #[test]
+    fn death_due_now_only_checks_the_requested_window() {
+        let hwnd_a = 1;
+        let hwnd_b = 2;
+        let mut client_a = ClientState::new();
+        client_a.low_streak = CONFIRM_SCANS - 1;
+        let client_b = ClientState::new();
+        let states = HashMap::from([(hwnd_a, client_a), (hwnd_b, client_b)]);
+
+        assert!(death_due_now(&states, hwnd_a), "взведённое окно A готово");
+        assert!(
+            !death_due_now(&states, hwnd_b),
+            "окно B не должно объединяться"
+        );
+    }
+
+    #[test]
+    fn disconnect_requires_two_consecutive_scans() {
+        let mut st = ClientState::new();
+        assert!(
+            !st.track_disconnect_seen(true),
+            "после одного скана тревогу не отправляем"
+        );
+        assert_eq!(st.disconnect_seen_streak, 1);
+        assert!(
+            st.track_disconnect_seen(true),
+            "после двух подряд сканов окно подтверждено"
+        );
+        assert_eq!(st.disconnect_seen_streak, 2);
+        assert!(
+            !st.track_disconnect_seen(false),
+            "пропуск сбрасывает серию и подтверждение"
+        );
+        assert_eq!(st.disconnect_seen_streak, 0);
+
+        st.track_disconnect_seen(true);
+        st.rearm_disconnect();
+        assert_eq!(
+            st.disconnect_seen_streak, 0,
+            "перевзвод сбрасывает серию обнаружения"
+        );
     }
 
     #[test]
@@ -2253,6 +3144,21 @@ mod tests {
     }
 
     #[test]
+    fn killer_follow_up_message_has_expected_format() {
+        assert_eq!(
+            killer_follow_up_text("Барон Сир", 6088),
+            "Убийца: Барон Сир (клиент L2 PID 6088)"
+        );
+    }
+
+    #[test]
+    fn killer_response_is_ignored_when_pid_changes() {
+        assert!(killer_response_matches(Some(7), 7, 6088, Some(6088)));
+        assert!(!killer_response_matches(Some(7), 7, 6088, Some(9001)));
+        assert!(!killer_response_matches(Some(7), 7, 6088, None));
+    }
+
+    #[test]
     fn death_state_due_blocked_by_hold_latch_and_awaiting() {
         let mut st = ClientState::new();
         st.armed = true;
@@ -2278,30 +3184,73 @@ mod tests {
         let now = Instant::now();
         let mut st = ClientState::new();
         st.death_hold = true;
+        st.resurrection_in_flight = true;
+        st.resurrection_fail_streak = 3;
         st.resurrection_check_at = Some(now);
         // Восстановление HP снимает удержание и таймер.
         st.track_hp(40.0);
         assert!(!st.death_hold, "восстановление HP снимает удержание");
+        assert!(
+            !st.resurrection_in_flight,
+            "восстановление HP сбрасывает OCR-запрос"
+        );
+        assert_eq!(
+            st.resurrection_fail_streak, 0,
+            "восстановление HP сбрасывает счётчик ошибок OCR"
+        );
         assert!(
             st.resurrection_check_at.is_none(),
             "таймер снят вместе с удержанием"
         );
         // Перевзвод тоже снимает.
         st.death_hold = true;
+        st.resurrection_in_flight = true;
+        st.resurrection_fail_streak = 3;
         st.resurrection_check_at = Some(now);
         st.rearm();
         assert!(
             !st.death_hold && st.resurrection_check_at.is_none(),
             "rearm снимает удержание"
         );
+        assert!(!st.resurrection_in_flight, "rearm сбрасывает OCR-запрос");
+        assert_eq!(
+            st.resurrection_fail_streak, 0,
+            "rearm сбрасывает счётчик ошибок OCR"
+        );
         // Смена PID снимает.
         st.note_pid(111);
         st.death_hold = true;
+        st.resurrection_in_flight = true;
+        st.resurrection_fail_streak = 3;
         st.resurrection_check_at = Some(now);
         st.note_pid(222);
         assert!(
             !st.death_hold,
             "смена PID (персонаж/окно) снимает удержание"
+        );
+        assert!(
+            !st.resurrection_in_flight,
+            "смена PID сбрасывает OCR-запрос"
+        );
+        assert_eq!(
+            st.resurrection_fail_streak, 0,
+            "смена PID сбрасывает счётчик ошибок OCR"
+        );
+    }
+
+    #[test]
+    fn resurrection_response_action_handles_confirmed_and_fail_open() {
+        assert_eq!(
+            resurrection_response_action(Ok(true), 4),
+            ResurrectionAction::Confirmed
+        );
+        assert_eq!(
+            resurrection_response_action(Ok(false), 0),
+            ResurrectionAction::Hold(1)
+        );
+        assert_eq!(
+            resurrection_response_action(Err(()), RESURRECTION_FAIL_OPEN - 1),
+            ResurrectionAction::FailOpen
         );
     }
 

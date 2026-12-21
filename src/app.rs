@@ -307,20 +307,22 @@ impl L2NotifierApp {
                         });
                     }
                 }
-                UiEvent::TestOcrResult(text, preview, millis, langs, frame, stats) => {
-                    // Результат «Тест OCR»: язык + размер кадра до/после
-                    // предобработки + время + статистика яркости + сырой
-                    // распознанный текст (или причина) + итоговая строка
+                UiEvent::TestOcrResult(text, preview, millis, langs, frame, stats, backend) => {
+                    // Результат «Тест OCR»: бэкенд + язык + размер кадра
+                    // до/после предобработки + время + статистика яркости +
+                    // сырой распознанный текст (или причина) + итоговая строка
                     // убийцы/причины; при наличии кропа — мини-превью того
                     // кадра, что реально ушёл в OCR (BGRA→RGBA).
                     // Успех — когда монитор прислал кадр области (preview Some).
                     self.ocr_test_error = preview.is_none();
                     let mut display = text;
-                    if millis > 0 || !langs.is_empty() || !frame.is_empty() {
+                    if millis > 0 || !langs.is_empty() || !frame.is_empty() || !backend.is_empty()
+                    {
+                        let backend_part = if backend.is_empty() { "—".to_string() } else { backend };
                         let lang_part = if langs.is_empty() { "—".to_string() } else { langs };
                         let frame_part = if frame.is_empty() { "—".to_string() } else { frame };
                         display = format!(
-                            "Язык: {lang_part} • Кадр: {frame_part} px • Время: {millis} мс\n{display}"
+                            "Бэкенд: {backend_part} • Язык: {lang_part} • Кадр: {frame_part} px • Время: {millis} мс\n{display}"
                         );
                     }
                     if !stats.is_empty() {
@@ -437,9 +439,9 @@ impl L2NotifierApp {
                     self.pending_test = None;
                 }
             }
-            TgKind::Disconnect => {
-                // Реальный дисконнект: состоянием окна и повторами доставки
-                // управляет фоновый монитор; в UI отдельный статус не выводим.
+            TgKind::Disconnect | TgKind::KillerFollowUp => {
+                // Состоянием дисконнекта управляет монитор; follow-up не меняет
+                // результат доставки основной тревоги.
             }
             TgKind::LiveAlert => {
                 let out = if res.ok {
@@ -1444,6 +1446,7 @@ impl L2NotifierApp {
             let event = TestDeathEvent {
                 window_title: "TEST WINDOW (симуляция)".into(),
                 requested_at: SystemTime::now(),
+                created: Instant::now(),
                 bypass_cooldown: self.test_bypass_cooldown,
             };
             match self.test_tx.send(event) {
@@ -1682,6 +1685,54 @@ impl L2NotifierApp {
                     }
                 });
             });
+        });
+    }
+
+    /// Компактный список всех отслеживаемых клиентов L2: заголовок/PID, HP%
+    /// (зелёный/жёлтый/красный) и краткое состояние. Основная карточка HP выше
+    /// по-прежнему показывает первое проблемное окно.
+    fn clients_card(&self, ui: &mut egui::Ui) {
+        if self.status.clients.is_empty() {
+            return;
+        }
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!("КЛИЕНТЫ ({})", self.status.clients.len()))
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            ui.add_space(4.0);
+            for c in &self.status.clients {
+                let (hp_color, state_color) = match c.hp_percent {
+                    None => (DIM, DIM),
+                    Some(v) if v < HP_ALERT_PERCENT => (RED, RED),
+                    Some(v) if v < 35.0 => (AMBER, AMBER),
+                    Some(_) => (GREEN, MUTED),
+                };
+                let hp_text = c
+                    .hp_percent
+                    .map(telegram::format_hp)
+                    .unwrap_or_else(|| "—".to_string());
+                let title = if c.title.trim().is_empty() {
+                    format!("Окно 0x{:X}", c.hwnd)
+                } else {
+                    c.title.clone()
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{title} • PID {}", c.pid))
+                            .size(12.0)
+                            .color(TEXT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(hp_text).size(12.0).color(hp_color));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(&c.headline).size(11.5).color(state_color));
+                    });
+                });
+                ui.add_space(2.0);
+            }
         });
     }
 
@@ -2140,6 +2191,10 @@ impl eframe::App for L2NotifierApp {
                         ui.add_space(5.0);
                         self.hp_card(ui);
                         ui.add_space(5.0);
+                        self.clients_card(ui);
+                        if !self.status.clients.is_empty() {
+                            ui.add_space(5.0);
+                        }
                         self.region_card(ui);
                         ui.add_space(5.0);
                         self.ocr_card(ui);
@@ -2319,6 +2374,7 @@ fn test_title(kind: TgKind) -> &'static str {
         TgKind::TestDeath => "Тест смерти",
         TgKind::TestDisconnect => "Тест дисконнекта",
         TgKind::Disconnect => "Дисконнект",
+        TgKind::KillerFollowUp => "Убийца",
         TgKind::LiveAlert => "Тревога",
     }
 }
