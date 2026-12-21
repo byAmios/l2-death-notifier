@@ -50,9 +50,14 @@ const TEST_SENTINEL: usize = 0;
 const TEST_COOLDOWN: Duration = Duration::from_secs(60);
 const TEST_RETRY_TTL: Duration = Duration::from_secs(120);
 
+/// Максимальная задержка перед повторной отправкой в Telegram: даже если API
+/// вернул огромный `Retry-After` (например, 3600 секунд), дольше этого не
+/// ждём — иначе очередь уведомлений замерзла бы на час.
+const MAX_RETRY_AFTER_SEC: u64 = 300;
+
 fn retry_delay(retry_after: Option<u64>, attempts: u32) -> Duration {
     match retry_after {
-        Some(seconds) => Duration::from_secs(seconds.max(1)),
+        Some(seconds) => Duration::from_secs(seconds.clamp(1, MAX_RETRY_AFTER_SEC)),
         None => Duration::from_secs(u64::from((3 * attempts).min(15))),
     }
 }
@@ -2964,6 +2969,10 @@ mod tests {
         assert_eq!(retry_delay(Some(0), 1), Duration::from_secs(1));
         assert_eq!(retry_delay(None, 2), Duration::from_secs(6));
         assert_eq!(retry_delay(None, 10), Duration::from_secs(15));
+        // Огромный Retry-After ограничен пятью минутами — час не ждём.
+        assert_eq!(retry_delay(Some(3600), 1), Duration::from_secs(300));
+        // Ровно на границе — без усечения.
+        assert_eq!(retry_delay(Some(300), 1), Duration::from_secs(300));
     }
 
     #[test]
