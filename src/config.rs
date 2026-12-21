@@ -320,13 +320,13 @@ fn default_config_path() -> Result<PathBuf, String> {
     Ok(dir.join("config.json"))
 }
 
-/// Атомарная запись JSON: сначала временный файл `<target>.tmp` в той же
-/// папке, затем замена целевого файла. На Windows замена — `MoveFileExW` с
-/// MOVEFILE_REPLACE_EXISTING (`std::fs::rename` не гарантирует перезапись
-/// существующего файла); на прочих платформах — `std::fs::rename`. Даже если
-/// два процесса когда-нибудь одновременно сохранят настройки, config.json не
-/// останется повреждённым: читатели видят либо старый, либо новый файл.
-fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
+static NEXT_TEMP_FILE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Строит уникальное имя временного файла в той же папке, что и цель.
+/// PID различает параллельные процессы/сеансы Windows, sequence — параллельные
+/// записи внутри одного процесса.
+fn atomic_temp_path(path: &Path, pid: u32, sequence: u64) -> Result<PathBuf, String> {
     let parent = path
         .parent()
         .ok_or_else(|| "не удалось определить папку config.json".to_string())?;
@@ -334,7 +334,18 @@ fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config.json");
-    let tmp = parent.join(format!("{name}.tmp"));
+    Ok(parent.join(format!("{name}.{pid}.{sequence}.tmp")))
+}
+
+/// Атомарная запись JSON: сначала уникальный временный файл в той же папке,
+/// затем замена целевого файла. На Windows замена — `MoveFileExW` с
+/// MOVEFILE_REPLACE_EXISTING (`std::fs::rename` не гарантирует перезапись
+/// существующего файла); на прочих платформах — `std::fs::rename`.
+/// Уникальные имена не позволяют двум процессам затереть промежуточный файл
+/// друг друга; читатели видят либо старый, либо полностью записанный новый JSON.
+fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let sequence = NEXT_TEMP_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = atomic_temp_path(path, std::process::id(), sequence)?;
     std::fs::write(&tmp, text).map_err(|e| format!("ошибка записи временного файла: {e}"))?;
     let replaced = if cfg!(windows) {
         win::move_file_exw_replace(&tmp, path)
@@ -732,6 +743,22 @@ mod tests {
                 w: 200,
                 h: 50,
             })
+        );
+    }
+
+    #[test]
+    fn atomic_temp_paths_are_unique_per_process_and_write() {
+        let path = Path::new("config.json");
+        let a = atomic_temp_path(path, 100, 1).unwrap();
+        let b = atomic_temp_path(path, 100, 2).unwrap();
+        let c = atomic_temp_path(path, 101, 1).unwrap();
+
+        assert_ne!(a, b, "parallel writes in one process need distinct temp files");
+        assert_ne!(a, c, "different processes need distinct temp files");
+        assert_ne!(b, c, "PID and sequence together identify a temp file");
+        assert_eq!(
+            a.file_name().unwrap().to_string_lossy(),
+            "config.json.100.1.tmp"
         );
     }
 
