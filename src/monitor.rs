@@ -1002,6 +1002,13 @@ fn prepare_disconnect_for_live_alert(st: &mut ClientState, disc_seen_any: bool) 
     disc_seen_any || st.disconnect_merge_pending
 }
 
+/// Видимый диалог можно включать в LiveAlert только пока его собственное
+/// уведомление ещё не доставлено и не ожидает ACK. Иначе повторно показанный
+/// диалог добавил бы в более позднюю смерть ложную пометку о новом дисконнекте.
+fn disconnect_unreported(st: &ClientState) -> bool {
+    !st.disconnect_awaiting && (st.disconnect_armed || st.disconnect_retry_pending)
+}
+
 fn fire_death_alert(
     tg_tx: &mpsc::SyncSender<TelegramRequest>,
     ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
@@ -2945,7 +2952,6 @@ impl MonitorEngine {
                 );
                 let st = self.states.entry(w.hwnd).or_insert_with(ClientState::new);
                 if seen {
-                    disc_seen.insert(w.hwnd);
                     st.disconnect_missing = 0;
                     let disconnect_confirmed = st.track_disconnect_seen(true);
                     if !disconnect_confirmed && st.disconnect_armed && !st.disconnect_awaiting {
@@ -2953,6 +2959,12 @@ impl MonitorEngine {
                     }
                     let retry_due = st.disconnect_retry_pending
                         && st.disconnect_next_retry.is_none_or(|t| now >= t);
+                    // Включаем в возможное объединение только НОВЫЙ/
+                    // не доставленный дисконнект. Уже отправленный и всё ещё
+                    // видимый диалог не должен повторно маркировать будущую смерть.
+                    if disconnect_confirmed && disconnect_unreported(st) {
+                        disc_seen.insert(w.hwnd);
+                    }
                     if disconnect_confirmed
                         && !st.disconnect_awaiting
                         && (st.disconnect_armed || retry_due)
@@ -3841,6 +3853,31 @@ mod tests {
         assert!(
             !death_due_now(&states, hwnd_b),
             "окно B не должно объединяться"
+        );
+    }
+
+    #[test]
+    fn only_unreported_disconnects_can_be_merged_into_live_alerts() {
+        let mut st = ClientState::new();
+        assert!(disconnect_unreported(&st), "fresh trigger is unreported");
+
+        st.disconnect_armed = false;
+        st.disconnect_awaiting = true;
+        assert!(
+            !disconnect_unreported(&st),
+            "an independently queued disconnect must not be merged again"
+        );
+
+        st.disconnect_awaiting = false;
+        assert!(
+            !disconnect_unreported(&st),
+            "a delivered/disarmed disconnect must not be labelled as new"
+        );
+
+        st.disconnect_retry_pending = true;
+        assert!(
+            disconnect_unreported(&st),
+            "a failed, not-yet-due disconnect retry may be subsumed by LiveAlert"
         );
     }
 
