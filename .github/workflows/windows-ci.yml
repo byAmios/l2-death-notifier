@@ -4,15 +4,16 @@ on:
   push:
     branches:
       - main
-      - fix/ocr-deadline-jobobject
-      - fix/reliability-retry-ocr-telegram
-      - fix/bounded-telegram-queue
   pull_request:
     branches:
       - main
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   windows:
