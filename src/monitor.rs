@@ -1028,6 +1028,10 @@ fn try_queue_killer_ocr(
 
 /// Минимальный интервал между тревогами: true, если новая тревога подавлена
 /// (прошло меньше `min_sec` секунд с последней отправки).
+fn should_suppress_for_min_interval(interval_suppressed: bool, retry_due: bool) -> bool {
+    interval_suppressed && !retry_due
+}
+
 fn alert_interval_suppressed(last: Option<Instant>, now: Instant, min_sec: u32) -> bool {
     match last {
         None => false,
@@ -2970,8 +2974,8 @@ impl MonitorEngine {
                     st.last_ack_ok = None;
                     st.last_error =
                         Some("Не заданы токен бота или Chat ID — уведомление не отправлено".into());
-                } else if !interval_ok {
-                    // Минимальный интервал этого окна: тревога не отправляется,
+                } else if should_suppress_for_min_interval(!interval_ok, retry_due) {
+                    // Минимальный интервал действует только для новой тревоги.
                     // взвод остаётся — выстрелит, когда интервал истечёт.
                     suppress_alert(
                         &mut self.alert_suppressed_note,
@@ -3491,6 +3495,13 @@ mod tests {
             now,
             300
         ));
+    }
+
+    #[test]
+    fn delivery_retry_bypasses_new_alert_minimum_interval() {
+        assert!(should_suppress_for_min_interval(true, false));
+        assert!(!should_suppress_for_min_interval(true, true));
+        assert!(!should_suppress_for_min_interval(false, false));
     }
 
     #[test]
