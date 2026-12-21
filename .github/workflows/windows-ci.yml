@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - fix/ocr-deadline-jobobject
+      - fix/reliability-retry-ocr-telegram
   pull_request:
     branches:
       - main

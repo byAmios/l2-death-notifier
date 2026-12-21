@@ -31,19 +31,19 @@ pub struct SingleInstanceGuard {
 
 impl SingleInstanceGuard {
     /// Пытается создать мьютекс `name`.
-    pub fn acquire(name: &str) -> SingleInstance {
-        let (created, handle) = win::create_named_mutex(name);
+    pub fn acquire(name: &str) -> Result<SingleInstance, u32> {
+        let (created, handle) = win::create_named_mutex(name)?;
         if created {
-            SingleInstance::Created(SingleInstanceGuard {
+            Ok(SingleInstance::Created(SingleInstanceGuard {
                 handle,
                 name: name.to_string(),
-            })
+            }))
         } else {
             // Копия уже работает: закрываем полученный handle, иначе он бы
             // держал мьютекс даже после выхода работающей копии.
             // handle freshly создан create_named_mutex — валидный kernel-handle.
             unsafe { win::close_handle(handle) };
-            SingleInstance::AlreadyRunning
+            Ok(SingleInstance::AlreadyRunning)
         }
     }
 }
@@ -63,20 +63,20 @@ mod tests {
     fn guard_first_acquire_created_second_sees_already_running() {
         // Отдельное имя теста: боевой мьютекс не трогаем.
         let name = "Local\\L2DeathNotifier_SingleInstance_UnitTest";
-        let guard = match SingleInstanceGuard::acquire(name) {
+        let guard = match SingleInstanceGuard::acquire(name).expect("CreateMutexW должен создать тестовый мьютекс") {
             SingleInstance::Created(g) => g,
             SingleInstance::AlreadyRunning => {
                 panic!("первый guard должен создаваться успешно");
             }
         };
         // Второй guard в том же процессе/потоке видит ERROR_ALREADY_EXISTS.
-        match SingleInstanceGuard::acquire(name) {
+        match SingleInstanceGuard::acquire(name).expect("второе открытие тестового мьютекса должно работать") {
             SingleInstance::AlreadyRunning => {}
             SingleInstance::Created(_) => panic!("второй guard должен видеть копию"),
         }
         // После освобождения первого guard'а мьютекс снова свободен.
         drop(guard);
-        match SingleInstanceGuard::acquire(name) {
+        match SingleInstanceGuard::acquire(name).expect("повторное создание тестового мьютекса должно работать") {
             SingleInstance::Created(_g2) => {}
             SingleInstance::AlreadyRunning => {
                 panic!("после drop guard'а мьютекс должен быть свободен");

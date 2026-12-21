@@ -31,8 +31,8 @@ fn main() {
     // биндинг ОБЯЗАН жить на уровне тела main, а не арма match (иначе
     // Drop закрывает handle сразу после match и мьютекс освобождается).
     let _single_instance = match single_instance::SingleInstanceGuard::acquire(single_instance::MUTEX_NAME) {
-        single_instance::SingleInstance::Created(guard) => Some(guard),
-        single_instance::SingleInstance::AlreadyRunning => {
+        Ok(single_instance::SingleInstance::Created(guard)) => Some(guard),
+        Ok(single_instance::SingleInstance::AlreadyRunning) => {
             eprintln!("Обнаружен уже запущенный экземпляр — активирую окно и выхожу");
             if win::activate_window_by_title(tray::MAIN_WINDOW_TITLE) {
                 eprintln!("Окно существующей копии активировано (развёрнуто с трея/фона).");
@@ -40,6 +40,10 @@ fn main() {
                 eprintln!("Окно существующей копии не найдено — просто выхожу.");
             }
             std::process::exit(0);
+        }
+        Err(error) => {
+            eprintln!("Не удалось создать системный мьютекс единственного экземпляра (Win32 error {error}). Запуск отменён, чтобы не допустить две копии программы.");
+            std::process::exit(1);
         }
     };
 

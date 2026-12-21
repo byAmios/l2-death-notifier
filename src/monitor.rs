@@ -76,15 +76,14 @@ const TEST_SENTINEL: usize = 0;
 const TEST_COOLDOWN: Duration = Duration::from_secs(60);
 const TEST_RETRY_TTL: Duration = Duration::from_secs(120);
 
-/// Максимальная задержка перед повторной отправкой в Telegram: даже если API
-/// вернул огромный `Retry-After` (например, 3600 секунд), дольше этого не
-/// ждём — иначе очередь уведомлений замерзла бы на час.
-const MAX_RETRY_AFTER_SEC: u64 = 300;
-
+/// Если Telegram вернул `Retry-After`, повторяем запрос не раньше указанного
+/// срока. Для обычных сетевых ошибок остаётся короткий экспоненциальный backoff.
 fn retry_delay(retry_after: Option<u64>, attempts: u32) -> Duration {
     match retry_after {
-        Some(seconds) => Duration::from_secs(seconds.clamp(1, MAX_RETRY_AFTER_SEC)),
-        None => Duration::from_secs(u64::from((3 * attempts).min(15))),
+        // Retry-After задаётся Telegram в секундах. Не сокращаем его:
+        // повтор раньше указанного времени снова получит 429.
+        Some(seconds) => Duration::from_secs(seconds.max(1)),
+        None => Duration::from_secs(u64::from(attempts).saturating_mul(3).min(15)),
     }
 }
 
@@ -123,7 +122,14 @@ const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
 /// Таймаут дополнительного OCR убийцы. Учитывает максимум двух волн очереди
 /// (до 8 ожидающих запросов, 4 параллельных слота) плюс общий OCR-дедлайн.
 const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(45);
+const KILLER_OCR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const KILLER_OCR_MAX_ATTEMPTS: u8 = 3;
 static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+static RESURRECTION_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_resurrection_ocr_request_id() -> u64 {
+    RESURRECTION_OCR_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 fn alert_requires_resurrection(hp: f32) -> bool {
     hp < 1.0
@@ -663,7 +669,8 @@ struct ClientState {
     /// Когда поставлен запрос проверки окна «Воскрешение» (для таймаута
     /// зависшего воркера). `None` — идущего запроса нет.
     resurrection_started_at: Option<Instant>,
-    resurrection_stale_responses: u32,
+    /// Идентификатор именно текущего запроса — ответы других поколений игнорируются.
+    resurrection_request_id: Option<u64>,
     resurrection_disc_seen: bool,
     last_hp_percent: Option<f32>,
     killer_ocr_started: bool,
@@ -671,6 +678,9 @@ struct ClientState {
     /// Когда поставлен OCR-запрос убийцы (для таймаута зависшего WinRT).
     /// `None` — идущего запроса нет.
     killer_ocr_started_at: Option<Instant>,
+    /// Повторная попытка постановки Killer OCR после переполнения очереди/таймаута.
+    killer_ocr_retry_at: Option<Instant>,
+    killer_ocr_attempts: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -711,12 +721,14 @@ impl ClientState {
             resurrection_fail_open: false,
             resurrection_in_flight: false,
             resurrection_started_at: None,
-            resurrection_stale_responses: 0,
+            resurrection_request_id: None,
             resurrection_disc_seen: false,
             last_hp_percent: None,
             killer_ocr_started: false,
             killer_ocr_pending: None,
             killer_ocr_started_at: None,
+            killer_ocr_retry_at: None,
+            killer_ocr_attempts: 0,
         }
     }
 
@@ -743,6 +755,8 @@ impl ClientState {
             self.killer_ocr_started = false;
             self.killer_ocr_pending = None;
             self.killer_ocr_started_at = None;
+            self.killer_ocr_retry_at = None;
+            self.killer_ocr_attempts = 0;
             if hp > HP_SAFE_PERCENT {
                 self.latch_recovery_streak = self.latch_recovery_streak.saturating_add(1);
                 if self.latch_recovery_streak >= LATCH_RECOVERY_SCANS && self.death_latched {
@@ -790,6 +804,8 @@ impl ClientState {
         self.killer_ocr_started = false;
         self.killer_ocr_pending = None;
         self.killer_ocr_started_at = None;
+        self.killer_ocr_retry_at = None;
+        self.killer_ocr_attempts = 0;
     }
 
     /// Пора ли проверять окно «Воскрешение» в этом скане: удержания нет —
@@ -800,11 +816,9 @@ impl ClientState {
     }
 
     fn reset_resurrection_in_flight(&mut self) {
-        if self.resurrection_in_flight {
-            self.resurrection_stale_responses = self.resurrection_stale_responses.saturating_add(1);
-        }
         self.resurrection_in_flight = false;
         self.resurrection_started_at = None;
+        self.resurrection_request_id = None;
     }
 
     /// Сбрасывает зависший OCR-запрос убийцы: если WinRT не ответил за
@@ -825,6 +839,7 @@ impl ClientState {
         self.killer_ocr_pending = None;
         self.killer_ocr_started = false;
         self.killer_ocr_started_at = None;
+        self.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
         true
     }
 
@@ -940,59 +955,83 @@ fn fire_death_alert(
         photo,
         now,
     );
-    if sent && hp < 1.0 && enable_killer_ocr && !st.killer_ocr_started {
-        st.killer_ocr_started = true;
-        match chat_region {
-            Some(region) => match resolve_chat_rect(w, region) {
-                Some((cx, cy, cw, ch)) => {
-                    match win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) {
-                        Some(img) => {
-                            let request_id = next_killer_ocr_request_id();
-                            let request = OcrRequest::Killer {
-                                hwnd: w.hwnd,
-                                request_id,
-                                bgra: img.bgra,
-                                w: img.width,
-                                h: img.height,
-                                lang: ocr_language.to_string(),
-                            };
-                            match ocr_request_tx.try_send(request) {
-                                Ok(()) => {
-                                    st.killer_ocr_pending = Some(KillerOcrPending {
-                                        request_id,
-                                        pid: w.pid,
-                                    });
-                                    // Отсчёт таймаута: если ответ не придёт за
-                                    // KILLER_OCR_TIMEOUT, запрос считается зависшим.
-                                    st.killer_ocr_started_at = Some(now);
-                                }
-                                Err(mpsc::TrySendError::Full(_)) => {
-                                    eprintln!("[OCR] входная очередь занята — распознавание убийцы пропущено");
-                                }
-                                Err(mpsc::TrySendError::Disconnected(_)) => {
-                                    eprintln!("[OCR] OCR-воркер недоступен — распознавание убийцы пропущено");
-                                }
-                            }
-                        }
-                        None => {
-                            eprintln!("[OCR] захват области чата не удался");
-                        }
-                    }
-                }
-                None => {
-                    eprintln!("[OCR] область чата не подходит окну или меньше 8×8 px");
-                }
-            },
-            None => {
-                eprintln!("[OCR] область чата не выбрана");
-            }
-        }
+    if sent && hp < 1.0 && enable_killer_ocr {
+        try_queue_killer_ocr(ocr_request_tx, st, w, chat_region, ocr_language, now);
     }
     sent
 }
 
+/// Ставит дополнительный OCR-запрос убийцы. Отказ очереди/таймаут не
+/// помечает распознавание завершённым: монитор повторит постановку с паузой,
+/// но не более KILLER_OCR_MAX_ATTEMPTS фактических отправок.
+fn killer_ocr_attempt_due(st: &ClientState, now: Instant) -> bool {
+    !st.killer_ocr_started
+        && st.killer_ocr_pending.is_none()
+        && st.killer_ocr_attempts < KILLER_OCR_MAX_ATTEMPTS
+        && st.killer_ocr_retry_at.is_none_or(|retry_at| now >= retry_at)
+}
+
+fn try_queue_killer_ocr(
+    ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
+    st: &mut ClientState,
+    w: &L2Window,
+    chat_region: Option<&ScanRegion>,
+    ocr_language: &str,
+    now: Instant,
+) {
+    if !killer_ocr_attempt_due(st, now) {
+        return;
+    }
+    let Some(region) = chat_region else {
+        return;
+    };
+    let Some((cx, cy, cw, ch)) = resolve_chat_rect(w, region) else {
+        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        eprintln!("[OCR] область чата не подходит текущему окну или меньше 8×8 px");
+        return;
+    };
+    let Some(img) = win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) else {
+        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        eprintln!("[OCR] захват области чата не удался; повтор будет выполнен позже");
+        return;
+    };
+
+    let request_id = next_killer_ocr_request_id();
+    let request = OcrRequest::Killer {
+        hwnd: w.hwnd,
+        request_id,
+        bgra: img.bgra,
+        w: img.width,
+        h: img.height,
+        lang: ocr_language.to_string(),
+    };
+    match ocr_request_tx.try_send(request) {
+        Ok(()) => {
+            st.killer_ocr_started = true;
+            st.killer_ocr_attempts = st.killer_ocr_attempts.saturating_add(1);
+            st.killer_ocr_pending = Some(KillerOcrPending { request_id, pid: w.pid });
+            st.killer_ocr_started_at = Some(now);
+            st.killer_ocr_retry_at = None;
+        }
+        Err(mpsc::TrySendError::Full(_)) => {
+            st.killer_ocr_attempts = st.killer_ocr_attempts.saturating_add(1);
+            st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+            eprintln!("[OCR] входная очередь занята — распознавание убийцы будет повторено позже");
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            st.killer_ocr_attempts = KILLER_OCR_MAX_ATTEMPTS;
+            st.killer_ocr_retry_at = None;
+            eprintln!("[OCR] OCR-воркер недоступен — повторные попытки остановлены");
+        }
+    }
+}
+
 /// Минимальный интервал между тревогами: true, если новая тревога подавлена
 /// (прошло меньше `min_sec` секунд с последней отправки).
+fn should_suppress_for_min_interval(interval_suppressed: bool, retry_due: bool) -> bool {
+    interval_suppressed && !retry_due
+}
+
 fn alert_interval_suppressed(last: Option<Instant>, now: Instant, min_sec: u32) -> bool {
     match last {
         None => false,
@@ -1027,6 +1066,18 @@ fn death_state_due(st: &ClientState) -> bool {
         && !st.death_hold
         && !st.awaiting_ack
         && (st.armed || st.retry_pending)
+}
+
+/// Ошибка доставки не снимает защёлку, но разрешает запланированный повтор.
+fn death_latch_allows_attempt(death_latched: bool, retry_due: bool) -> bool {
+    !death_latched || retry_due
+}
+
+fn resurrection_response_matches(
+    st: &ClientState,
+    request_id: u64,
+) -> bool {
+    st.resurrection_in_flight && st.resurrection_request_id == Some(request_id)
 }
 
 fn death_due_now(states: &HashMap<usize, ClientState>, hwnd: usize) -> bool {
@@ -1076,6 +1127,7 @@ fn apply_resurrection_result(
 enum OcrRequest {
     Resurrection {
         hwnd: usize,
+        request_id: u64,
         bgra: Vec<u8>,
         w: usize,
         h: usize,
@@ -1102,6 +1154,7 @@ enum OcrRequest {
 enum OcrResponse {
     Resurrection {
         hwnd: usize,
+        request_id: u64,
         confirmed: bool,
         error: Option<String>,
     },
@@ -1121,14 +1174,17 @@ enum OcrResponse {
 /// когда поток запроса завис или не запустился — сам запрос к тому моменту
 /// уже перемещён в поток.
 enum OcrReqMeta {
-    Resurrection { hwnd: usize },
+    Resurrection { hwnd: usize, request_id: u64 },
     Killer { hwnd: usize, request_id: u64 },
     Test,
 }
 
 fn ocr_request_meta(req: &OcrRequest) -> OcrReqMeta {
     match req {
-        OcrRequest::Resurrection { hwnd, .. } => OcrReqMeta::Resurrection { hwnd: *hwnd },
+        OcrRequest::Resurrection { hwnd, request_id, .. } => OcrReqMeta::Resurrection {
+            hwnd: *hwnd,
+            request_id: *request_id,
+        },
         OcrRequest::Killer {
             hwnd, request_id, ..
         } => OcrReqMeta::Killer {
@@ -1144,8 +1200,9 @@ fn ocr_request_meta(req: &OcrRequest) -> OcrReqMeta {
 /// диагностика «Тест OCR»).
 fn ocr_error_response(meta: &OcrReqMeta, text: &str, millis: u128) -> OcrResponse {
     match meta {
-        OcrReqMeta::Resurrection { hwnd } => OcrResponse::Resurrection {
+        OcrReqMeta::Resurrection { hwnd, request_id } => OcrResponse::Resurrection {
             hwnd: *hwnd,
+            request_id: *request_id,
             confirmed: false,
             error: Some(text.to_string()),
         },
@@ -1170,6 +1227,7 @@ fn process_ocr_request(request: OcrRequest) -> OcrResponse {
     match request {
         OcrRequest::Resurrection {
             hwnd,
+            request_id,
             bgra,
             w,
             h,
@@ -1177,11 +1235,13 @@ fn process_ocr_request(request: OcrRequest) -> OcrResponse {
         } => match crate::ocr::recognize_text(&bgra, w, h, &lang) {
             Ok(out) => OcrResponse::Resurrection {
                 hwnd,
+                request_id,
                 confirmed: crate::ocr::resurrection_text_found(&out.text),
                 error: None,
             },
             Err(error) => OcrResponse::Resurrection {
                 hwnd,
+                request_id,
                 confirmed: false,
                 error: Some(error),
             },
@@ -1643,16 +1703,17 @@ pub fn spawn_monitor(
 impl MonitorEngine {
     fn poll_ocr_responses(&mut self, now: Instant) {
         while let Ok(response) = self.ocr_response_rx.try_recv() {
-            let (hwnd, confirmed, error) = match response {
+            let (hwnd, request_id, confirmed, error) = match response {
                 OcrResponse::Test { result, millis } => {
                     self.finish_test_ocr(result, millis);
                     continue;
                 }
                 OcrResponse::Resurrection {
                     hwnd,
+                    request_id,
                     confirmed,
                     error,
-                } => (hwnd, confirmed, error),
+                } => (hwnd, request_id, confirmed, error),
                 OcrResponse::Killer {
                     hwnd,
                     request_id,
@@ -1666,15 +1727,12 @@ impl MonitorEngine {
             let Some(st) = self.states.get_mut(&hwnd) else {
                 continue;
             };
-            if st.resurrection_stale_responses > 0 {
-                st.resurrection_stale_responses -= 1;
-                continue;
-            }
-            if !st.resurrection_in_flight {
+            if !resurrection_response_matches(st, request_id) {
                 continue;
             }
             st.resurrection_in_flight = false;
             st.resurrection_started_at = None;
+            st.resurrection_request_id = None;
 
             let Some(hp) = st.last_hp_percent else {
                 continue;
@@ -2878,6 +2936,19 @@ impl MonitorEngine {
             // Смена PID окна (персонаж/окно сменились) снимает защёлку смерти.
             st.note_pid(w.pid);
             st.track_hp(hp);
+            // Если смерть уже отправлена, но постановка дополнительного OCR
+            // не удалась (очередь/захват/таймаут), пробуем отдельно от защёлки
+            // смерти: это не создаёт повторную тревогу о смерти в Telegram.
+            if st.death_latched && hp < 1.0 && cfg.enable_killer_ocr {
+                try_queue_killer_ocr(
+                    &self.ocr_request_tx,
+                    st,
+                    w,
+                    cfg.chat_region.as_ref(),
+                    &cfg.ocr_language,
+                    now,
+                );
+            }
             if hp >= HP_ALERT_PERCENT
                 && st.high_streak >= CONFIRM_SCANS
                 && (!st.armed || st.retry_pending)
@@ -2889,9 +2960,9 @@ impl MonitorEngine {
             if st.low_streak >= CONFIRM_SCANS
                 && !st.awaiting_ack
                 && (st.armed || retry_due)
-                // Защёлка смерти: пока персонаж не восстановился, повторные
-                // уведомления о смерти не отправляются даже при HP 0%.
-                && !st.death_latched
+                // Защёлка блокирует дубли после принятой доставки, но не
+                // отменяет повтор, назначенный после ошибки Telegram.
+                && death_latch_allows_attempt(st.death_latched, retry_due)
             {
                 let token = cfg.token.trim().to_string();
                 let chat_id = cfg.chat_id.trim().to_string();
@@ -2903,8 +2974,8 @@ impl MonitorEngine {
                     st.last_ack_ok = None;
                     st.last_error =
                         Some("Не заданы токен бота или Chat ID — уведомление не отправлено".into());
-                } else if !interval_ok {
-                    // Минимальный интервал этого окна: тревога не отправляется,
+                } else if should_suppress_for_min_interval(!interval_ok, retry_due) {
+                    // Минимальный интервал действует только для новой тревоги.
                     // взвод остаётся — выстрелит, когда интервал истечёт.
                     suppress_alert(
                         &mut self.alert_suppressed_note,
@@ -2922,8 +2993,10 @@ impl MonitorEngine {
                             st.resurrection_disc_seen = disc_seen.contains(&w.hwnd);
                             match capture_resurrection_frame(w) {
                                 Ok((bgra, width, height)) => {
+                                    let request_id = next_resurrection_ocr_request_id();
                                     let request = OcrRequest::Resurrection {
                                         hwnd: w.hwnd,
+                                        request_id,
                                         bgra,
                                         w: width,
                                         h: height,
@@ -2948,6 +3021,7 @@ impl MonitorEngine {
                                     } else {
                                         st.resurrection_in_flight = true;
                                         st.resurrection_started_at = Some(now);
+                                        st.resurrection_request_id = Some(request_id);
                                     }
                                 }
                                 Err(e) => {
@@ -3276,9 +3350,9 @@ mod tests {
         assert_eq!(retry_delay(Some(0), 1), Duration::from_secs(1));
         assert_eq!(retry_delay(None, 2), Duration::from_secs(6));
         assert_eq!(retry_delay(None, 10), Duration::from_secs(15));
-        // Огромный Retry-After ограничен пятью минутами — час не ждём.
-        assert_eq!(retry_delay(Some(3600), 1), Duration::from_secs(300));
-        // Ровно на границе — без усечения.
+        assert_eq!(retry_delay(None, u32::MAX), Duration::from_secs(15));
+        // Даже большой Retry-After соблюдается без прежнего усечения до пяти минут.
+        assert_eq!(retry_delay(Some(3600), 1), Duration::from_secs(3600));
         assert_eq!(retry_delay(Some(300), 1), Duration::from_secs(300));
     }
 
@@ -3425,6 +3499,13 @@ mod tests {
     }
 
     #[test]
+    fn delivery_retry_bypasses_new_alert_minimum_interval() {
+        assert!(should_suppress_for_min_interval(true, false));
+        assert!(!should_suppress_for_min_interval(true, true));
+        assert!(!should_suppress_for_min_interval(false, false));
+    }
+
+    #[test]
     fn client_alert_intervals_are_independent() {
         let now = Instant::now();
         let mut client_a = ClientState::new();
@@ -3541,6 +3622,10 @@ mod tests {
         assert!(st.killer_ocr_pending.is_none(), "отложенный запрос очищен");
         assert!(!st.killer_ocr_started, "флаг запуска OCR снят");
         assert!(st.killer_ocr_started_at.is_none(), "время старта очищено");
+        assert_eq!(
+            st.killer_ocr_retry_at,
+            Some(started + KILLER_OCR_TIMEOUT + Duration::from_secs(1) + KILLER_OCR_RETRY_INTERVAL)
+        );
 
         // Свежий запрос (меньше таймаута) не трогается; ровно KILLER_OCR_TIMEOUT —
         // это ещё не «больше таймаута».
@@ -3567,6 +3652,20 @@ mod tests {
     }
 
     #[test]
+    fn killer_ocr_queue_retry_is_bounded_and_respects_backoff() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        assert!(!killer_ocr_attempt_due(&st, now));
+        assert!(killer_ocr_attempt_due(&st, now + KILLER_OCR_RETRY_INTERVAL));
+        st.killer_ocr_attempts = KILLER_OCR_MAX_ATTEMPTS;
+        assert!(!killer_ocr_attempt_due(&st, now + Duration::from_secs(30)));
+        st.killer_ocr_attempts = 0;
+        st.killer_ocr_started = true;
+        assert!(!killer_ocr_attempt_due(&st, now + Duration::from_secs(30)));
+    }
+
+    #[test]
     fn ocr_worker_loop_times_out_hung_request_and_keeps_serving() {
         let (req_tx, req_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
@@ -3574,10 +3673,11 @@ mod tests {
             // Resurrection-запросы «висят» (спят дольше таймаута),
             // остальные обрабатываются сразу.
             ocr_worker_loop(req_rx, resp_tx, Duration::from_millis(100), |request| match request {
-                OcrRequest::Resurrection { hwnd, .. } => {
+                OcrRequest::Resurrection { hwnd, request_id, .. } => {
                     std::thread::sleep(Duration::from_millis(500));
                     OcrResponse::Resurrection {
                         hwnd,
+                        request_id,
                         confirmed: true,
                         error: None,
                     }
@@ -3590,6 +3690,7 @@ mod tests {
         req_tx
             .send(OcrRequest::Resurrection {
                 hwnd: 7,
+                request_id: 700,
                 bgra: vec![0u8; 16],
                 w: 2,
                 h: 2,
@@ -3602,10 +3703,12 @@ mod tests {
         {
             OcrResponse::Resurrection {
                 hwnd,
+                request_id,
                 confirmed,
                 error,
             } => {
                 assert_eq!(hwnd, 7);
+                assert_eq!(request_id, 700);
                 assert!(!confirmed, "зависший запрос не подтверждён");
                 let err = error.expect("ошибка должна быть");
                 assert!(err.contains("завис"), "сообщение таймаута: {err}");
@@ -3682,7 +3785,7 @@ mod tests {
             bgra: vec![0; 16], w: 2, h: 2, lang: "queued-test".into(),
         }).unwrap();
         req_tx.send(OcrRequest::Resurrection {
-            hwnd: 77, bgra: vec![0; 16], w: 2, h: 2, lang: "auto".into(),
+            hwnd: 77, request_id: 770, bgra: vec![0; 16], w: 2, h: 2, lang: "auto".into(),
         }).unwrap();
         assert_eq!(
             started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -3704,7 +3807,7 @@ mod tests {
                 hwnd: 1, request_id: 1, bgra: vec![], w: 0, h: 0, lang: "auto".into(),
             },
             OcrRequest::Resurrection {
-                hwnd: 2, bgra: vec![], w: 0, h: 0, lang: "auto".into(),
+                hwnd: 2, request_id: 22, bgra: vec![], w: 0, h: 0, lang: "auto".into(),
             },
         ];
         requests.sort_by_key(ocr_request_priority);
@@ -3717,6 +3820,7 @@ mod tests {
     fn ocr_error_response_builds_variants_for_all_kinds() {
         let res = OcrRequest::Resurrection {
             hwnd: 1,
+            request_id: 11,
             bgra: vec![],
             w: 0,
             h: 0,
@@ -3726,10 +3830,12 @@ mod tests {
         match ocr_error_response(&meta, "boom", 5) {
             OcrResponse::Resurrection {
                 hwnd,
+                request_id,
                 confirmed,
                 error,
             } => {
                 assert_eq!(hwnd, 1);
+                assert_eq!(request_id, 11);
                 assert!(!confirmed);
                 assert_eq!(error.as_deref(), Some("boom"));
             }
@@ -3794,14 +3900,38 @@ mod tests {
 
         // Сброс (восстановление HP / смена PID / закрытие окна) снимает
         // зависание и считает поздний ответ устаревшим.
+        st.resurrection_request_id = Some(41);
         st.reset_resurrection_in_flight();
         assert!(!st.resurrection_check_stuck(started + Duration::from_secs(100)));
-        assert_eq!(st.resurrection_stale_responses, 1);
+        assert!(st.resurrection_request_id.is_none());
+        assert!(!resurrection_response_matches(&st, 41));
 
         // Без времени старта зависание определить нельзя.
         let mut st2 = ClientState::new();
         st2.resurrection_in_flight = true;
         assert!(!st2.resurrection_check_stuck(started + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn retry_after_delivery_failure_can_bypass_death_latch_once_due() {
+        let st = ClientState {
+            death_latched: true,
+            retry_pending: true,
+            ..ClientState::new()
+        };
+        assert!(!death_latch_allows_attempt(st.death_latched, false));
+        assert!(death_latch_allows_attempt(st.death_latched, true));
+    }
+
+    #[test]
+    fn resurrection_response_id_rejects_out_of_order_stale_results() {
+        let mut st = ClientState::new();
+        st.resurrection_in_flight = true;
+        st.resurrection_request_id = Some(2);
+        assert!(!resurrection_response_matches(&st, 1));
+        assert!(resurrection_response_matches(&st, 2));
+        st.reset_resurrection_in_flight();
+        assert!(!resurrection_response_matches(&st, 2));
     }
 
     #[test]

@@ -623,7 +623,7 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
     let min_alert_interval_sec = value
         .get("MinAlertIntervalSec")
         .and_then(|v| v.as_u64())
-        .map(|v| v as u32)
+        .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(300);
     // Язык OCR: отсутствует/пустой/не-строка — по умолчанию «Авто».
     let ocr_language = value
@@ -677,6 +677,27 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn alert_interval_config_rejects_u32_overflow_without_wrapping() {
+        let path = temp_config("interval-overflow");
+        std::fs::write(
+            &path,
+            r#"{"BotToken":"1:A","ChatId":"2","MinAlertIntervalSec":4294967296}"#,
+        )
+        .unwrap();
+        let cfg = read_config(&path).expect("credentials keep config valid");
+        assert_eq!(cfg.min_alert_interval_sec, 300);
+
+        std::fs::write(
+            &path,
+            r#"{"BotToken":"1:A","ChatId":"2","MinAlertIntervalSec":4294967295}"#,
+        )
+        .unwrap();
+        let cfg = read_config(&path).expect("maximum u32 interval is valid");
+        assert_eq!(cfg.min_alert_interval_sec, u32::MAX);
+        cleanup(&path);
     }
 
     #[test]
