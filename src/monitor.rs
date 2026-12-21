@@ -102,10 +102,12 @@ fn state_should_retain(
     missing_streak: u32,
     awaiting_ack: bool,
     disconnect_awaiting: bool,
+    killer_followup_pending: bool,
 ) -> bool {
     window_present
         || missing_streak < PRUNE_SCANS
         || disconnect_awaiting
+        || killer_followup_pending
         || (awaiting_ack && missing_streak < PRUNE_SCANS * 10)
 }
 
@@ -127,6 +129,8 @@ const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
 const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(45);
 const KILLER_OCR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const KILLER_OCR_MAX_ATTEMPTS: u8 = 3;
+const KILLER_FOLLOWUP_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const KILLER_FOLLOWUP_MAX_ATTEMPTS: u8 = 3;
 static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static RESURRECTION_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -691,12 +695,22 @@ struct ClientState {
     /// Повторная попытка постановки Killer OCR после переполнения очереди/таймаута.
     killer_ocr_retry_at: Option<Instant>,
     killer_ocr_attempts: u8,
+    /// Уже распознанное имя убийцы, ожидающее отправки/подтверждения Telegram.
+    /// Храним текст, чтобы сетевой retry не зависел от повторного OCR чата.
+    killer_followup_pending: Option<KillerFollowUpPending>,
 }
 
 #[derive(Clone, Copy)]
 struct KillerOcrPending {
     request_id: u64,
     pid: u32,
+}
+
+struct KillerFollowUpPending {
+    text: String,
+    request_id: Option<u64>,
+    attempts: u8,
+    next_retry: Option<Instant>,
 }
 
 impl ClientState {
@@ -742,6 +756,7 @@ impl ClientState {
             killer_ocr_started_at: None,
             killer_ocr_retry_at: None,
             killer_ocr_attempts: 0,
+            killer_followup_pending: None,
         }
     }
 
@@ -827,6 +842,8 @@ impl ClientState {
             self.killer_ocr_started_at = None;
             self.killer_ocr_retry_at = None;
             self.killer_ocr_attempts = 0;
+            // Не переносим follow-up старого процесса на новый PID/HWND.
+            self.killer_followup_pending = None;
             self.last_hp_percent = None;
         }
         self.last_pid = pid;
@@ -3261,6 +3278,7 @@ impl MonitorEngine {
                 st.missing_streak,
                 st.awaiting_ack,
                 st.disconnect_awaiting,
+                st.killer_followup_pending.is_some(),
             )
         });
 
@@ -3577,20 +3595,29 @@ mod tests {
 
     #[test]
     fn state_should_retain_obeys_window_and_ack_limits() {
-        assert!(state_should_retain(true, PRUNE_SCANS * 20, false, false));
-        assert!(state_should_retain(false, PRUNE_SCANS - 1, false, false));
-        assert!(state_should_retain(false, PRUNE_SCANS * 20, false, true));
+        assert!(state_should_retain(true, PRUNE_SCANS * 20, false, false, false));
+        assert!(state_should_retain(false, PRUNE_SCANS - 1, false, false, false));
+        assert!(state_should_retain(false, PRUNE_SCANS * 20, false, true, false));
+        assert!(state_should_retain(
+            false,
+            PRUNE_SCANS * 20,
+            false,
+            false,
+            true
+        ), "pending KillerFollowUp must keep its ACK/retry state alive");
         assert!(state_should_retain(
             false,
             PRUNE_SCANS * 10 - 1,
             true,
+            false,
             false
         ));
-        assert!(!state_should_retain(false, PRUNE_SCANS * 10, true, false));
+        assert!(!state_should_retain(false, PRUNE_SCANS * 10, true, false, false));
         assert!(!state_should_retain(
             false,
             PRUNE_SCANS * 10 + 1,
             true,
+            false,
             false
         ));
     }
