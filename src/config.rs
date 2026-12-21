@@ -169,6 +169,24 @@ pub fn save_settings(
     Ok(path)
 }
 
+/// Сохраняет Telegram credentials и интервал уведомлений одной атомарной
+/// заменой config.json. UI не должен оставлять частично обновлённые настройки,
+/// если второй отдельный write завершился бы ошибкой.
+pub fn save_settings_with_interval(
+    token: &str,
+    chat_id: &str,
+    sec: u32,
+    current_source: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let path = match current_source {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    write_settings_with_interval(&path, token.trim(), chat_id.trim(), sec)
+        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 /// Сохраняет минимальный интервал между тревогами (сек) в config.json, ключ
 /// `"MinAlertIntervalSec"`, не трогая остальные ключи (BotToken, ChatId и прочее).
 pub fn save_min_alert_interval(
@@ -353,6 +371,15 @@ fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
 /// Записывает BotToken и ChatId в JSON-объект, сохраняя остальные ключи.
 /// Повреждённый (нечитаемый) существующий файл не перезаписывается.
 fn write_config(path: &Path, token: &str, chat_id: &str) -> Result<(), String> {
+    write_settings_with_interval(path, token, chat_id, None)
+}
+
+fn write_settings_with_interval(
+    path: &Path,
+    token: &str,
+    chat_id: &str,
+    interval_sec: impl Into<Option<u32>>,
+) -> Result<(), String> {
     let mut root = if path.exists() {
         let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
         let value: serde_json::Value =
@@ -373,6 +400,12 @@ fn write_config(path: &Path, token: &str, chat_id: &str) -> Result<(), String> {
         "ChatId".to_string(),
         serde_json::Value::String(chat_id.to_string()),
     );
+    if let Some(sec) = interval_sec.into() {
+        root.insert(
+            "MinAlertIntervalSec".to_string(),
+            serde_json::Value::from(sec),
+        );
+    }
 
     let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
         .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
@@ -746,6 +779,32 @@ mod tests {
         assert_eq!(cfg.chat_id, "987654321");
         assert!(cfg.scan_region.is_none());
         assert!(cfg.hp_region.is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn settings_with_interval_are_saved_in_one_config_update() {
+        let path = temp_config("settings-atomic");
+        std::fs::write(
+            &path,
+            r#"{ "LegacySection": { "Keep": true }, "MinAlertIntervalSec": 300 }"#,
+        )
+        .unwrap();
+
+        save_settings_with_interval("42:ABC", "-10077", 75, Some(&path))
+            .expect("all settings should be saved together");
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["BotToken"], "42:ABC");
+        assert_eq!(value["ChatId"], "-10077");
+        assert_eq!(value["MinAlertIntervalSec"], 75);
+        assert_eq!(value["LegacySection"]["Keep"], true);
+
+        let cfg = read_config(&path).expect("saved config should load");
+        assert_eq!(cfg.token, "42:ABC");
+        assert_eq!(cfg.chat_id, "-10077");
+        assert_eq!(cfg.min_alert_interval_sec, 75);
         cleanup(&path);
     }
 
