@@ -118,8 +118,11 @@ pub fn encode_bmp(bgra: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     let Some(required) = checked_bgra_len(w, h) else {
         return Err("размер кадра OCR некорректен или превышает лимит 32 млн пикселей".into());
     };
-    if w == 0 || h == 0 || bgra.len() < required || w > i32::MAX as usize || h > i32::MAX as usize {
-        return Err("кадр чата слишком мал или имеет некорректные размеры для BMP".into());
+    if w == 0 || h == 0 || bgra.len() < required {
+        return Err("кадр чата слишком мал для BMP".into());
+    }
+    if w > i32::MAX as usize || h > i32::MAX as usize {
+        return Err("кадр чата имеет некорректные размеры для BMP".into());
     }
     let row = w
         .checked_mul(3)
