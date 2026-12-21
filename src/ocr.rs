@@ -2822,7 +2822,8 @@ mod tests {
         let path = powershell_executable().expect("system Windows PowerShell 5.1 must exist on CI");
         assert!(path.is_absolute(), "PowerShell path must be absolute");
         assert!(
-            path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("powershell.exe")),
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("powershell.exe")),
             "expected powershell.exe, got {}",
             path.display()
         );
