@@ -439,9 +439,21 @@ impl L2NotifierApp {
                     self.pending_test = None;
                 }
             }
-            TgKind::Disconnect | TgKind::KillerFollowUp => {
-                // Состоянием дисконнекта управляет монитор; follow-up не меняет
-                // результат доставки основной тревоги.
+            TgKind::Disconnect => {
+                // Состоянием дисконнекта управляет монитор.
+            }
+            TgKind::KillerFollowUp => {
+                // Дополнительное сообщение об имени убийцы имеет собственный
+                // результат доставки и показывается в карточке OCR.
+                let text = if res.ok {
+                    "Имя убийцы успешно отправлено в Telegram.".to_string()
+                } else {
+                    format!(
+                        "Не удалось отправить имя убийцы: {}",
+                        res.error.unwrap_or_else(|| "неизвестная ошибка Telegram".into())
+                    )
+                };
+                self.ocr_feedback = Some(SaveOutcome { ok: res.ok, text });
             }
             TgKind::LiveAlert => {
                 let out = if res.ok {
