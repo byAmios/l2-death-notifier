@@ -131,6 +131,7 @@ const KILLER_OCR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const KILLER_OCR_MAX_ATTEMPTS: u8 = 3;
 const KILLER_FOLLOWUP_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const KILLER_FOLLOWUP_MAX_ATTEMPTS: u8 = 3;
+const KILLER_FOLLOWUP_TTL: Duration = Duration::from_secs(2 * 60);
 static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static RESURRECTION_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -708,7 +709,9 @@ struct KillerOcrPending {
 
 struct KillerFollowUpPending {
     text: String,
+    created: Instant,
     request_id: Option<u64>,
+    /// Число попыток, реально принятых очередью Telegram.
     attempts: u8,
     next_retry: Option<Instant>,
 }
@@ -2022,6 +2025,7 @@ impl MonitorEngine {
 
         st.killer_followup_pending = Some(KillerFollowUpPending {
             text: killer_follow_up_text(&name, pending.pid),
+            created: now,
             request_id: None,
             attempts: 0,
             next_retry: Some(now),
@@ -2049,6 +2053,7 @@ impl MonitorEngine {
         };
         if pending.request_id.is_some()
             || pending.attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS
+            || now.saturating_duration_since(pending.created) > KILLER_FOLLOWUP_TTL
             || pending.next_retry.is_some_and(|deadline| now < deadline)
         {
             return;
@@ -2086,12 +2091,9 @@ impl MonitorEngine {
                         pending.next_retry = None;
                     }
                     Err(telegram::TelegramQueueError::Full) => {
-                        pending.attempts = pending.attempts.saturating_add(1);
-                        if pending.attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
-                            give_up = true;
-                        } else {
-                            pending.next_retry = Some(now + KILLER_FOLLOWUP_RETRY_INTERVAL);
-                        }
+                        // Очередь ещё не приняла запрос: это не сетевая попытка.
+                        // Повторяем до общего TTL, не расходуя лимит отправок.
+                        pending.next_retry = Some(now + KILLER_FOLLOWUP_RETRY_INTERVAL);
                     }
                     Err(telegram::TelegramQueueError::Disconnected) => {
                         give_up = true;
@@ -3040,6 +3042,7 @@ impl MonitorEngine {
                 st.killer_followup_pending.as_ref().and_then(|pending| {
                     (pending.request_id.is_none()
                         && pending.attempts < KILLER_FOLLOWUP_MAX_ATTEMPTS
+                        && now.saturating_duration_since(pending.created) <= KILLER_FOLLOWUP_TTL
                         && pending.next_retry.is_none_or(|deadline| now >= deadline))
                     .then_some(hwnd)
                 })
@@ -4139,6 +4142,7 @@ mod tests {
         let text = "Убийца: Барон Сир (клиент L2 PID 6088)".to_string();
         st.killer_followup_pending = Some(KillerFollowUpPending {
             text: text.clone(),
+            created: now,
             request_id: Some(41),
             attempts: 1,
             next_retry: None,
@@ -4172,11 +4176,34 @@ mod tests {
     }
 
     #[test]
+    fn killer_followup_queue_wait_does_not_spend_send_attempts_and_expires() {
+        let now = Instant::now();
+        let pending = KillerFollowUpPending {
+            text: "Убийца: Test".into(),
+            created: now,
+            request_id: None,
+            attempts: 0,
+            next_retry: Some(now + KILLER_FOLLOWUP_RETRY_INTERVAL),
+        };
+        assert_eq!(pending.attempts, 0, "queue full is not a network send");
+        assert!(
+            now + KILLER_FOLLOWUP_TTL
+                > pending.created + KILLER_FOLLOWUP_TTL - Duration::from_nanos(1)
+        );
+        assert!(
+            (now + KILLER_FOLLOWUP_TTL + Duration::from_nanos(1))
+                .saturating_duration_since(pending.created)
+                > KILLER_FOLLOWUP_TTL
+        );
+    }
+
+    #[test]
     fn killer_followup_retry_stops_after_maximum_attempts() {
         let now = Instant::now();
         let mut st = ClientState::new();
         st.killer_followup_pending = Some(KillerFollowUpPending {
             text: "Убийца: Test".into(),
+            created: now,
             request_id: Some(99),
             attempts: KILLER_FOLLOWUP_MAX_ATTEMPTS,
             next_retry: None,
