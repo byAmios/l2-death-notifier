@@ -1047,6 +1047,22 @@ fn schedule_killer_ocr_retry(st: &mut ClientState, now: Instant) {
     st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
 }
 
+/// OCR завершился, но имя убийцы не найдено (например, строка чата ещё
+/// не успела обновиться). Разрешаем ограниченное число повторных снимков,
+/// не задерживая основное уведомление о смерти и не повторяя follow-up.
+fn schedule_killer_ocr_result_retry(st: &mut ClientState, now: Instant) -> bool {
+    if st.killer_ocr_attempts >= KILLER_OCR_MAX_ATTEMPTS {
+        // Все попытки исчерпаны: сохраняем started=true, чтобы больше
+        // не сканировать тот же эпизод смерти.
+        st.killer_ocr_started = true;
+        st.killer_ocr_retry_at = None;
+        return false;
+    }
+    st.killer_ocr_started = false;
+    st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+    true
+}
+
 fn try_queue_killer_ocr(
     ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
     st: &mut ClientState,
@@ -1814,7 +1830,7 @@ impl MonitorEngine {
                     name,
                     reason,
                 } => {
-                    self.handle_killer_response(hwnd, request_id, name, reason);
+                    self.handle_killer_response(hwnd, request_id, name, reason, now);
                     continue;
                 }
             };
@@ -1914,6 +1930,7 @@ impl MonitorEngine {
         request_id: u64,
         name: Option<String>,
         reason: Option<String>,
+        now: Instant,
     ) {
         let Some(st) = self.states.get_mut(&hwnd) else {
             return;
@@ -1943,7 +1960,19 @@ impl MonitorEngine {
 
         let Some(name) = name else {
             let reason = reason.unwrap_or_else(|| "причина неизвестна".into());
-            eprintln!("[OCR] убийца не определён ({reason})");
+            if schedule_killer_ocr_result_retry(st, now) {
+                eprintln!(
+                    "[OCR] убийца не определён ({reason}); повтор снимка через {} с (попытка {}/{})",
+                    KILLER_OCR_RETRY_INTERVAL.as_secs(),
+                    st.killer_ocr_attempts,
+                    KILLER_OCR_MAX_ATTEMPTS
+                );
+            } else {
+                eprintln!(
+                    "[OCR] убийца не определён ({reason}); исчерпаны {} попытки",
+                    KILLER_OCR_MAX_ATTEMPTS
+                );
+            }
             return;
         };
 
@@ -4014,6 +4043,44 @@ mod tests {
             }
         }
         assert_eq!(st.killer_ocr_attempts, KILLER_OCR_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn successful_ocr_without_killer_schedules_bounded_retries() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.killer_ocr_started = true;
+        st.killer_ocr_attempts = 1;
+
+        assert!(schedule_killer_ocr_result_retry(&mut st, now));
+        assert!(!st.killer_ocr_started);
+        assert!(st.killer_ocr_pending.is_none());
+        assert_eq!(
+            st.killer_ocr_retry_at,
+            Some(now + KILLER_OCR_RETRY_INTERVAL)
+        );
+        assert!(!killer_ocr_attempt_due(
+            &st,
+            now + KILLER_OCR_RETRY_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(killer_ocr_attempt_due(
+            &st,
+            now + KILLER_OCR_RETRY_INTERVAL
+        ));
+
+        // После последней разрешённой попытки повтор уже не планируется.
+        st.killer_ocr_started = true;
+        st.killer_ocr_attempts = KILLER_OCR_MAX_ATTEMPTS;
+        assert!(!schedule_killer_ocr_result_retry(
+            &mut st,
+            now + Duration::from_secs(10)
+        ));
+        assert!(st.killer_ocr_started);
+        assert!(st.killer_ocr_retry_at.is_none());
+        assert!(!killer_ocr_attempt_due(
+            &st,
+            now + Duration::from_secs(10)
+        ));
     }
 
     #[test]
