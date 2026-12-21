@@ -901,6 +901,24 @@ impl ClientState {
         true
     }
 
+    /// Поздний ответ OCR может прийти уже после исчезновения HWND. Обработчик
+    /// к этому моменту снимает pending, поэтому обычный missing-window cleanup
+    /// больше не видит запрос. Освобождаем только этот отменённый результат.
+    fn release_killer_ocr_after_missing_window(
+        &mut self,
+        pending_pid: u32,
+        current_pid: Option<u32>,
+        now: Instant,
+    ) -> bool {
+        if current_pid.is_some() || self.last_pid != pending_pid {
+            return false;
+        }
+        self.killer_ocr_started = false;
+        self.killer_ocr_started_at = None;
+        self.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        true
+    }
+
     /// Проверка окна «Воскрешение» зависла: запрос поставлен, но ответа нет
     /// дольше `RESURRECTION_TIMEOUT` — OCR-воркер висит на блокирующем
     /// ожидании WinRT и никогда не ответит.
@@ -1827,7 +1845,7 @@ impl MonitorEngine {
                     name,
                     reason,
                 } => {
-                    self.handle_killer_response(hwnd, request_id, name, reason);
+                    self.handle_killer_response(hwnd, request_id, name, reason, now);
                     continue;
                 }
             };
@@ -1927,6 +1945,7 @@ impl MonitorEngine {
         request_id: u64,
         name: Option<String>,
         reason: Option<String>,
+        now: Instant,
     ) {
         let Some(st) = self.states.get_mut(&hwnd) else {
             return;
@@ -1944,6 +1963,10 @@ impl MonitorEngine {
             .into_iter()
             .find(|window| window.hwnd == hwnd)
             .map(|window| window.pid);
+        if current_pid.is_none() {
+            st.release_killer_ocr_after_missing_window(pending.pid, current_pid, now);
+            return;
+        }
         if !killer_response_matches(
             Some(pending.request_id),
             request_id,
@@ -3963,6 +3986,50 @@ mod tests {
         assert!(killer_response_matches(Some(7), 7, 6088, Some(6088)));
         assert!(!killer_response_matches(Some(7), 7, 6088, Some(9001)));
         assert!(!killer_response_matches(Some(7), 7, 6088, None));
+    }
+
+    #[test]
+    fn stale_killer_response_after_window_close_releases_retry_state() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.last_pid = 6088;
+        st.killer_ocr_started = true;
+        st.killer_ocr_pending = None;
+        st.killer_ocr_started_at = None;
+
+        assert!(st.release_killer_ocr_after_missing_window(6088, None, now));
+        assert!(!st.killer_ocr_started);
+        assert!(st.killer_ocr_pending.is_none());
+        assert_eq!(
+            st.killer_ocr_retry_at,
+            Some(now + KILLER_OCR_RETRY_INTERVAL)
+        );
+        assert!(killer_ocr_attempt_due(
+            &st,
+            now + KILLER_OCR_RETRY_INTERVAL
+        ));
+
+        // Живое окно с тем же PID не отменяет результат; другой PID будет
+        // очищен обычным note_pid() в следующем scan_once().
+        let mut visible = ClientState::new();
+        visible.last_pid = 6088;
+        visible.killer_ocr_started = true;
+        assert!(!visible.release_killer_ocr_after_missing_window(
+            6088,
+            Some(6088),
+            now
+        ));
+        assert!(visible.killer_ocr_started);
+
+        let mut replaced = ClientState::new();
+        replaced.last_pid = 9001;
+        replaced.killer_ocr_started = true;
+        assert!(!replaced.release_killer_ocr_after_missing_window(
+            6088,
+            None,
+            now
+        ));
+        assert!(replaced.killer_ocr_started);
     }
 
     #[test]
