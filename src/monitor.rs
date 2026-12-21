@@ -97,10 +97,29 @@ fn test_retry_expired(created: Instant, now: Instant) -> bool {
     now.duration_since(created) > TEST_RETRY_TTL
 }
 
-/// Останавливает автоматические повторы теста дисконнекта после общего TTL.
-/// Реальные уведомления о дисконнекте не затрагиваются.
+/// Останавливает повторы теста смерти по TTL от момента нажатия кнопки,
+/// даже если Retry-After от Telegram назначил следующую попытку на более поздний срок.
+fn expire_test_death_retry(st: &mut ClientState, created: Instant, now: Instant) -> bool {
+    if !st.retry_pending || st.awaiting_ack || !test_retry_expired(created, now) {
+        return false;
+    }
+    st.retry_pending = false;
+    st.awaiting_ack = false;
+    st.alert_request_id = None;
+    st.next_retry = None;
+    st.attempts = 0;
+    st.last_ack_ok = Some(false);
+    st.last_error = Some("Тест не доставлен: истёк лимит повторов (2 мин)".into());
+    true
+}
+
+/// Останавливает повторы теста дисконнекта по TTL от момента нажатия кнопки,
+/// независимо от будущего Retry-After. Реальные тревоги дисконнекта не затрагиваются.
 fn expire_test_disconnect_retry(st: &mut ClientState, created: Instant, now: Instant) -> bool {
-    if !test_retry_expired(created, now) {
+    if !st.disconnect_retry_pending
+        || st.disconnect_awaiting
+        || !test_retry_expired(created, now)
+    {
         return false;
     }
     st.disconnect_retry_pending = false;
@@ -2145,27 +2164,27 @@ impl MonitorEngine {
     /// (тот же бэкофф 3×attempts, максимум 15 с, что у реальных тревог):
     /// повтор прогоняет весь конвейер заново, со свежим скриншотом.
     fn poll_test_event(&mut self, now: Instant) {
-        let retry_due = self
-            .test_state
+        let expired = self
+            .last_test_event
             .as_ref()
-            .map(|st| {
-                st.retry_pending && !st.awaiting_ack && st.next_retry.is_none_or(|t| now >= t)
-            })
-            .unwrap_or(false);
-        if retry_due {
-            if let Some(event) = self.last_test_event.clone() {
-                if test_retry_expired(event.created, now) {
-                    let message = "Тест не доставлен: истёк лимит повторов (2 мин)";
-                    if let Some(st) = self.test_state.as_mut() {
-                        st.retry_pending = false;
-                        st.next_retry = None;
-                        st.attempts = 0;
-                        st.last_ack_ok = Some(false);
-                        st.last_error = Some(message.into());
-                    }
-                    eprintln!("[TEST] {message}");
-                    reject_test(&self.ui_tx, message);
-                } else {
+            .is_some_and(|event| {
+                self.test_state
+                    .as_mut()
+                    .is_some_and(|st| expire_test_death_retry(st, event.created, now))
+            });
+        if expired {
+            let message = "Тест не доставлен: истёк лимит повторов (2 мин)";
+            eprintln!("[TEST] {message}");
+            reject_test(&self.ui_tx, message);
+        } else {
+            let retry_due = self
+                .test_state
+                .as_ref()
+                .is_some_and(|st| {
+                    st.retry_pending && !st.awaiting_ack && st.next_retry.is_none_or(|t| now >= t)
+                });
+            if retry_due {
+                if let Some(event) = self.last_test_event.clone() {
                     self.run_test_death(event, now, true);
                 }
             }
@@ -2180,27 +2199,30 @@ impl MonitorEngine {
     /// неудачную доставку (тот же бэкофф, что у смерти): повтор прогоняет
     /// конвейер заново со свежим скриншотом.
     fn poll_test_disc_event(&mut self, now: Instant) {
-        let retry_due = self
-            .test_disc_state
+        let expired = self
+            .last_test_disc_event
             .as_ref()
-            .map(|st| {
-                st.disconnect_retry_pending
-                    && !st.disconnect_awaiting
-                    && st.disconnect_next_retry.is_none_or(|t| now >= t)
-            })
-            .unwrap_or(false);
-        if retry_due {
-            if let Some(event) = self.last_test_disc_event.clone() {
-                let expired = self
-                    .test_disc_state
-                    .as_mut()
-                    .is_some_and(|st| expire_test_disconnect_retry(st, event.created, now));
-                if expired {
-                    let message =
-                        "Тест дисконнекта не доставлен: истёк лимит повторов (2 мин)";
-                    eprintln!("[TEST] {message}");
-                    reject_test_discord(&self.ui_tx, message);
-                } else {
+            .is_some_and(|event| {
+                self.test_disc_state.as_mut().is_some_and(|st| {
+                    expire_test_disconnect_retry(st, event.created, now)
+                })
+            });
+        if expired {
+            let message =
+                "Тест дисконнекта не доставлен: истёк лимит повторов (2 мин)";
+            eprintln!("[TEST] {message}");
+            reject_test_discord(&self.ui_tx, message);
+        } else {
+            let retry_due = self
+                .test_disc_state
+                .as_ref()
+                .is_some_and(|st| {
+                    st.disconnect_retry_pending
+                        && !st.disconnect_awaiting
+                        && st.disconnect_next_retry.is_none_or(|t| now >= t)
+                });
+            if retry_due {
+                if let Some(event) = self.last_test_disc_event.clone() {
                     self.run_test_disconnect(event, now, true);
                 }
             }
@@ -3657,14 +3679,48 @@ mod tests {
     }
 
     #[test]
-    fn expired_test_disconnect_retry_clears_pending_delivery() {
+    fn expired_test_death_retry_clears_pending_even_when_retry_is_in_future() {
+        let created = Instant::now();
+        let mut st = ClientState::new();
+        st.retry_pending = true;
+        st.awaiting_ack = false;
+        st.alert_request_id = Some(76);
+        st.next_retry = Some(created + Duration::from_secs(24 * 60 * 60));
+        st.attempts = 3;
+
+        assert!(!expire_test_death_retry(
+            &mut st,
+            created,
+            created + TEST_RETRY_TTL
+        ));
+        assert!(st.retry_pending);
+
+        assert!(expire_test_death_retry(
+            &mut st,
+            created,
+            created + TEST_RETRY_TTL + Duration::from_nanos(1)
+        ));
+        assert!(!st.retry_pending);
+        assert!(!st.awaiting_ack);
+        assert!(st.alert_request_id.is_none());
+        assert!(st.next_retry.is_none());
+        assert_eq!(st.attempts, 0);
+        assert_eq!(st.last_ack_ok, Some(false));
+        assert_eq!(
+            st.last_error.as_deref(),
+            Some("Тест не доставлен: истёк лимит повторов (2 мин)")
+        );
+    }
+
+    #[test]
+    fn expired_test_disconnect_retry_clears_pending_even_when_retry_is_in_future() {
         let created = Instant::now();
         let mut st = ClientState::new();
         st.disconnect_retry_pending = true;
-        st.disconnect_next_retry = Some(created + Duration::from_secs(5));
+        st.disconnect_next_retry = Some(created + Duration::from_secs(24 * 60 * 60));
         st.disconnect_attempts = 3;
         st.disconnect_request_id = Some(77);
-        st.disconnect_awaiting = true;
+        st.disconnect_awaiting = false;
 
         assert!(!expire_test_disconnect_retry(
             &mut st,
