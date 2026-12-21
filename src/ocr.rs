@@ -1,14 +1,15 @@
 //! Определение убийцы по области чата L2 через ВСТРОЕННЫЙ Windows OCR
 //! (Windows.Media.Ocr, WinRT). Всё распознавание идёт в оперативной памяти.
 //!
-//! Движок (основной путь): in-process WinRT через crate `windows` —
-//! `InMemoryRandomAccessStream` + `DataWriter.WriteBytes` → `BitmapDecoder` →
-//! `OcrEngine.RecognizeAsync`. WinRT инициализируется на OCR-воркере один раз
-//! (`RoInitialize(RO_INIT_MULTITHREADED)`); блокирующие ожидания (`join()`)
-//! выполняются только на фоновых потоках, никогда — на UI-потоке.
-//! Legacy-fallback: дочерний PowerShell с WinRT-проекцией Windows PowerShell
-//! 5.1 (используется, только если in-process движок создать не удалось —
-//! нет языкового пакета / WinRT недоступен).
+//! Движок (основной путь): WinRT OCR выполняется в ОТДЕЛЬНОМ дочернем
+//! процессе PowerShell (Windows PowerShell 5.1, WinRT-проекция
+//! Windows.Media.Ocr). Основное приложение НЕ выполняет потенциально зависающие
+//! WinRT-операции в своих рабочих потоках: родитель запускает дочерний процесс,
+//! пишет ему кадр через stdin и жёстко ограничивает время выполнения (дедлайн +
+//! принудительное завершение процесса, Job Object `KILL_ON_JOB_CLOSE`).
+//! Зависший дочерний процесс убивается, его ресурсы (поток, кадр, контекст
+//! WinRT/COM, дескрипторы) освобождаются, следующий запрос выполняется
+//! нормально — неограниченного накопления потоков/памяти нет.
 //! Кадр чата ПРЕДОБРАБАТЫВАЕТСЯ ЦЕЛИКОМ в Rust ([`preprocess_bgra`] +
 //! [`upscale_and_pad`]): grayscale по B,G,R (alpha не учитывается, на выходе
 //! alpha=255), авто-инверсия по медиане (тёмный фон -> светлый, текст
@@ -20,11 +21,10 @@
 //! на кроп ~1 млн px и ловил таймаут 6 с.
 //!
 //! БЕЗ ЗАПИСИ НА ДИСК: кадр кодируется в 24-бит BMP прямо в `Vec<u8>`
-//! ([`encode_bmp`]) и передаётся в `InMemoryRandomAccessStream` (основной
-//! WinRT-путь) либо через **stdin** в legacy-процесс PowerShell (промежуточный
-//! поток — только `InMemoryRandomAccessStream`, никаких файлов). В legacy-пути
-//! сам скрипт передаётся через `-EncodedCommand` (base64 UTF-16LE
-//! маленького bootstrap-загрузчика), поэтому .ps1 на диск НЕ пишется.
+//! ([`encode_bmp`]) и передаётся через **stdin** в дочерний процесс PowerShell
+//! (никаких временных файлов). Сам скрипт передаётся через `-EncodedCommand`
+//! (base64 UTF-16LE маленького bootstrap-загрузчика), поэтому .ps1 на диск НЕ
+//! пишется.
 //! WinRT-декодер (WIC) читает BMP из памяти → OcrEngine.RecognizeAsync →
 //! распознанный текст в stdout. Stdout/stderr дочернего процесса ОБЯЗАТЕЛЬНО
 //! piped и вычитываются отдельно от ожидания процесса.
@@ -81,8 +81,7 @@ const KILLER_PATTERNS: [&str; 6] = [
 
 /// Кодирует кадр в непрерывный 24-бит BMP (BGR, строки снизу вверх,
 /// выравнивание 4 px) ПРЯМО В ПАМЯТИ (`Vec<u8>`), без записи на диск.
-/// Байты уходят в in-process WinRT (`InMemoryRandomAccessStream`) или, в
-/// legacy-fallback, в дочерний PowerShell через stdin.
+/// Байты уходят через stdin в дочерний процесс PowerShell (основной путь).
 pub fn encode_bmp(bgra: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     if w == 0 || h == 0 || bgra.len() < w * h * 4 {
         return Err("кадр чата слишком мал для BMP".into());
@@ -678,19 +677,19 @@ pub struct OcrOutcome {
     pub preview: (Vec<u8>, usize, usize),
     /// Статистика яркости до/после предобработки и доля тёмных пикселей.
     pub stats: String,
-    /// Фактически использованный бэкенд: "winrt" или "powershell-fallback".
+    /// Фактически использованный бэкенд: "powershell" (дочерний процесс).
     pub backend: &'static str,
     /// Время распознавания (вызов `recognize_text`) в миллисекундах.
     pub millis: u128,
 }
 
-/// Результат одного запуска OCR-бэкенда (WinRT или legacy PowerShell) по кадру.
+/// Результат одного запуска OCR-бэкенда (дочерний процесс PowerShell) по кадру.
 struct OcrPass {
     engines: Vec<(String, String)>,
     langs: String,
     frame_src: String,
     frame_proc: String,
-    /// Бэкенд, которым получен этот результат ("winrt"/"powershell-fallback").
+    /// Бэкенд, которым получен этот результат ("powershell" — дочерний процесс).
     backend: &'static str,
 }
 
@@ -725,40 +724,8 @@ fn parse_engine_sections(stdout: &str) -> Vec<(String, String)> {
     out
 }
 
-// ===================== In-process WinRT OCR (основной путь) =====================
-// Windows.Media.Ocr напрямую в процессе через crate `windows` (0.101).
-// Блокирующие ожидания IAsyncOperation (`join()`, бывший `get()`) выполняются
-// ТОЛЬКО на фоновых потоках: выделенных потоках «ocr-request», которые заводит
-// OCR-воркер (по одному на запрос; зависший запрос бросается по таймауту).
-
-/// Инициализирует WinRT в многопоточном апартаменте (MTA) для ТЕКУЩЕГО потока
-/// ровно один раз за его жизнь (`RoInitialize(RO_INIT_MULTITHREADED)`).
-/// Вызывается лениво на любом фоновом потоке, где OCR запускается впервые
-/// (`winrt_run_pass`): потоки OCR-запросов и т.п. UI-поток сюда не попадает.
-pub fn init_winrt_mta() -> Result<(), String> {
-    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
-    thread_local! {
-        static WINRT_MTA: std::cell::OnceCell<Result<(), String>> = const { std::cell::OnceCell::new() };
-    }
-    WINRT_MTA.with(|cell| {
-        cell.get_or_init(|| match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
-            Ok(()) => Ok(()),
-            // RPC_E_CHANGED_MODE: поток уже инициализирован в другом апартаменте —
-            // WinRT-объекты всё равно доступны, ошибкой это не считаем.
-            Err(e) if e.code().0 as u32 == 0x8001_0106 => Ok(()),
-            Err(e) => Err(format!("RoInitialize(MTA): 0x{:08x}", e.code().0 as u32)),
-        })
-        .clone()
-    })
-}
-
-/// Короткое описание ошибки WinRT для диагностики: HRESULT + сообщение.
-fn winrt_err_text(e: &windows::core::Error) -> String {
-    format!("0x{:08x} {}", e.code().0 as u32, e.message())
-}
-
 /// Порядок кандидатов-тегов для `OcrEngine::TryCreateFromLanguage` (зеркало
-/// legacy PS-скрипта):
+/// PS-скрипта — основного производственного пути):
 /// - «ru»/«en»: сначала все теги этого семейства, затем все остальные;
 /// - «auto» (и всё неизвестное): `ru*` → `be*` → `uk*` → `en*` → любой
 ///   оставшийся тег; дубликаты не повторяются.
@@ -799,263 +766,12 @@ pub fn lang_candidates(tags: &[String], pref: &str) -> Vec<String> {
     out
 }
 
-/// Доступные языки распознавания WinRT:
-/// `OcrEngine::AvailableRecognizerLanguages` → список тегов (`LanguageTag`).
-fn winrt_available_tags() -> Result<Vec<String>, String> {
-    use windows::Media::Ocr::OcrEngine;
-    let langs = OcrEngine::AvailableRecognizerLanguages()
-        .map_err(|e| format!("AvailableRecognizerLanguages: {}", winrt_err_text(&e)))?;
-    let n = langs
-        .Size()
-        .map_err(|e| format!("AvailableRecognizerLanguages.Size: {}", winrt_err_text(&e)))?;
-    let mut tags = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        let lang = langs
-            .GetAt(i)
-            .map_err(|e| format!("AvailableRecognizerLanguages[{i}]: {}", winrt_err_text(&e)))?;
-        let tag = lang
-            .LanguageTag()
-            .map_err(|e| format!("LanguageTag: {}", winrt_err_text(&e)))?
-            .to_string_lossy();
-        let tag = tag.trim().to_string();
-        if !tag.is_empty() {
-            tags.push(tag);
-        }
-    }
-    Ok(tags)
-}
-
-/// Создаёт движок OCR: перебирает кандидатов из [`lang_candidates`], для
-/// каждого — `Language::CreateLanguage(tag)` + `OcrEngine::TryCreateFromLanguage`.
-/// Ошибка/пустой движок → следующий кандидат. Только если ВСЕ кандидаты не
-/// сработали — последняя надежда `TryCreateFromUserProfileLanguages`.
-/// Возвращает движок и тег кандидата; при неудаче — Err с диагностикой.
-fn winrt_create_engine(
-    tags: &[String],
-    pref: &str,
-    diag: &mut String,
-) -> Result<(windows::Media::Ocr::OcrEngine, String), String> {
-    use windows::core::HSTRING;
-    use windows::Globalization::Language;
-    use windows::Media::Ocr::OcrEngine;
-
-    let mut last_hr = String::from("none");
-    for tag in lang_candidates(tags, pref) {
-        let htag = HSTRING::from(tag.as_str());
-        let lang = match Language::CreateLanguage(&htag) {
-            Ok(lang) => lang,
-            Err(e) => {
-                last_hr = format!("0x{:08x}", e.code().0 as u32);
-                diag.push_str(&format!(
-                    "diag try tag={tag} created=no hr={last_hr} msg={}\n",
-                    e.message()
-                ));
-                continue;
-            }
-        };
-        match OcrEngine::TryCreateFromLanguage(&lang) {
-            Ok(engine) => {
-                diag.push_str(&format!("diag pick={tag} created=yes\n"));
-                return Ok((engine, tag));
-            }
-            Err(e) => {
-                last_hr = format!("0x{:08x}", e.code().0 as u32);
-                diag.push_str(&format!(
-                    "diag try tag={tag} created=no hr={last_hr} msg={}\n",
-                    e.message()
-                ));
-            }
-        }
-    }
-    match OcrEngine::TryCreateFromUserProfileLanguages() {
-        Ok(engine) => {
-            let tag = engine
-                .RecognizerLanguage()
-                .and_then(|l| l.LanguageTag())
-                .map(|h| h.to_string_lossy())
-                .unwrap_or_default();
-            diag.push_str("diag profile-fallback created=yes\n");
-            diag.push_str(&format!("diag pick={tag} created=yes\n"));
-            Ok((engine, tag))
-        }
-        Err(e) => {
-            diag.push_str(&format!(
-                "diag profile-fallback created=no hr=0x{:08x} msg={}\n",
-                e.code().0 as u32,
-                e.message()
-            ));
-            diag.push_str(&format!(
-                "diag pick=- created=no hr={last_hr}\ndiag engine=null available=[{}]\n",
-                tags.join(", ")
-            ));
-            Err(format!(
-                "WinRT OCR: движок не создан ни для одного языка (доступные языки OCR: [{}]): {}",
-                tags.join(", "),
-                diag.trim_end().replace('\n', " | ")
-            ))
-        }
-    }
-}
-
-/// Распознаёт ОДИН готовый in-memory BMP-кадр (из [`encode_bmp`]) одним
-/// движком через WinRT: `InMemoryRandomAccessStream` + `DataWriter.WriteBytes`
-/// → `StoreAsync`/`FlushAsync` → `Seek(0)` → `BitmapDecoder::CreateAsync` →
-/// `GetSoftwareBitmapAsync` → `OcrEngine::RecognizeAsync`. Файлы на диске не
-/// создаются. Вызывать только с фонового потока (после [`init_winrt_mta`]).
-fn winrt_recognize_with_engine(
-    engine: &windows::Media::Ocr::OcrEngine,
-    bmp: &[u8],
-) -> Result<String, String> {
-    use windows::Graphics::Imaging::BitmapDecoder;
-    use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
-
-    let stream = InMemoryRandomAccessStream::new()
-        .map_err(|e| format!("InMemoryRandomAccessStream: {}", winrt_err_text(&e)))?;
-    let output = stream
-        .GetOutputStreamAt(0)
-        .map_err(|e| format!("GetOutputStreamAt: {}", winrt_err_text(&e)))?;
-    let writer = DataWriter::CreateDataWriter(&output)
-        .map_err(|e| format!("DataWriter: {}", winrt_err_text(&e)))?;
-    writer
-        .WriteBytes(bmp)
-        .map_err(|e| format!("DataWriter.WriteBytes: {}", winrt_err_text(&e)))?;
-    // В windows 0.101 блокирующее ожидание IAsyncOperation — это `join()`
-    // (в прежних версиях — `get()`).
-    writer
-        .StoreAsync()
-        .map_err(|e| format!("DataWriter.StoreAsync: {}", winrt_err_text(&e)))?
-        .join()
-        .map_err(|e| format!("StoreAsync: {}", winrt_err_text(&e)))?;
-    writer
-        .FlushAsync()
-        .map_err(|e| format!("DataWriter.FlushAsync: {}", winrt_err_text(&e)))?
-        .join()
-        .map_err(|e| format!("FlushAsync: {}", winrt_err_text(&e)))?;
-    // Позицию потока перематываем на начало для декодера (как в PS-скрипте).
-    stream
-        .Seek(0)
-        .map_err(|e| format!("Seek: {}", winrt_err_text(&e)))?;
-    let decoder = BitmapDecoder::CreateAsync(&stream)
-        .map_err(|e| format!("BitmapDecoder.CreateAsync: {}", winrt_err_text(&e)))?
-        .join()
-        .map_err(|e| format!("BitmapDecoder.CreateAsync: {}", winrt_err_text(&e)))?;
-    let bitmap = decoder
-        .GetSoftwareBitmapAsync()
-        .map_err(|e| format!("GetSoftwareBitmapAsync: {}", winrt_err_text(&e)))?
-        .join()
-        .map_err(|e| format!("GetSoftwareBitmapAsync: {}", winrt_err_text(&e)))?;
-    let result = engine
-        .RecognizeAsync(&bitmap)
-        .map_err(|e| format!("OcrEngine.RecognizeAsync: {}", winrt_err_text(&e)))?
-        .join()
-        .map_err(|e| format!("RecognizeAsync: {}", winrt_err_text(&e)))?;
-    // Как и в legacy PS-скрипте, берём Lines по порядку сверху вниз и
-    // склеиваем через "\n" — границы строк чата сохраняются. Если Lines
-    // недоступны, берём OcrResult.Text.
-    let lines = match result.Lines() {
-        Ok(lines) => lines,
-        Err(_) => {
-            return Ok(result
-                .Text()
-                .map(|t| t.to_string_lossy())
-                .unwrap_or_default());
-        }
-    };
-    let n = lines
-        .Size()
-        .map_err(|e| format!("OcrResult.Lines.Size: {}", winrt_err_text(&e)))?;
-    let mut out: Vec<String> = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        let line = lines
-            .GetAt(i)
-            .map_err(|e| format!("OcrResult.Lines[{i}]: {}", winrt_err_text(&e)))?;
-        let text = line
-            .Text()
-            .map_err(|e| format!("OcrLine.Text: {}", winrt_err_text(&e)))?;
-        out.push(text.to_string_lossy());
-    }
-    Ok(out.join("\n"))
-}
-
-/// Один проход in-process WinRT OCR по готовому BMP: выбирает движок под
-/// предпочтение языка ([`lang_candidates`]), распознаёт кадр основным
-/// движком и — если доступен движок второй семьи (ru ↔ en) — ещё и им.
-/// Результаты НЕ склеиваются: каждый движок идёт своей секцией `engines`
-/// (как в legacy-скрипте). Любая ошибка → Err (вызывающий уходит в fallback).
-fn winrt_run_pass(
-    bmp: &[u8],
-    lang: &str,
-    w: usize,
-    h: usize,
-    proc_w: usize,
-    proc_h: usize,
-) -> Result<OcrPass, String> {
-    use windows::core::HSTRING;
-    use windows::Globalization::Language;
-    use windows::Media::Ocr::OcrEngine;
-
-    init_winrt_mta()?;
-    let tags = winrt_available_tags()?;
-    let mut diag = format!("diag langs=[{}]\n", tags.join(", "));
-    let (engine, tag) = winrt_create_engine(&tags, lang, &mut diag)?;
-    let text1 = winrt_recognize_with_engine(&engine, bmp)?;
-    let mut engines: Vec<(String, String)> = vec![(tag.clone(), text1)];
-    // Вторая семья языков (ru ↔ en): второй движок необязателен, его ошибка
-    // не ломает результат первого (пустая секция — как в PS-скрипте).
-    let fam1 = if tag_starts_with(&tag, "ru") {
-        "ru"
-    } else if tag_starts_with(&tag, "en") {
-        "en"
-    } else {
-        ""
-    };
-    let mut lang2 = String::new();
-    if !fam1.is_empty() {
-        let fam2 = if fam1 == "ru" { "en" } else { "ru" };
-        if let Some(tag2) = tags
-            .iter()
-            .find(|t| tag_starts_with(t, fam2) && t.as_str() != tag.as_str())
-            .cloned()
-        {
-            let htag2 = HSTRING::from(tag2.as_str());
-            let engine2 = Language::CreateLanguage(&htag2)
-                .and_then(|l| OcrEngine::TryCreateFromLanguage(&l));
-            match engine2 {
-                Ok(engine2) => {
-                    let text2 = winrt_recognize_with_engine(&engine2, bmp).unwrap_or_else(|e| {
-                        eprintln!("[OCR] второй движок ({tag2}) не отработал: {e}");
-                        String::new()
-                    });
-                    engines.push((tag2.clone(), text2));
-                    lang2 = tag2;
-                }
-                Err(e) => {
-                    eprintln!("[OCR] второй движок ({tag2}) не создан: {}", winrt_err_text(&e));
-                }
-            }
-        }
-    }
-    // Синтетическая diag-строка в формате legacy-скрипта — чтобы lang_report()
-    // формировал строку «Язык: …» (включая предупреждение о подмене) одинаково.
-    let mut summary = format!(
-        "diag engine=yes lang={tag} available=[{}]",
-        tags.join(", ")
-    );
-    if !lang2.is_empty() {
-        summary.push_str(&format!(" lang2={lang2}"));
-    }
-    Ok(OcrPass {
-        engines,
-        langs: lang_report(&summary, lang),
-        frame_src: format!("{w}x{h}"),
-        frame_proc: format!("{proc_w}x{proc_h}"),
-        backend: "winrt",
-    })
-}
-
-/// Распознаёт готовый кадр: СНАЧАЛА in-process WinRT (основной путь), а при
-/// его ошибке (нет языкового пакета / WinRT недоступен / движок не создан) —
-/// LEGACY-FALLBACK на дочерний PowerShell с тем же WinRT API.
+/// Распознаёт готовый кадр ДОЧЕРНИМ процессом PowerShell (основной путь):
+/// скрипт и BMP уходят в stdin процесса, результат возвращается секциями по
+/// движкам. WinRT-операции выполняются НЕ в процессах монитора, а в дочернем
+/// процессе, время которого жёстко ограничено ([`run_process_with_stdin`]:
+/// дедлайн + принудительное завершение + Job Object) — зависание WinRT больше
+/// не блокирует приложение и не накапливает потоки/память.
 fn run_ocr_pass(
     prep: &Prep,
     w: usize,
@@ -1066,23 +782,16 @@ fn run_ocr_pass(
     lang: &str,
     bmp: &[u8],
 ) -> Result<OcrPass, String> {
-    match winrt_run_pass(bmp, lang, w, h, proc_w, proc_h) {
-        Ok(pass) => Ok(pass),
-        Err(winrt_err) => {
-            eprintln!("[OCR] WinRT недоступен ({winrt_err}) — legacy PowerShell-fallback");
-            let script = build_ocr_script(prep, w, h, proc_w, proc_h, factor, lang);
-            match run_ocr_script(&script, bmp, lang) {
-                Ok(pass) => Ok(pass),
-                Err(ps_err) => Err(format!("{ps_err} [WinRT: {winrt_err}]")),
-            }
-        }
-    }
+    let script = build_ocr_script(prep, w, h, proc_w, proc_h, factor, lang);
+    run_ocr_script(&script, bmp, lang)
 }
 
-/// LEGACY-FALLBACK: запускает OCR-скрипт PowerShell на готовом кадре БЕЗ
-/// записи на диск: скрипт и BMP уходят в дочерний PowerShell через stdin
-/// (bootstrap-загрузчик — через `-EncodedCommand`). Используется только если
-/// in-process WinRT-движок создать не удалось. Ошибка процесса → Err с
+/// Основной производственный путь: запускает OCR-скрипт PowerShell на готовом
+/// кадре БЕЗ записи на диск: скрипт и BMP уходят в дочерний PowerShell через
+/// stdin (bootstrap-загрузчик — через `-EncodedCommand`). WinRT-операции
+/// выполняются внутри дочернего процесса, время которого жёстко ограничено
+/// ([`run_process_with_stdin`]: дедлайн + принудительное завершение + Job
+/// Object) — зависание WinRT не блокирует приложение. Ошибка процесса → Err с
 /// диагностикой (HRESULT и т.п.).
 fn run_ocr_script(script: &str, bmp: &[u8], lang: &str) -> Result<OcrPass, String> {
     // stdin: [4 байта длины скрипта][скрипт UTF-8][BMP кадра]. Bootstrap
@@ -1099,42 +808,42 @@ fn run_ocr_script(script: &str, bmp: &[u8], lang: &str) -> Result<OcrPass, Strin
         "-EncodedCommand",
         base64_utf16le(OCR_BOOTSTRAP).as_str(),
     ]);
-    run_process_with_stdin(cmd, payload, OCR_TIMEOUT).and_then(|out| {
-        if out.status.success() {
-            // Пустой текст — НЕ ошибка движка, а просто пустой результат OCR.
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            let mut engines = parse_engine_sections(&stdout);
-            if engines.is_empty() {
-                // Нет секций (старый формат/без разметки) — один движок.
-                let raw = stdout.trim().to_string();
-                if !raw.is_empty() {
-                    let chosen = extract_chosen_langs(stderr.as_bytes());
-                    let tag = chosen.split('+').next().unwrap_or("").trim().to_string();
-                    let tag = if tag.is_empty() {
-                        "OCR".to_string()
-                    } else {
-                        tag
-                    };
-                    engines.push((tag, raw));
-                }
+    let (out, _pid) = run_process_with_stdin(cmd, payload, OCR_TIMEOUT)
+        .map_err(|(err, _)| err)?;
+    if out.status.success() {
+        // Пустой текст — НЕ ошибка движка, а просто пустой результат OCR.
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let mut engines = parse_engine_sections(&stdout);
+        if engines.is_empty() {
+            // Нет секций (старый формат/без разметки) — один движок.
+            let raw = stdout.trim().to_string();
+            if !raw.is_empty() {
+                let chosen = extract_chosen_langs(stderr.as_bytes());
+                let tag = chosen.split('+').next().unwrap_or("").trim().to_string();
+                let tag = if tag.is_empty() {
+                    "OCR".to_string()
+                } else {
+                    tag
+                };
+                engines.push((tag, raw));
             }
-            let langs = lang_report(&stderr, lang);
-            let (frame_src, frame_proc) = extract_frame(&stderr);
-            Ok(OcrPass {
-                engines,
-                langs,
-                frame_src,
-                frame_proc,
-                backend: "powershell-fallback",
-            })
-        } else {
-            Err(format_ocr_error(
-                out.status.code(),
-                &String::from_utf8_lossy(&out.stderr),
-            ))
         }
-    })
+        let langs = lang_report(&stderr, lang);
+        let (frame_src, frame_proc) = extract_frame(&stderr);
+        Ok(OcrPass {
+            engines,
+            langs,
+            frame_src,
+            frame_proc,
+            backend: "powershell",
+        })
+    } else {
+        Err(format_ocr_error(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stderr),
+        ))
+    }
 }
 
 /// Сколько в тексте движков мусорных символов (U+FFFD, CJK и т.п.) из общего
@@ -1194,14 +903,15 @@ fn build_ocr_script(
 /// строка (это НЕ ошибка движка).
 ///
 /// ВСЁ В ОПЕРАТИВНОЙ ПАМЯТИ: кадр предобрабатывается и кодируется в BMP в
-/// `Vec<u8>`, распознаётся in-process WinRT (или, при недоступности движка,
-/// legacy PowerShell-fallback через stdin). Никаких файлов на диске. Если
-/// основной проход дал много мусора (U+FFFD/CJK), делается доп. проход на
-/// альтернативной предобработке и выбирается результат с меньшим мусором и
-/// наличием структуры урона.
+/// `Vec<u8>` и распознаётся ДОЧЕРНИМ процессом PowerShell через stdin (основной
+/// путь). Никаких файлов на диске. Если основной проход дал много мусора
+/// (U+FFFD/CJK), делается доп. проход на альтернативной предобработке и
+/// выбирается результат с меньшим мусором и наличием структуры урона.
 ///
-/// Если Windows OCR недоступен — Err с диагностикой (HRESULT, доступные
-/// языки, строки `diag`); вызывающий код просто пропускает строку «Убийца».
+/// Если Windows OCR недоступен (движок не создан / исключение / таймаут /
+/// принудительное завершение зависшего дочернего процесса) — Err с
+/// диагностикой (HRESULT, доступные языки, строки `diag`); вызывающий код
+/// просто пропускает строку «Убийца».
 pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<OcrOutcome, String> {
     let started = std::time::Instant::now();
     if w < 8 || h < 8 {
@@ -1230,10 +940,10 @@ pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<Ocr
     // Кадр → BMP в памяти (без файла) → stdin дочернего процесса.
     let bmp = encode_bmp(&frame, proc_w, proc_h)?;
     let preview = (frame, proc_w, proc_h);
-    let windows_res = run_ocr_pass(&prep, w, h, proc_w, proc_h, factor, lang, &bmp);
+    let pass_res = run_ocr_pass(&prep, w, h, proc_w, proc_h, factor, lang, &bmp);
     // Буфер BMP больше не нужен — освобождаем память сразу после вызова.
     drop(bmp);
-    match windows_res {
+    match pass_res {
         Ok(mut best) => {
             let mut best_preview = preview;
             let mut best_stats = stats;
@@ -1292,8 +1002,9 @@ pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<Ocr
                 millis,
             })
         }
-        // Windows OCR недоступен — возвращаем ошибку как есть. Монитор
-        // смерти просто пропустит строку «Убийца», не задерживая уведомление.
+        // OCR недоступен (в том числе принудительное завершение зависшего
+        // дочернего процесса) — возвращаем ошибку как есть. Монитор смерти
+        // просто пропустит строку «Убийца», не задерживая уведомление.
         Err(win_err) => {
             eprintln!(
                 "[OCR] Ошибка распознавания за {} мс: {win_err}",
@@ -1304,35 +1015,156 @@ pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<Ocr
     }
 }
 
-/// Запускает процесс с piped stdin/stdout/stderr: stdin-буфер пишется в
-/// отдельном потоке, stdout/stderr вычитываются параллельными потоками.
+mod job_object {
+    //! Job Object (Windows): гарантирует, что дерево дочернего процесса
+    //! умрёт при закрытии дескриптора задачи родителем
+    //! (`KILL_ON_JOB_CLOSE`), в том числе если родитель завершится аварийно.
+    //! Best-effort: при любой неудаче возвращаем `None` —ocr работает без
+    //! задачи, таймаут + `kill()` остаются в силе.
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOB_OBJECT_BASIC_LIMIT_INFORMATION: i32 = 2;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+    #[repr(C)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(
+            attributes: *const core::ffi::c_void,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn SetInformationJobObject(
+            job: *mut core::ffi::c_void,
+            class: i32,
+            info: *const core::ffi::c_void,
+            length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(
+            job: *mut core::ffi::c_void,
+            process: *mut core::ffi::c_void,
+        ) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    ///Guard, удерживающий дескриптор задачи: при drop (закрытие) всё дерево
+    /// процессов задачи убивается (`KILL_ON_JOB_CLOSE`).
+    pub struct JobGuard {
+        job: *mut core::ffi::c_void,
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.job);
+            }
+        }
+    }
+
+    /// Создаёт задачу с `KILL_ON_JOB_CLOSE` и помещает в неё процесс `pid`.
+    /// При любой неудаче возвращает `None` (вызывающий работает без задачи).
+    pub fn create_and_assign(pid: u32) -> Option<JobGuard> {
+        unsafe {
+            let job = CreateJobObjectW(core::ptr::null(), core::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let info = BasicLimitInformation {
+                per_process_user_time_limit: 0,
+                per_job_user_time_limit: 0,
+                limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                minimum_working_set_size: 0,
+                maximum_working_set_size: 0,
+                active_process_limit: 0,
+                affinity: 0,
+                priority_class: 0,
+                scheduling_class: 0,
+            };
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_BASIC_LIMIT_INFORMATION,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<BasicLimitInformation>() as u32,
+            ) != 0;
+            if !ok {
+                CloseHandle(job);
+                return None;
+            }
+            let proc = OpenProcess(PROCESS_SET_QUOTA, 0, pid);
+            if proc.is_null() {
+                CloseHandle(job);
+                return None;
+            }
+            if AssignProcessToJobObject(job, proc) == 0 {
+                CloseHandle(proc);
+                CloseHandle(job);
+                return None;
+            }
+            CloseHandle(proc);
+            Some(JobGuard { job })
+        }
+    }
+}
+
+/// Принудительно завершает уже запущенный дочерний процесс и возвращает
+/// ошибку с его pid. Используется на путях отказа ПОСЛЕ спавна, чтобы не
+/// оставлять процесс жить (drop `Child` сам процесс НЕ убивает).
+fn abort_child(mut child: std::process::Child, pid: u32, msg: &str) -> (String, u32) {
+    let _ = child.kill();
+    let _ = child.wait();
+    (msg.to_string(), pid)
+}
+
+/// Запускает дочерний процесс OCR с piped stdin/stdout/stderr и жёстко
+/// ограничивает его время: stdin-буфер пишется в отдельном потоке,
+/// stdout/stderr вычитываются параллельными потоками. По превышении дедлайна
+/// процесс принудительно завершается (`kill()` + `wait()`), после чего его
+/// ресурсы (каналы, потоки чтения, дескрипторы) освобождаются — родитель
+/// получает управление гарантированно, а зависший дочерний процесс не
+/// переживает таймаут. Дополнительно процесс помещается в Job Object с
+/// `KILL_ON_JOB_CLOSE`: если родитель завершится аварийно, всё дерево
+/// процессов задачи будет убито (best-effort: при неудаче работаем без задачи —
+/// таймаут + `kill()` остаются в силе). Возвращает `(Output, pid)`; при ошибке
+/// — `(сообщение, pid)` (pid=0, если процесс не был запущен).
 fn run_process_with_stdin(
     mut cmd: std::process::Command,
     stdin_payload: Vec<u8>,
     timeout: Duration,
-) -> Result<std::process::Output, String> {
+) -> Result<(std::process::Output, u32), (String, u32)> {
     use std::os::windows::process::CommandExt;
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW — окно не мигает
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("запуск процесса OCR: {e}"))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return Err((format!("запуск процесса OCR: {e}"), 0)),
+    };
+    let pid = child.id();
+    // Job Object KILL_ON_JOB_CLOSE: дерево дочернего процесса будет убито при
+    // закрытии дескриптора задачи (в т.ч. при аварийном завершении родителя).
+    let _job = job_object::create_and_assign(pid);
     let deadline = std::time::Instant::now() + timeout;
 
-    let mut child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "stdout-поток OCR недоступен".to_string())?;
-    let mut child_stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "stderr-поток OCR недоступен".to_string())?;
-    let mut child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "stdin-поток OCR недоступен".to_string())?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdin_pipe = child.stdin.take();
+    let (mut child_stdout, mut child_stderr, mut child_stdin) =
+        match (stdout_pipe, stderr_pipe, stdin_pipe) {
+            (Some(o), Some(e), Some(i)) => (o, e, i),
+            _ => return Err(abort_child(child, pid, "каналы процесса OCR недоступны")),
+        };
     // Пишем stdin в отдельном потоке: основной поток тем временем вычитывает
     // stdout/stderr (иначе дедлок на большом BMP). drop закрывает stdin →
     // дочерний процесс видит EOF и дочитывает кадр.
@@ -1389,25 +1221,32 @@ fn run_process_with_stdin(
                 std::thread::sleep(Duration::from_millis(50));
             }
             Ok(None) => {
+                // Дедлайн истёк: принудительно завершаем зависший дочерний
+                // процесс. kill() (TerminateProcess) + wait() гарантируют
+                // захват процесса и освобождение его дескрипторов; Job Object
+                // (если создан) добивает всё дерево при закрытии дескриптора.
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = collect_output();
-                return Err("OCR timeout: процесс остановлен".into());
+                return Err(("OCR timeout: процесс остановлен".to_string(), pid));
             }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = collect_output();
-                return Err(format!("ожидание процесса OCR: {e}"));
+                return Err((format!("ожидание процесса OCR: {e}"), pid));
             }
         }
     };
-    let (stdout, stderr) = collect_output()?;
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
+    let (stdout, stderr) = collect_output().map_err(|e| (e, pid))?;
+    Ok((
+        std::process::Output {
+            status,
+            stdout,
+            stderr,
+        },
+        pid,
+    ))
 }
 
 /// Доступные языки OCR из диагностики скрипта: строка `diag langs=[...]`.
@@ -2777,8 +2616,9 @@ mod tests {
             "-Command",
             "$s = [Console]::In.ReadToEnd(); [Console]::Out.Write('out:' + $s); [Console]::Error.Write('err-line')",
         ]);
-        let out = run_process_with_stdin(cmd, b"in-payload".to_vec(), Duration::from_secs(10))
+        let (out, pid) = run_process_with_stdin(cmd, b"in-payload".to_vec(), Duration::from_secs(10))
             .expect("run_process_with_stdin");
+        assert!(pid > 0, "дочерний процесс должен иметь pid");
         assert!(out.status.success(), "status {:?}", out.status);
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("out:in-payload"),
@@ -2789,6 +2629,344 @@ mod tests {
             String::from_utf8_lossy(&out.stderr).contains("err-line"),
             "stderr: {:?}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // ===== Изоляция OCR в дочернем процессе: принудительное завершение =====
+    // Реальные дочерние процессы: зависший PowerShell убивается по таймауту,
+    // процесс ДЕЙСТВИТЕЛЬНО завершается (проверяем по pid, а не только по
+    // ошибке в канале), следующий запрос выполняется нормально, повторные
+    // зависания не накапливают процессы.
+
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut core::ffi::c_void, ms: u32) -> u32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    /// Настоящая ли смерть процесса с данным pid: открываем дескриптор
+    /// (SYNCHRONIZE) и ждём сигнал с нулевым таймаутом. Если процесса нет
+    /// (дескриптор null) или он завершён (signaled) — считаем мёртвым.
+    fn process_is_dead(pid: u32) -> bool {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_OBJECT_0: u32 = 0;
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return true;
+            }
+            let result = WaitForSingleObject(handle, 0);
+            CloseHandle(handle);
+            result == WAIT_OBJECT_0
+        }
+    }
+
+    /// Команда дочернего процесса, который «висит» вечно (не отвечает).
+    fn hung_ocr_command() -> std::process::Command {
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 300"]);
+        cmd
+    }
+
+    #[test]
+    fn hung_child_process_is_killed_on_timeout() {
+        // Искусственное зависание: дочерний процесс спит 300 c. Родитель должен
+        // принудительно завершить его по таймауту и вернуть управление.
+        let started = std::time::Instant::now();
+        let res = run_process_with_stdin(hung_ocr_command(), vec![], Duration::from_millis(1000));
+        let elapsed = started.elapsed();
+        let (msg, pid) = res.expect_err("зависший процесс должен быть остановлен по таймауту");
+        assert!(msg.contains("OCR timeout"), "сообщение таймаута: {msg}");
+        assert!(pid > 0, "pid зависшего процесса должен быть известен");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "родитель должен вернуться около таймаута, а не ждать 300 c (факт: {:?})",
+            elapsed
+        );
+        // ГЛАВНОЕ: процесс действительно завершён, а не просто ошибка в канале.
+        assert!(
+            process_is_dead(pid),
+            "зависший дочерний процесс pid={pid} должен быть убит"
+        );
+    }
+
+    #[test]
+    fn ocr_request_succeeds_after_previous_timeout() {
+        // Сначала зависший процесс убивается по таймауту...
+        let (msg, pid) =
+            run_process_with_stdin(hung_ocr_command(), vec![], Duration::from_millis(800))
+                .expect_err("первый запрос завис");
+        assert!(msg.contains("OCR timeout"));
+        assert!(process_is_dead(pid));
+        // ...затем обычный запрос выполняется нормально (ресурсы освобождены).
+        let mut ok = std::process::Command::new("powershell");
+        ok.args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::Out.Write('ok-after-timeout')",
+        ]);
+        let (out, pid2) = run_process_with_stdin(ok, vec![], Duration::from_secs(15))
+            .expect("следующий запрос должен выполниться");
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("ok-after-timeout"),
+            "stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(pid2 > 0);
+    }
+
+    #[test]
+    fn repeated_timeouts_do_not_accumulate_processes() {
+        // Многократные зависания: каждый процесс убивается, накопления нет.
+        for i in 0..3 {
+            let (msg, pid) =
+                run_process_with_stdin(hung_ocr_command(), vec![], Duration::from_millis(700))
+                    .expect_err("зависший процесс должен быть остановлен");
+            assert!(msg.contains("OCR timeout"), "итерация {i}: {msg}");
+            assert!(
+                process_is_dead(pid),
+                "зависший процесс итерации {i} (pid={pid}) должен быть убит"
+            );
+        }
+        // После повторных таймаутов рабочий запрос по-прежнему выполняется.
+        let mut ok = std::process::Command::new("powershell");
+        ok.args(["-NoProfile", "-Command", "[Console]::Out.Write('still-works')"]);
+        let (out, _) = run_process_with_stdin(ok, vec![], Duration::from_secs(15))
+            .expect("после повторных таймаутов рабочий запрос должен выполниться");
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("still-works"));
+    }
+
+    // ===== Успешное распознавание через дочерний процесс (GDI-рендер текста) =====
+    // Рендерим текст в top-down BGRA (как capture_screen_region) и гоним через
+    // полный конвейер: предобработка → BMP → stdin → WinRT в дочернем процессе.
+
+    #[repr(C)]
+    struct GdiRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct GdiBitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct GdiBitmapInfo {
+        bmi_header: GdiBitmapInfoHeader,
+        bmi_colors: [u32; 3],
+    }
+
+    #[repr(C)]
+    struct GdiLogFontW {
+        lf_height: i32,
+        lf_width: i32,
+        lf_escapement: i32,
+        lf_orientation: i32,
+        lf_weight: i32,
+        lf_italic: u32,
+        lf_underline: u32,
+        lf_strikeout: u32,
+        lf_char_set: u32,
+        lf_out_precision: u32,
+        lf_clip_precision: u32,
+        lf_quality: u32,
+        lf_pitch_and_family: u32,
+        lf_face_name: [u16; 32],
+    }
+
+    extern "system" {
+        fn GetDC(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn ReleaseDC(hwnd: *mut core::ffi::c_void, hdc: *mut core::ffi::c_void) -> i32;
+        fn CreateCompatibleDC(hdc: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn CreateCompatibleBitmap(
+            hdc: *mut core::ffi::c_void,
+            width: i32,
+            height: i32,
+        ) -> *mut core::ffi::c_void;
+        fn SelectObject(
+            hdc: *mut core::ffi::c_void,
+            obj: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn CreateFontIndirectW(logfont: *const GdiLogFontW) -> *mut core::ffi::c_void;
+        fn CreateSolidBrush(color: u32) -> *mut core::ffi::c_void;
+        fn FillRect(
+            hdc: *mut core::ffi::c_void,
+            rect: *const GdiRect,
+            brush: *mut core::ffi::c_void,
+        ) -> i32;
+        fn SetTextColor(hdc: *mut core::ffi::c_void, color: u32) -> u32;
+        fn SetBkMode(hdc: *mut core::ffi::c_void, mode: i32) -> i32;
+        fn DrawTextW(
+            hdc: *mut core::ffi::c_void,
+            text: *const u16,
+            len: i32,
+            rect: *const GdiRect,
+            format: u32,
+        ) -> i32;
+        fn GetDIBits(
+            hdc: *mut core::ffi::c_void,
+            bmp: *mut core::ffi::c_void,
+            start: u32,
+            num_lines: u32,
+            bits: *mut core::ffi::c_void,
+            bmi: *const GdiBitmapInfo,
+            usage: u32,
+        ) -> i32;
+        fn DeleteObject(obj: *mut core::ffi::c_void) -> i32;
+        fn DeleteDC(hdc: *mut core::ffi::c_void) -> i32;
+    }
+
+    /// Рендерит `text` крупным шрифтом в top-down BGRA (строка 0 — верх,
+    /// как capture_screen_region). Чёрный текст на белом фоне.
+    fn render_text_bgra(text: &str, w: usize, h: usize, font_height: i32) -> Vec<u8> {
+        const BI_RGB: u32 = 0;
+        const DIB_RGB_COLORS: u32 = 0;
+        const TRANSPARENT: i32 = 1;
+        const DT_SINGLELINE: u32 = 0x0020;
+        const ANSI_CHARSET: u32 = 0;
+        const OUT_TT_PRECIS: u32 = 2;
+        const CLIP_DEFAULT_PRECIS: u32 = 3;
+        const ANTIALIASED_QUALITY: u32 = 5;
+        const FF_DONTCARE: u32 = 0;
+        const DEFAULT_PITCH: u32 = 0;
+
+        let wtext: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
+            let old_bmp = SelectObject(mem_dc, bmp);
+
+            let mut face = [0u16; 32];
+            let arial: Vec<u16> = "Arial".encode_utf16().collect();
+            face[..arial.len()].copy_from_slice(&arial);
+            let lf = GdiLogFontW {
+                lf_height: font_height,
+                lf_width: 0,
+                lf_escapement: 0,
+                lf_orientation: 0,
+                lf_weight: 700,
+                lf_italic: 0,
+                lf_underline: 0,
+                lf_strikeout: 0,
+                lf_char_set: ANSI_CHARSET,
+                lf_out_precision: OUT_TT_PRECIS,
+                lf_clip_precision: CLIP_DEFAULT_PRECIS,
+                lf_quality: ANTIALIASED_QUALITY,
+                lf_pitch_and_family: FF_DONTCARE | (DEFAULT_PITCH << 4),
+                lf_face_name: face,
+            };
+            let font = CreateFontIndirectW(&lf);
+            let old_font = SelectObject(mem_dc, font);
+
+            let white = CreateSolidBrush(0x00FF_FFFF);
+            let rect = GdiRect {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            FillRect(mem_dc, &rect, white);
+            SetTextColor(mem_dc, 0x0000_0000);
+            SetBkMode(mem_dc, TRANSPARENT);
+            DrawTextW(mem_dc, wtext.as_ptr(), -1, &rect, DT_SINGLELINE);
+
+            let bmi = GdiBitmapInfo {
+                bmi_header: GdiBitmapInfoHeader {
+                    bi_size: std::mem::size_of::<GdiBitmapInfoHeader>() as u32,
+                    bi_width: w as i32,
+                    bi_height: h as i32,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0; 3],
+            };
+            let mut bits = vec![0u8; w * h * 4];
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                h as u32,
+                bits.as_mut_ptr() as *mut core::ffi::c_void,
+                &bmi as *const GdiBitmapInfo,
+                DIB_RGB_COLORS,
+            );
+
+            SelectObject(mem_dc, old_font);
+            DeleteObject(font);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(bmp);
+            DeleteObject(white);
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+            // GetDIBits отдал bottom-up — переворачиваем в top-down (строка 0 = верх,
+            // как capture_screen_region). Читаем `bits`, пишем в новый буфер —
+            // без двойного мутабельного заимствования.
+            let row = w * 4;
+            let mut top_down = vec![0u8; bits.len()];
+            for y in 0..h {
+                let src = (h - 1 - y) * row;
+                let dst = y * row;
+                top_down[dst..dst + row].copy_from_slice(&bits[src..src + row]);
+            }
+            top_down
+        }
+    }
+
+    #[test]
+    fn recognize_text_recognizes_rendered_text_via_child_process() {
+        // Полный конвейер через дочерний процесс: предобработка → BMP → stdin
+        // → WinRT в дочернем PowerShell → парсинг. Английский текст + цифры.
+        let (w, h) = (460usize, 80usize);
+        let bgra = render_text_bgra("L2 OCR 12345", w, h, 48);
+        let outcome =
+            recognize_text(&bgra, w, h, "en").expect("дочерний процесс OCR должен распознать кадр");
+        assert_eq!(outcome.backend, "powershell", "бэкенд — дочерний процесс");
+        assert!(
+            !outcome.engines.is_empty(),
+            "должен быть хотя бы один движок"
+        );
+        assert!(
+            outcome.text.contains("12345"),
+            "ожидалось '12345' в распознанном тексте, получено: {:?}",
+            outcome.text
+        );
+    }
+
+    #[test]
+    fn resurrection_word_recognized_via_child_process() {
+        // Окно «Воскрешение»: рендерим заголовок и проверяем, что дочерний
+        // процесс OCR распознаёт его, а resurrection_text_found находит метку.
+        let (w, h) = (360usize, 80usize);
+        let bgra = render_text_bgra("Воскрешение", w, h, 48);
+        let outcome = recognize_text(&bgra, w, h, "ru").expect("OCR должен распознать кадр");
+        assert_eq!(outcome.backend, "powershell");
+        assert!(
+            resurrection_text_found(&outcome.text),
+            "«Воскрешение» должно распознаваться, получено: {:?}",
+            outcome.text
         );
     }
 }
