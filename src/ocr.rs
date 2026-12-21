@@ -2286,6 +2286,35 @@ pub fn detect_killer(
     }
 }
 
+/// Распознаёт типичный случай, когда Windows OCR выдаёт визуально похожие
+/// латинские символы вместо кириллицы в заголовке «Воскрешение».
+/// Порог намеренно требует длинный токен с точным префиксом «воскреш» после
+/// нормализации, чтобы не принять обычное слово «воскресенье» за окно смерти.
+fn resurrection_ocr_token_matches(token: &str) -> bool {
+    let token = token.replace("l.", "ш").replace("L.", "ш");
+    let normalized = token
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .map(|ch| match ch {
+            'A' | 'a' => 'а',
+            'B' | 'b' => 'в',
+            'C' | 'c' => 'с',
+            'E' | 'e' => 'е',
+            'H' | 'h' => 'н',
+            'K' | 'k' => 'к',
+            'M' | 'm' => 'м',
+            'O' | 'o' => 'о',
+            'P' | 'p' => 'р',
+            'T' | 't' => 'т',
+            'X' | 'x' => 'х',
+            'Y' | 'y' => 'у',
+            other => other.to_lowercase().next().unwrap_or(other),
+        })
+        .collect::<String>();
+    let length = normalized.chars().count();
+    (9..=16).contains(&length) && normalized.starts_with("воскреш")
+}
+
 /// Окно «Воскрешение» узнаётся по его надписям: заголовок «Воскрешение» или
 /// кнопка «В ближайший город». Это подтверждение НАСТОЯЩЕЙ смерти: при баге /
 /// телепорте / ресинке (персонаж жив, а HP в HUD обнулилось) окна воскрешения
@@ -2302,6 +2331,7 @@ pub fn resurrection_text_found(text: &str) -> bool {
         || lower.contains("nearest town")
         || lower.contains("to town")
         || lower.contains("ближайший город")
+        || lower.split_whitespace().any(resurrection_ocr_token_matches)
 }
 
 #[cfg(test)]
@@ -2345,6 +2375,11 @@ mod tests {
         // Заголовок + кнопка окна «Воскрешение» — настоящая смерть подтверждена.
         assert!(resurrection_text_found("Воскрешение\nВ ближайший город"));
         assert!(resurrection_text_found("воскрешение"));
+        // WinRT на некоторых системах смешивает кириллицу с латинскими
+        // визуальными аналогами и пунктуацией: «Воскрешение» → «BocKpel.ueHne».
+        assert!(resurrection_text_found("BocKpel.ueHne"));
+        // Не принимаем похожее по началу обычное слово.
+        assert!(!resurrection_text_found("Воскресенье"));
         assert!(resurrection_text_found("В БЛИЖАЙШИЙ ГОРОД"));
         assert!(resurrection_text_found("Персонаж возрожден"));
         assert!(resurrection_text_found("Нажмите, чтобы ВОСКРЕСНУТЬ"));
