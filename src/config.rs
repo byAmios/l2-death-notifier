@@ -537,10 +537,17 @@ fn write_ocr_language(path: &Path, lang: &str) -> Result<(), String> {
 /// Разбирает ключ `HpRegion` из JSON-значения config.json.
 fn parse_hp_region(value: &serde_json::Value) -> Option<HudRegion> {
     let obj = value.get("HpRegion")?;
-    let x = obj.get("X").and_then(|v| v.as_i64())? as i32;
-    let y = obj.get("Y").and_then(|v| v.as_i64())? as i32;
-    let w = obj.get("W").and_then(|v| v.as_i64())? as i32;
-    let h = obj.get("H").and_then(|v| v.as_i64())? as i32;
+    // Старые конфиги — внешние данные: не используем `as i32`, поскольку
+    // большие i64 значения иначе обрежутся и незаметно переместят область.
+    let to_i32 = |key: &str| {
+        obj.get(key)
+            .and_then(|v| v.as_i64())
+            .and_then(|v| i32::try_from(v).ok())
+    };
+    let x = to_i32("X")?;
+    let y = to_i32("Y")?;
+    let w = to_i32("W")?;
+    let h = to_i32("H")?;
     if w <= 0 || h <= 0 {
         return None;
     }
@@ -698,6 +705,34 @@ mod tests {
         let cfg = read_config(&path).expect("maximum u32 interval is valid");
         assert_eq!(cfg.min_alert_interval_sec, u32::MAX);
         cleanup(&path);
+    }
+
+    #[test]
+    fn hp_region_rejects_coordinates_and_sizes_outside_i32_range() {
+        let invalid = [
+            r#"{"HpRegion":{"X":2147483648,"Y":0,"W":200,"H":50}}"#,
+            r#"{"HpRegion":{"X":-2147483649,"Y":0,"W":200,"H":50}}"#,
+            r#"{"HpRegion":{"X":0,"Y":0,"W":4294967296,"H":50}}"#,
+            r#"{"HpRegion":{"X":0,"Y":0,"W":200,"H":-2147483649}}"#,
+        ];
+        for json in invalid {
+            let value: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert!(parse_hp_region(&value).is_none(), "accepted invalid region: {json}");
+        }
+
+        let valid: serde_json::Value = serde_json::from_str(
+            r#"{"HpRegion":{"X":2147483647,"Y":-2147483648,"W":200,"H":50}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_hp_region(&valid),
+            Some(HudRegion {
+                x: i32::MAX,
+                y: i32::MIN,
+                w: 200,
+                h: 50,
+            })
+        );
     }
 
     #[test]
