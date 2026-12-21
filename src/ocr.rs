@@ -807,19 +807,43 @@ fn run_ocr_pass(
     run_ocr_script(&script, bmp, lang, deadline)
 }
 
+/// Получает системный каталог Windows через kernel32, а не через
+/// переменные окружения, которые может переопределить родительский процесс.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+}
+
+fn windows_system_directory() -> Result<std::path::PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        let written = unsafe {
+            GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len().min(u32::MAX as usize) as u32)
+        } as usize;
+        if written == 0 {
+            return Err("GetSystemDirectoryW не смог определить системный каталог Windows".into());
+        }
+        if written < buffer.len() {
+            let directory = std::ffi::OsString::from_wide(&buffer[..written]);
+            let path = std::path::PathBuf::from(directory);
+            if !path.is_absolute() {
+                return Err("Windows вернула не абсолютный путь системного каталога".into());
+            }
+            return Ok(path);
+        }
+        // По контракту Win32 при недостаточном буфере возвращается требуемый
+        // размер; добавляем место под завершающий NUL и повторяем вызов.
+        buffer.resize(written.saturating_add(1), 0);
+    }
+}
+
 /// Разрешает только системный Windows PowerShell 5.1 по абсолютному пути.
 /// Не используем короткое имя "powershell": поиск через текущую папку/PATH
 /// допускает запуск постороннего exe вместо системного OCR-хоста.
 fn powershell_executable() -> Result<std::path::PathBuf, String> {
-    let root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .ok_or_else(|| "не удалось определить SystemRoot для Windows PowerShell".to_string())?;
-    let root = std::path::PathBuf::from(root);
-    if !root.is_absolute() {
-        return Err("SystemRoot должен содержать абсолютный путь".into());
-    }
-    let executable = root
-        .join("System32")
+    let executable = windows_system_directory()?
         .join("WindowsPowerShell")
         .join("v1.0")
         .join("powershell.exe");
@@ -2818,7 +2842,12 @@ mod tests {
     }
 
     #[test]
-    fn powershell_executable_uses_absolute_windows_system_path() {
+    fn powershell_executable_uses_the_windows_api_system_directory() {
+        let system_dir =
+            windows_system_directory().expect("GetSystemDirectoryW must return a system path");
+        assert!(system_dir.is_absolute());
+        assert!(system_dir.is_dir());
+
         let path = powershell_executable().expect("system Windows PowerShell 5.1 must exist on CI");
         assert!(path.is_absolute(), "PowerShell path must be absolute");
         assert!(
@@ -2827,11 +2856,10 @@ mod tests {
             "expected powershell.exe, got {}",
             path.display()
         );
-        let normalized = path.to_string_lossy().to_ascii_lowercase();
-        assert!(
-            normalized.contains("\\system32\\windowspowershell\\v1.0\\powershell.exe"),
-            "PowerShell must resolve from the Windows system directory: {}",
-            path.display()
+        assert_eq!(
+            path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()),
+            Some(system_dir.as_path()),
+            "PowerShell must resolve below the actual Windows system directory"
         );
     }
 
