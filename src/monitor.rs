@@ -97,6 +97,22 @@ fn test_retry_expired(created: Instant, now: Instant) -> bool {
     now.duration_since(created) > TEST_RETRY_TTL
 }
 
+/// Останавливает автоматические повторы теста дисконнекта после общего TTL.
+/// Реальные уведомления о дисконнекте не затрагиваются.
+fn expire_test_disconnect_retry(st: &mut ClientState, created: Instant, now: Instant) -> bool {
+    if !test_retry_expired(created, now) {
+        return false;
+    }
+    st.disconnect_retry_pending = false;
+    st.disconnect_next_retry = None;
+    st.disconnect_attempts = 0;
+    st.disconnect_request_id = None;
+    st.disconnect_awaiting = false;
+    st.disconnect_last_error =
+        Some("Тест дисконнекта не доставлен: истёк лимит повторов (2 мин)".into());
+    true
+}
+
 fn state_should_retain(
     window_present: bool,
     missing_streak: u32,
@@ -358,6 +374,8 @@ pub struct TestDisconnectEvent {
     pub window_title: String,
     /// Время нажатия кнопки в интерфейсе.
     pub requested_at: SystemTime,
+    /// Монотонная отметка для ограничения времени автоматических повторов.
+    pub created: Instant,
     /// Обойти кулдаун (галочка «игнорировать кулдаун»).
     pub bypass_cooldown: bool,
 }
@@ -2173,7 +2191,18 @@ impl MonitorEngine {
             .unwrap_or(false);
         if retry_due {
             if let Some(event) = self.last_test_disc_event.clone() {
-                self.run_test_disconnect(event, now, true);
+                let expired = self
+                    .test_disc_state
+                    .as_mut()
+                    .is_some_and(|st| expire_test_disconnect_retry(st, event.created, now));
+                if expired {
+                    let message =
+                        "Тест дисконнекта не доставлен: истёк лимит повторов (2 мин)";
+                    eprintln!("[TEST] {message}");
+                    reject_test_discord(&self.ui_tx, message);
+                } else {
+                    self.run_test_disconnect(event, now, true);
+                }
             }
         }
 
@@ -3625,6 +3654,39 @@ mod tests {
             created,
             created + TEST_RETRY_TTL + Duration::from_nanos(1)
         ));
+    }
+
+    #[test]
+    fn expired_test_disconnect_retry_clears_pending_delivery() {
+        let created = Instant::now();
+        let mut st = ClientState::new();
+        st.disconnect_retry_pending = true;
+        st.disconnect_next_retry = Some(created + Duration::from_secs(5));
+        st.disconnect_attempts = 3;
+        st.disconnect_request_id = Some(77);
+        st.disconnect_awaiting = true;
+
+        assert!(!expire_test_disconnect_retry(
+            &mut st,
+            created,
+            created + TEST_RETRY_TTL
+        ));
+        assert!(st.disconnect_retry_pending);
+
+        assert!(expire_test_disconnect_retry(
+            &mut st,
+            created,
+            created + TEST_RETRY_TTL + Duration::from_nanos(1)
+        ));
+        assert!(!st.disconnect_retry_pending);
+        assert!(st.disconnect_next_retry.is_none());
+        assert_eq!(st.disconnect_attempts, 0);
+        assert!(st.disconnect_request_id.is_none());
+        assert!(!st.disconnect_awaiting);
+        assert_eq!(
+            st.disconnect_last_error.as_deref(),
+            Some("Тест дисконнекта не доставлен: истёк лимит повторов (2 мин)")
+        );
     }
 
     #[test]
