@@ -882,12 +882,13 @@ mod tests {
         let path = temp_config("scan-invalid");
         std::fs::write(
             &path,
-            r#"{ "scan_region":{"WindowTitle":"x","RelX":0.5,"RelY":0.5,"RelW":0,"RelH":0.2} }"#,
+            r#"{ "BotToken":"1:A", "ChatId":"2", "scan_region":{"WindowTitle":"x","RelX":0.5,"RelY":0.5,"RelW":0,"RelH":0.2} }"#,
         )
         .unwrap();
         // Некорректная область игнорируется, но сам корректный JSON-объект
         // остаётся загруженным, чтобы последующие записи не потеряли его ключи.
-        let cfg = read_config(&path).expect("valid JSON object must be retained");
+        let cfg = read_config(&path).expect("credentials keep config valid");
+        assert_eq!(cfg.token, "1:A");
         assert!(cfg.scan_region.is_none());
         cleanup(&path);
     }
