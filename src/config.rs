@@ -182,7 +182,7 @@ pub fn save_settings_with_interval(
         Some(p) => p.to_path_buf(),
         None => default_config_path()?,
     };
-    write_settings_with_interval(&path, token.trim(), chat_id.trim(), sec)
+    write_settings_with_interval(&path, token.trim(), chat_id.trim(), Some(sec))
         .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -378,7 +378,7 @@ fn write_settings_with_interval(
     path: &Path,
     token: &str,
     chat_id: &str,
-    interval_sec: impl Into<Option<u32>>,
+    interval_sec: Option<u32>,
 ) -> Result<(), String> {
     let mut root = if path.exists() {
         let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
@@ -400,7 +400,7 @@ fn write_settings_with_interval(
         "ChatId".to_string(),
         serde_json::Value::String(chat_id.to_string()),
     );
-    if let Some(sec) = interval_sec.into() {
+    if let Some(sec) = interval_sec {
         root.insert(
             "MinAlertIntervalSec".to_string(),
             serde_json::Value::from(sec),
