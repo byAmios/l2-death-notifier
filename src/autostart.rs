@@ -41,6 +41,17 @@ unsafe extern "system" {
         samDesired: u32,
         phkResult: *mut HKEY,
     ) -> LSTATUS;
+    fn RegCreateKeyExW(
+        hKey: HKEY,
+        lpSubKey: *const u16,
+        reserved: u32,
+        lpClass: *mut u16,
+        options: u32,
+        samDesired: u32,
+        security_attributes: *const c_void,
+        phkResult: *mut HKEY,
+        disposition: *mut u32,
+    ) -> LSTATUS;
     fn RegQueryValueExW(
         hKey: HKEY,
         lpValueName: *const u16,
@@ -164,13 +175,21 @@ fn write_value(name: &str, value: &str) -> Result<(), LSTATUS> {
     let subkey = wide(RUN_SUBKEY);
     let value_name = wide(name);
     let mut key: HKEY = null_mut();
+    // Run — стандартный ключ Windows, но в новых/очищенных профилях его
+    // может ещё не быть. Создаём только этот подраздел и открываем его
+    // с минимально необходимым правом записи значения.
+    let mut disposition = 0u32;
     let status = unsafe {
-        RegOpenKeyExW(
+        RegCreateKeyExW(
             HKEY_CURRENT_USER,
             subkey.as_ptr(),
             0,
+            null_mut(),
+            0,
             KEY_SET_VALUE,
+            null_mut(),
             &mut key,
+            &mut disposition,
         )
     };
     if status != ERROR_SUCCESS {
