@@ -319,9 +319,11 @@ fn check_response(resp: reqwest::blocking::Response, token: &str) -> Result<(), 
             return Ok(());
         }
         if value.get("error_code").and_then(Value::as_u64) == Some(429) {
-            if let Some(retry_after) = parse_retry_after(&body) {
-                return Err(TgError::RateLimited(retry_after));
-            }
+            // Отсутствующий/битый retry_after не превращает rate limit
+            // в обычный отказ фото: fallback вторым сообщением был бы спамом.
+            let retry_after =
+                parse_retry_after(&body).unwrap_or(DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC);
+            return Err(TgError::RateLimited(retry_after));
         }
         let desc = value
             .get("description")
@@ -339,13 +341,23 @@ fn check_response(resp: reqwest::blocking::Response, token: &str) -> Result<(), 
 /// Обычный 4xx — явный отказ API: для фото допустим текстовый fallback.
 /// Успешный HTTP без JSON и 5xx имеют неоднозначный/временный результат,
 /// поэтому должны идти через retry, а не через немедленный второй запрос.
+const DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC: u64 = 5;
+
 fn classify_response_failure(
     status: reqwest::StatusCode,
     description: &str,
     token: &str,
 ) -> TgError {
     let description = sanitize(description, token);
-    if status.is_success() || status.is_server_error() {
+    if status.as_u16() == 429 {
+        return TgError::RateLimited(DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC);
+    }
+    // 408/425 могут означать, что запрос был обработан, но ответ потерян
+    // или слишком поздно сформирован. Не запускаем фото→текст fallback.
+    if status.is_success()
+        || status.is_server_error()
+        || matches!(status.as_u16(), 408 | 425)
+    {
         TgError::Network(format!(
             "Telegram временно недоступен или результат доставки неизвестен (HTTP {}): {description}",
             status.as_u16()
@@ -575,6 +587,34 @@ mod tests {
                 "token",
             ),
             TgError::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn rate_limit_without_retry_after_is_still_retryable() {
+        assert!(matches!(
+            classify_response_failure(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                "rate limited",
+                "token",
+            ),
+            TgError::RateLimited(DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC)
+        ));
+        assert!(matches!(
+            classify_response_failure(
+                reqwest::StatusCode::REQUEST_TIMEOUT,
+                "request timeout",
+                "token",
+            ),
+            TgError::Network(_)
+        ));
+        assert!(matches!(
+            classify_response_failure(
+                reqwest::StatusCode::from_u16(425).unwrap(),
+                "too early",
+                "token",
+            ),
+            TgError::Network(_)
         ));
     }
 
