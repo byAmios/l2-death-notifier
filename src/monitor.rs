@@ -481,6 +481,53 @@ fn hud_check_points(hp: &BarRect, mp: &BarRect, client_w: i32, client_h: i32) ->
     points
 }
 
+/// Контрольные точки прямоугольника дисконнекта в координатах клиента:
+/// центр и четыре угла с внутренним отступом 2 px. Проверка только центра
+/// недостаточна: кусок постороннего окна у края кропа может попасть в кадр
+/// и создать ложный диалог переподключения.
+fn disconnect_rect_visibility_points(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Vec<(i32, i32)> {
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let right = x.saturating_add(width.saturating_sub(1));
+    let bottom = y.saturating_add(height.saturating_sub(1));
+    let inset_x = 2.min(width.saturating_sub(1) / 2);
+    let inset_y = 2.min(height.saturating_sub(1) / 2);
+    let left_inner = x.saturating_add(inset_x);
+    let right_inner = right.saturating_sub(inset_x);
+    let top_inner = y.saturating_add(inset_y);
+    let bottom_inner = bottom.saturating_sub(inset_y);
+    vec![
+        (
+            x.saturating_add(width / 2),
+            y.saturating_add(height / 2),
+        ),
+        (left_inner, top_inner),
+        (right_inner, top_inner),
+        (left_inner, bottom_inner),
+        (right_inner, bottom_inner),
+    ]
+}
+
+/// Не отдаём детектору дисконнекта кроп, частично перекрытый чужим окном.
+/// Пять точек должны принадлежать тому же корневому HWND Lineage II.
+fn disconnect_rect_is_on_top(w: &L2Window, rect: (i32, i32, i32, i32)) -> bool {
+    let points = disconnect_rect_visibility_points(rect.0, rect.1, rect.2, rect.3);
+    !points.is_empty()
+        && points.into_iter().all(|(x, y)| {
+            win::is_l2_on_top_at(
+                w.hwnd,
+                w.origin_x.saturating_add(x),
+                w.origin_y.saturating_add(y),
+            )
+        })
+}
+
 /// Центральный кроп клиентской области для детектора дисконнекта: 60% ширины
 /// и 55% высоты по центру (x: 20%..80%, y: 20%..75%). Окно «Переподключение»
 /// появляется в центре клиента, поэтому детектор НЕ зависит от ручной области
@@ -2892,15 +2939,10 @@ impl MonitorEngine {
                     // пропускаем, состояние окна не трогаем.
                     Err(_) => continue,
                 };
-                // Диалог рисуется самой игрой в центре клиента: если это окно
-                // не верхнее в этой точке (игра свёрнута или перекрыта),
-                // захват пропускаем — чужие пиксели детектору не отдаём.
-                let on_top_center = win::is_l2_on_top_at(
-                    w.hwnd,
-                    w.origin_x + cox + ccw / 2,
-                    w.origin_y + coy + cch / 2,
-                );
-                let img = if on_top_center {
+                // Проверяем центр и углы центрального кропа: если чужое
+                // окно перекрывает хотя бы контрольную точку, не передаём
+                // смешанный кадр пиксельному детектору дисконнекта.
+                let img = if disconnect_rect_is_on_top(w, (cox, coy, ccw, cch)) {
                     win::capture_screen_region(w.origin_x + cox, w.origin_y + coy, ccw, cch)
                 } else {
                     None
@@ -3586,6 +3628,29 @@ mod tests {
             hud_check_points(&hp, &mp, 100, 80),
             vec![(30, 22), (32, 42), (12, 22), (48, 22), (14, 42), (50, 42)]
         );
+    }
+
+    #[test]
+    fn disconnect_visibility_points_stay_inside_the_capture_rect() {
+        for (x, y, width, height) in [(0, 0, 200, 120), (384, 216, 1152, 594), (10, 20, 1, 1)] {
+            let points = disconnect_rect_visibility_points(x, y, width, height);
+            assert_eq!(points.len(), 5);
+            assert!(points.iter().all(|(px, py)| {
+                *px >= x
+                    && *px < x + width
+                    && *py >= y
+                    && *py < y + height
+            }));
+        }
+        assert!(disconnect_rect_visibility_points(0, 0, 0, 120).is_empty());
+        assert!(disconnect_rect_visibility_points(0, 0, 200, -1).is_empty());
+    }
+
+    #[test]
+    fn disconnect_visibility_inset_does_not_collapse_small_valid_rectangles() {
+        let points = disconnect_rect_visibility_points(10, 20, 2, 2);
+        assert_eq!(points.len(), 5);
+        assert!(points.iter().all(|(x, y)| (10..12).contains(x) && (20..22).contains(y)));
     }
 
     #[test]
