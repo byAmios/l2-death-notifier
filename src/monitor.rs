@@ -1535,6 +1535,9 @@ fn fire_disconnect(
         st.disconnect_retry_pending = false;
         st.disconnect_next_retry = None;
     } else {
+        // Снимаем взвод до планового повтора, иначе при всё ещё видимом
+        // окне переподключения очередь будет опрашиваться на каждом скане.
+        st.disconnect_armed = false;
         st.disconnect_retry_pending = true;
         st.disconnect_next_retry = Some(now + Duration::from_secs(5));
         st.disconnect_last_error = Some(
@@ -3291,6 +3294,80 @@ impl MonitorEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queued_telegram_request() -> TelegramRequest {
+        TelegramRequest {
+            id: 1,
+            kind: TgKind::TestTelegram,
+            token: "token".into(),
+            chat_id: "chat".into(),
+            text: "test".into(),
+            notify_monitor: false,
+            client_key: None,
+            photo: None,
+        }
+    }
+
+    #[test]
+    fn full_telegram_queue_schedules_live_alert_retry_without_latching_death() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        tx.try_send(queued_telegram_request()).unwrap();
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.armed = true;
+
+        let sent = fire_alert(
+            &tx,
+            &mut st,
+            TgKind::LiveAlert,
+            100,
+            "token".into(),
+            "chat".into(),
+            "death".into(),
+            None,
+            now,
+        );
+
+        assert!(!sent);
+        assert!(!st.armed);
+        assert!(st.retry_pending);
+        assert_eq!(st.next_retry, Some(now + Duration::from_secs(5)));
+        assert!(!st.death_latched);
+        assert_eq!(
+            st.last_error.as_deref(),
+            Some("Очередь Telegram заполнена. Повторите попытку позже.")
+        );
+    }
+
+    #[test]
+    fn full_telegram_queue_disarms_disconnect_until_scheduled_retry() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        tx.try_send(queued_telegram_request()).unwrap();
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.disconnect_armed = true;
+
+        let sent = fire_disconnect(
+            &tx,
+            &mut st,
+            TgKind::Disconnect,
+            100,
+            "token".into(),
+            "chat".into(),
+            "disconnect".into(),
+            None,
+            now,
+        );
+
+        assert!(!sent);
+        assert!(!st.disconnect_armed);
+        assert!(st.disconnect_retry_pending);
+        assert_eq!(st.disconnect_next_retry, Some(now + Duration::from_secs(5)));
+        assert_eq!(
+            st.disconnect_last_error.as_deref(),
+            Some("Очередь Telegram заполнена. Повторите попытку позже.")
+        );
+    }
 
     #[test]
     fn client_statuses_snapshot_lists_all_windows() {
