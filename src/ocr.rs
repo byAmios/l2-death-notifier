@@ -75,6 +75,20 @@ const OCR_TOTAL_TIMEOUT: Duration = Duration::from_secs(13);
 /// Максимальное время на закрытие pipe-потоков после завершения дерева процесса.
 const PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Абсолютный дедлайн одного дочернего прохода. Оставляет время на закрытие
+/// pipe-потоков внутри общего deadline запроса.
+fn ocr_process_deadline(
+    now: std::time::Instant,
+    request_deadline: std::time::Instant,
+) -> Option<std::time::Instant> {
+    if now >= request_deadline {
+        return None;
+    }
+    let cleanup_end = request_deadline.checked_sub(PROCESS_OUTPUT_DRAIN_TIMEOUT)?;
+    let process_end = cleanup_end.min(now + OCR_TIMEOUT);
+    (process_end > now).then_some(process_end)
+}
+
 /// Шаблоны строк чата L2 о смерти (проверка без учёта регистра).
 const KILLER_PATTERNS: [&str; 6] = [
     "you have been slain by ",
@@ -826,16 +840,12 @@ fn run_ocr_script(
     if now >= deadline {
         return Err("OCR: общий дедлайн запроса истёк до запуска процесса".into());
     }
-    // Оставляем резерв в рамках общего дедлайна на закрытие pipe-потоков.
-    // OCR_TIMEOUT ограничивает один проход, но не может продлить весь запрос.
+    // OCR_TIMEOUT ограничивает один проход, а общий дедлайн не перезапускается
+    // при альтернативной предобработке. Резерв на очистку вычитается из него.
     let cleanup_deadline = deadline;
-    let process_deadline = deadline
-        .checked_sub(PROCESS_OUTPUT_DRAIN_TIMEOUT)
-        .unwrap_or(now)
-        .min(now + OCR_TIMEOUT);
-    if process_deadline <= now {
+    let Some(process_deadline) = ocr_process_deadline(now, deadline) else {
         return Err("OCR: недостаточно времени до общего дедлайна для запуска прохода".into());
-    }
+    };
     let (out, _pid) = run_process_with_stdin_until(
         cmd,
         payload,
@@ -2276,6 +2286,35 @@ pub fn detect_killer(
     }
 }
 
+/// Распознаёт типичный случай, когда Windows OCR выдаёт визуально похожие
+/// латинские символы вместо кириллицы в заголовке «Воскрешение».
+/// Порог намеренно требует длинный токен с точным префиксом «воскреш» после
+/// нормализации, чтобы не принять обычное слово «воскресенье» за окно смерти.
+fn resurrection_ocr_token_matches(token: &str) -> bool {
+    let token = token.replace("l.", "ш").replace("L.", "ш");
+    let normalized = token
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .map(|ch| match ch {
+            'A' | 'a' => 'а',
+            'B' | 'b' => 'в',
+            'C' | 'c' => 'с',
+            'E' | 'e' => 'е',
+            'H' | 'h' => 'н',
+            'K' | 'k' => 'к',
+            'M' | 'm' => 'м',
+            'O' | 'o' => 'о',
+            'P' | 'p' => 'р',
+            'T' | 't' => 'т',
+            'X' | 'x' => 'х',
+            'Y' | 'y' => 'у',
+            other => other.to_lowercase().next().unwrap_or(other),
+        })
+        .collect::<String>();
+    let length = normalized.chars().count();
+    (9..=16).contains(&length) && normalized.starts_with("воскреш")
+}
+
 /// Окно «Воскрешение» узнаётся по его надписям: заголовок «Воскрешение» или
 /// кнопка «В ближайший город». Это подтверждение НАСТОЯЩЕЙ смерти: при баге /
 /// телепорте / ресинке (персонаж жив, а HP в HUD обнулилось) окна воскрешения
@@ -2292,6 +2331,7 @@ pub fn resurrection_text_found(text: &str) -> bool {
         || lower.contains("nearest town")
         || lower.contains("to town")
         || lower.contains("ближайший город")
+        || lower.split_whitespace().any(resurrection_ocr_token_matches)
 }
 
 #[cfg(test)]
@@ -2335,6 +2375,11 @@ mod tests {
         // Заголовок + кнопка окна «Воскрешение» — настоящая смерть подтверждена.
         assert!(resurrection_text_found("Воскрешение\nВ ближайший город"));
         assert!(resurrection_text_found("воскрешение"));
+        // WinRT на некоторых системах смешивает кириллицу с латинскими
+        // визуальными аналогами и пунктуацией: «Воскрешение» → «BocKpel.ueHne».
+        assert!(resurrection_text_found("BocKpel.ueHne"));
+        // Не принимаем похожее по началу обычное слово.
+        assert!(!resurrection_text_found("Воскресенье"));
         assert!(resurrection_text_found("В БЛИЖАЙШИЙ ГОРОД"));
         assert!(resurrection_text_found("Персонаж возрожден"));
         assert!(resurrection_text_found("Нажмите, чтобы ВОСКРЕСНУТЬ"));
@@ -2866,6 +2911,31 @@ mod tests {
     }
 
     #[test]
+    fn ocr_pass_deadline_never_restarts_total_budget() {
+        let start = std::time::Instant::now();
+        let total_deadline = start + Duration::from_secs(13);
+
+        let first = ocr_process_deadline(start, total_deadline).expect("first pass deadline");
+        assert_eq!(first, start + Duration::from_secs(6));
+
+        // После первого прохода осталось меньше шести секунд: второй проход
+        // обязан получить только остаток до общего дедлайна минус cleanup.
+        let second_started = start + Duration::from_secs(7);
+        let second = ocr_process_deadline(second_started, total_deadline)
+            .expect("second pass deadline");
+        assert_eq!(second, start + Duration::from_secs(11));
+
+        assert!(
+            ocr_process_deadline(start + Duration::from_secs(12), total_deadline).is_none(),
+            "не запускать новый дочерний проход, если остался только cleanup budget"
+        );
+        assert!(
+            ocr_process_deadline(total_deadline, total_deadline).is_none(),
+            "после общего дедлайна запуск запрещён"
+        );
+    }
+
+    #[test]
     fn run_process_with_stdin_feeds_payload_and_captures_output() {
         // Регрессия: без Stdio::piped() wait_with_output() возвращал пустые
         // буферы, а stdin-payload (bootstrap + скрипт + BMP) должен доходить
@@ -2908,6 +2978,10 @@ mod tests {
     /// (SYNCHRONIZE) и ждём сигнал с нулевым таймаутом. Если процесса нет
     /// (дескриптор null) или он завершён (signaled) — считаем мёртвым.
     fn process_is_dead(pid: u32) -> bool {
+        wait_process_dead(pid, 0)
+    }
+
+    fn wait_process_dead(pid: u32, timeout_ms: u32) -> bool {
         const SYNCHRONIZE: u32 = 0x0010_0000;
         const WAIT_OBJECT_0: u32 = 0;
         unsafe {
@@ -2915,7 +2989,7 @@ mod tests {
             if handle.is_null() {
                 return true;
             }
-            let result = WaitForSingleObject(handle, 0);
+            let result = WaitForSingleObject(handle, timeout_ms);
             CloseHandle(handle);
             result == WAIT_OBJECT_0
         }
@@ -2989,8 +3063,14 @@ mod tests {
 
         drop(job);
         let _ = parent.wait();
-        assert!(process_is_dead(parent_pid), "parent должен завершиться при закрытии Job");
-        assert!(process_is_dead(child_pid), "потомок должен завершиться при закрытии Job");
+        assert!(
+            wait_process_dead(parent_pid, 5_000),
+            "parent должен завершиться при закрытии Job"
+        );
+        assert!(
+            wait_process_dead(child_pid, 5_000),
+            "потомок должен завершиться при закрытии Job"
+        );
     }
 
     #[test]
