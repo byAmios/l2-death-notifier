@@ -1009,6 +1009,16 @@ fn disconnect_unreported(st: &ClientState) -> bool {
     !st.disconnect_awaiting && (st.disconnect_armed || st.disconnect_retry_pending)
 }
 
+/// OCR снимок смерти может быть поставлен в очередь до того, как детектор
+/// подтвердит появившийся позже диалог переподключения. Накапливаем событие
+/// до ответа OCR, чтобы подтверждённая смерть получила правильную объединённую
+/// подпись; отдельный взвод дисконнекта при этом не снимается.
+fn record_disconnect_while_resurrection_pending(st: &mut ClientState, disconnect_seen: bool) {
+    if st.resurrection_in_flight && disconnect_seen {
+        st.resurrection_disc_seen = true;
+    }
+}
+
 fn fire_death_alert(
     tg_tx: &mpsc::SyncSender<TelegramRequest>,
     ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
@@ -3094,6 +3104,10 @@ impl MonitorEngine {
             // Смена PID окна (персонаж/окно сменились) снимает защёлку смерти.
             st.note_pid(w.pid);
             st.track_hp(hp);
+            record_disconnect_while_resurrection_pending(
+                st,
+                disc_seen.contains(&w.hwnd),
+            );
             // Если смерть уже отправлена, но постановка дополнительного OCR
             // не удалась (очередь/захват/таймаут), пробуем отдельно от защёлки
             // смерти: это не создаёт повторную тревогу о смерти в Telegram.
@@ -3879,6 +3893,31 @@ mod tests {
             disconnect_unreported(&st),
             "a failed, not-yet-due disconnect retry may be subsumed by LiveAlert"
         );
+    }
+
+    #[test]
+    fn disconnect_seen_after_resurrection_ocr_was_queued_is_preserved() {
+        let mut st = ClientState::new();
+        st.resurrection_in_flight = true;
+        st.resurrection_disc_seen = false;
+
+        record_disconnect_while_resurrection_pending(&mut st, true);
+        assert!(st.resurrection_disc_seen);
+        assert!(st.resurrection_in_flight);
+        assert!(st.disconnect_armed, "standalone trigger remains armed until LiveAlert");
+
+        // Отсутствие диалога в последующих сканах не стирает факт события,
+        // уже замеченного во время ожидания OCR.
+        record_disconnect_while_resurrection_pending(&mut st, false);
+        assert!(st.resurrection_disc_seen);
+    }
+
+    #[test]
+    fn disconnect_seen_without_resurrection_request_is_not_latched_for_death() {
+        let mut st = ClientState::new();
+        record_disconnect_while_resurrection_pending(&mut st, true);
+        assert!(!st.resurrection_disc_seen);
+        assert!(!st.disconnect_merge_pending);
     }
 
     #[test]
