@@ -6,6 +6,7 @@ on:
       - main
       - fix/ocr-deadline-jobobject
       - fix/reliability-retry-ocr-telegram
+      - fix/config-hp-region-overflow
   pull_request:
     branches:
       - main
