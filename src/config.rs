@@ -623,7 +623,7 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
     let min_alert_interval_sec = value
         .get("MinAlertIntervalSec")
         .and_then(|v| v.as_u64())
-        .map(|v| v as u32)
+        .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(300);
     // Язык OCR: отсутствует/пустой/не-строка — по умолчанию «Авто».
     let ocr_language = value
