@@ -76,13 +76,16 @@ const TEST_SENTINEL: usize = 0;
 const TEST_COOLDOWN: Duration = Duration::from_secs(60);
 const TEST_RETRY_TTL: Duration = Duration::from_secs(120);
 
-/// Если Telegram вернул `Retry-After`, повторяем запрос не раньше указанного
-/// срока. Для обычных сетевых ошибок остаётся короткий экспоненциальный backoff.
+/// Если Telegram вернул `Retry-After`, сохраняем указанную задержку. Верхний
+/// предел в 365 дней нужен только для защиты от повреждённого/аномального
+/// ответа API, который иначе мог бы переполнить `Instant` при планировании.
+const MAX_RETRY_AFTER_SEC: u64 = 365 * 24 * 60 * 60;
+
 fn retry_delay(retry_after: Option<u64>, attempts: u32) -> Duration {
     match retry_after {
-        // Retry-After задаётся Telegram в секундах. Не сокращаем его:
-        // повтор раньше указанного времени снова получит 429.
-        Some(seconds) => Duration::from_secs(seconds.max(1)),
+        // Обычные значения Retry-After соблюдаются точно; ограничиваем только
+        // аномальные значения, которые нельзя безопасно представить как deadline.
+        Some(seconds) => Duration::from_secs(seconds.clamp(1, MAX_RETRY_AFTER_SEC)),
         None => Duration::from_secs(u64::from(attempts).saturating_mul(3).min(15)),
     }
 }
@@ -3375,6 +3378,10 @@ mod tests {
         // Даже большой Retry-After соблюдается без прежнего усечения до пяти минут.
         assert_eq!(retry_delay(Some(3600), 1), Duration::from_secs(3600));
         assert_eq!(retry_delay(Some(300), 1), Duration::from_secs(300));
+        assert_eq!(
+            retry_delay(Some(u64::MAX), 1),
+            Duration::from_secs(MAX_RETRY_AFTER_SEC)
+        );
     }
 
     #[test]
