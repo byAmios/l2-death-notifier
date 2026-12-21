@@ -76,9 +76,8 @@ const TEST_SENTINEL: usize = 0;
 const TEST_COOLDOWN: Duration = Duration::from_secs(60);
 const TEST_RETRY_TTL: Duration = Duration::from_secs(120);
 
-/// Максимальная задержка перед повторной отправкой в Telegram: даже если API
-/// вернул огромный `Retry-After` (например, 3600 секунд), дольше этого не
-/// ждём — иначе очередь уведомлений замерзла бы на час.
+/// Если Telegram вернул `Retry-After`, повторяем запрос не раньше указанного
+/// срока. Для обычных сетевых ошибок остаётся короткий экспоненциальный backoff.
 fn retry_delay(retry_after: Option<u64>, attempts: u32) -> Duration {
     match retry_after {
         // Retry-After задаётся Telegram в секундах. Не сокращаем его:
@@ -3347,7 +3346,7 @@ mod tests {
         assert_eq!(retry_delay(Some(0), 1), Duration::from_secs(1));
         assert_eq!(retry_delay(None, 2), Duration::from_secs(6));
         assert_eq!(retry_delay(None, 10), Duration::from_secs(15));
-        // Огромный Retry-After ограничен пятью минутами — час не ждём.
+        // Даже большой Retry-After соблюдается без прежнего усечения до пяти минут.
         assert_eq!(retry_delay(Some(3600), 1), Duration::from_secs(3600));
         assert_eq!(retry_delay(Some(300), 1), Duration::from_secs(300));
     }
@@ -3611,7 +3610,10 @@ mod tests {
         assert!(st.killer_ocr_pending.is_none(), "отложенный запрос очищен");
         assert!(!st.killer_ocr_started, "флаг запуска OCR снят");
         assert!(st.killer_ocr_started_at.is_none(), "время старта очищено");
-        assert_eq!(st.killer_ocr_retry_at, Some(started + KILLER_OCR_TIMEOUT + Duration::from_secs(1) + KILLER_OCR_RETRY_INTERVAL));
+        assert_eq!(
+            st.killer_ocr_retry_at,
+            Some(started + KILLER_OCR_TIMEOUT + Duration::from_secs(1) + KILLER_OCR_RETRY_INTERVAL)
+        );
 
         // Свежий запрос (меньше таймаута) не трогается; ровно KILLER_OCR_TIMEOUT —
         // это ещё не «больше таймаута».
