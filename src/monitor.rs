@@ -1599,9 +1599,20 @@ fn resurrection_ocr_worker(
 
 /// Захватывает центральную область окна для последующего распознавания в OCR-воркере.
 fn capture_resurrection_frame(w: &L2Window) -> Result<(Vec<u8>, usize, usize), String> {
-    let (cx, cy, cw, ch) = resolve_disconnect_rect(w.client_w, w.client_h)?;
-    let img = win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch)
-        .ok_or_else(|| "захват центральной области клиента не удался".to_string())?;
+    let rect = resolve_disconnect_rect(w.client_w, w.client_h)?;
+    if !disconnect_rect_is_on_top(w, rect) {
+        return Err(
+            "центральная область окна L2 перекрыта другим приложением — проверка воскрешения отложена"
+                .to_string(),
+        );
+    }
+    let img = win::capture_screen_region(
+        w.origin_x + rect.0,
+        w.origin_y + rect.1,
+        rect.2,
+        rect.3,
+    )
+    .ok_or_else(|| "захват центральной области клиента не удался".to_string())?;
     Ok((img.bgra, img.width, img.height))
 }
 
