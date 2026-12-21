@@ -79,11 +79,11 @@ const TEST_RETRY_TTL: Duration = Duration::from_secs(120);
 /// Максимальная задержка перед повторной отправкой в Telegram: даже если API
 /// вернул огромный `Retry-After` (например, 3600 секунд), дольше этого не
 /// ждём — иначе очередь уведомлений замерзла бы на час.
-const MAX_RETRY_AFTER_SEC: u64 = 300;
-
 fn retry_delay(retry_after: Option<u64>, attempts: u32) -> Duration {
     match retry_after {
-        Some(seconds) => Duration::from_secs(seconds.clamp(1, MAX_RETRY_AFTER_SEC)),
+        // Retry-After задаётся Telegram в секундах. Не сокращаем его:
+        // повтор раньше указанного времени снова получит 429.
+        Some(seconds) => Duration::from_secs(seconds.max(1)),
         None => Duration::from_secs(u64::from((3 * attempts).min(15))),
     }
 }
@@ -124,6 +124,11 @@ const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
 /// (до 8 ожидающих запросов, 4 параллельных слота) плюс общий OCR-дедлайн.
 const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(45);
 static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+static RESURRECTION_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_resurrection_ocr_request_id() -> u64 {
+    RESURRECTION_OCR_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 fn alert_requires_resurrection(hp: f32) -> bool {
     hp < 1.0
@@ -663,7 +668,8 @@ struct ClientState {
     /// Когда поставлен запрос проверки окна «Воскрешение» (для таймаута
     /// зависшего воркера). `None` — идущего запроса нет.
     resurrection_started_at: Option<Instant>,
-    resurrection_stale_responses: u32,
+    /// Идентификатор именно текущего запроса — ответы других поколений игнорируются.
+    resurrection_request_id: Option<u64>,
     resurrection_disc_seen: bool,
     last_hp_percent: Option<f32>,
     killer_ocr_started: bool,
@@ -711,7 +717,7 @@ impl ClientState {
             resurrection_fail_open: false,
             resurrection_in_flight: false,
             resurrection_started_at: None,
-            resurrection_stale_responses: 0,
+            resurrection_request_id: None,
             resurrection_disc_seen: false,
             last_hp_percent: None,
             killer_ocr_started: false,
@@ -800,11 +806,9 @@ impl ClientState {
     }
 
     fn reset_resurrection_in_flight(&mut self) {
-        if self.resurrection_in_flight {
-            self.resurrection_stale_responses = self.resurrection_stale_responses.saturating_add(1);
-        }
         self.resurrection_in_flight = false;
         self.resurrection_started_at = None;
+        self.resurrection_request_id = None;
     }
 
     /// Сбрасывает зависший OCR-запрос убийцы: если WinRT не ответил за
@@ -1029,6 +1033,18 @@ fn death_state_due(st: &ClientState) -> bool {
         && (st.armed || st.retry_pending)
 }
 
+/// Ошибка доставки не снимает защёлку, но разрешает запланированный повтор.
+fn death_latch_allows_attempt(death_latched: bool, retry_due: bool) -> bool {
+    !death_latched || retry_due
+}
+
+fn resurrection_response_matches(
+    st: &ClientState,
+    request_id: u64,
+) -> bool {
+    st.resurrection_in_flight && st.resurrection_request_id == Some(request_id)
+}
+
 fn death_due_now(states: &HashMap<usize, ClientState>, hwnd: usize) -> bool {
     states
         .get(&hwnd)
@@ -1076,6 +1092,7 @@ fn apply_resurrection_result(
 enum OcrRequest {
     Resurrection {
         hwnd: usize,
+        request_id: u64,
         bgra: Vec<u8>,
         w: usize,
         h: usize,
@@ -1102,6 +1119,7 @@ enum OcrRequest {
 enum OcrResponse {
     Resurrection {
         hwnd: usize,
+        request_id: u64,
         confirmed: bool,
         error: Option<String>,
     },
@@ -1121,14 +1139,17 @@ enum OcrResponse {
 /// когда поток запроса завис или не запустился — сам запрос к тому моменту
 /// уже перемещён в поток.
 enum OcrReqMeta {
-    Resurrection { hwnd: usize },
+    Resurrection { hwnd: usize, request_id: u64 },
     Killer { hwnd: usize, request_id: u64 },
     Test,
 }
 
 fn ocr_request_meta(req: &OcrRequest) -> OcrReqMeta {
     match req {
-        OcrRequest::Resurrection { hwnd, .. } => OcrReqMeta::Resurrection { hwnd: *hwnd },
+        OcrRequest::Resurrection { hwnd, request_id, .. } => OcrReqMeta::Resurrection {
+            hwnd: *hwnd,
+            request_id: *request_id,
+        },
         OcrRequest::Killer {
             hwnd, request_id, ..
         } => OcrReqMeta::Killer {
@@ -1144,8 +1165,9 @@ fn ocr_request_meta(req: &OcrRequest) -> OcrReqMeta {
 /// диагностика «Тест OCR»).
 fn ocr_error_response(meta: &OcrReqMeta, text: &str, millis: u128) -> OcrResponse {
     match meta {
-        OcrReqMeta::Resurrection { hwnd } => OcrResponse::Resurrection {
+        OcrReqMeta::Resurrection { hwnd, request_id } => OcrResponse::Resurrection {
             hwnd: *hwnd,
+            request_id: *request_id,
             confirmed: false,
             error: Some(text.to_string()),
         },
@@ -1170,6 +1192,7 @@ fn process_ocr_request(request: OcrRequest) -> OcrResponse {
     match request {
         OcrRequest::Resurrection {
             hwnd,
+            request_id,
             bgra,
             w,
             h,
@@ -1177,11 +1200,13 @@ fn process_ocr_request(request: OcrRequest) -> OcrResponse {
         } => match crate::ocr::recognize_text(&bgra, w, h, &lang) {
             Ok(out) => OcrResponse::Resurrection {
                 hwnd,
+                request_id,
                 confirmed: crate::ocr::resurrection_text_found(&out.text),
                 error: None,
             },
             Err(error) => OcrResponse::Resurrection {
                 hwnd,
+                request_id,
                 confirmed: false,
                 error: Some(error),
             },
@@ -1643,16 +1668,17 @@ pub fn spawn_monitor(
 impl MonitorEngine {
     fn poll_ocr_responses(&mut self, now: Instant) {
         while let Ok(response) = self.ocr_response_rx.try_recv() {
-            let (hwnd, confirmed, error) = match response {
+            let (hwnd, request_id, confirmed, error) = match response {
                 OcrResponse::Test { result, millis } => {
                     self.finish_test_ocr(result, millis);
                     continue;
                 }
                 OcrResponse::Resurrection {
                     hwnd,
+                    request_id,
                     confirmed,
                     error,
-                } => (hwnd, confirmed, error),
+                } => (hwnd, request_id, confirmed, error),
                 OcrResponse::Killer {
                     hwnd,
                     request_id,
@@ -1666,15 +1692,12 @@ impl MonitorEngine {
             let Some(st) = self.states.get_mut(&hwnd) else {
                 continue;
             };
-            if st.resurrection_stale_responses > 0 {
-                st.resurrection_stale_responses -= 1;
-                continue;
-            }
-            if !st.resurrection_in_flight {
+            if !resurrection_response_matches(st, request_id) {
                 continue;
             }
             st.resurrection_in_flight = false;
             st.resurrection_started_at = None;
+            st.resurrection_request_id = None;
 
             let Some(hp) = st.last_hp_percent else {
                 continue;
@@ -2889,9 +2912,9 @@ impl MonitorEngine {
             if st.low_streak >= CONFIRM_SCANS
                 && !st.awaiting_ack
                 && (st.armed || retry_due)
-                // Защёлка смерти: пока персонаж не восстановился, повторные
-                // уведомления о смерти не отправляются даже при HP 0%.
-                && !st.death_latched
+                // Защёлка блокирует дубли после принятой доставки, но не
+                // отменяет повтор, назначенный после ошибки Telegram.
+                && death_latch_allows_attempt(st.death_latched, retry_due)
             {
                 let token = cfg.token.trim().to_string();
                 let chat_id = cfg.chat_id.trim().to_string();
@@ -2922,8 +2945,10 @@ impl MonitorEngine {
                             st.resurrection_disc_seen = disc_seen.contains(&w.hwnd);
                             match capture_resurrection_frame(w) {
                                 Ok((bgra, width, height)) => {
+                                    let request_id = next_resurrection_ocr_request_id();
                                     let request = OcrRequest::Resurrection {
                                         hwnd: w.hwnd,
+                                        request_id,
                                         bgra,
                                         w: width,
                                         h: height,
@@ -2948,6 +2973,7 @@ impl MonitorEngine {
                                     } else {
                                         st.resurrection_in_flight = true;
                                         st.resurrection_started_at = Some(now);
+                                        st.resurrection_request_id = Some(request_id);
                                     }
                                 }
                                 Err(e) => {
@@ -3277,8 +3303,7 @@ mod tests {
         assert_eq!(retry_delay(None, 2), Duration::from_secs(6));
         assert_eq!(retry_delay(None, 10), Duration::from_secs(15));
         // Огромный Retry-After ограничен пятью минутами — час не ждём.
-        assert_eq!(retry_delay(Some(3600), 1), Duration::from_secs(300));
-        // Ровно на границе — без усечения.
+        assert_eq!(retry_delay(Some(3600), 1), Duration::from_secs(3600));
         assert_eq!(retry_delay(Some(300), 1), Duration::from_secs(300));
     }
 
@@ -3574,10 +3599,11 @@ mod tests {
             // Resurrection-запросы «висят» (спят дольше таймаута),
             // остальные обрабатываются сразу.
             ocr_worker_loop(req_rx, resp_tx, Duration::from_millis(100), |request| match request {
-                OcrRequest::Resurrection { hwnd, .. } => {
+                OcrRequest::Resurrection { hwnd, request_id, .. } => {
                     std::thread::sleep(Duration::from_millis(500));
                     OcrResponse::Resurrection {
                         hwnd,
+                        request_id,
                         confirmed: true,
                         error: None,
                     }
@@ -3590,6 +3616,7 @@ mod tests {
         req_tx
             .send(OcrRequest::Resurrection {
                 hwnd: 7,
+                request_id: 700,
                 bgra: vec![0u8; 16],
                 w: 2,
                 h: 2,
@@ -3602,10 +3629,12 @@ mod tests {
         {
             OcrResponse::Resurrection {
                 hwnd,
+                request_id,
                 confirmed,
                 error,
             } => {
                 assert_eq!(hwnd, 7);
+                assert_eq!(request_id, 700);
                 assert!(!confirmed, "зависший запрос не подтверждён");
                 let err = error.expect("ошибка должна быть");
                 assert!(err.contains("завис"), "сообщение таймаута: {err}");
@@ -3682,7 +3711,7 @@ mod tests {
             bgra: vec![0; 16], w: 2, h: 2, lang: "queued-test".into(),
         }).unwrap();
         req_tx.send(OcrRequest::Resurrection {
-            hwnd: 77, bgra: vec![0; 16], w: 2, h: 2, lang: "auto".into(),
+            hwnd: 77, request_id: 770, bgra: vec![0; 16], w: 2, h: 2, lang: "auto".into(),
         }).unwrap();
         assert_eq!(
             started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -3704,7 +3733,7 @@ mod tests {
                 hwnd: 1, request_id: 1, bgra: vec![], w: 0, h: 0, lang: "auto".into(),
             },
             OcrRequest::Resurrection {
-                hwnd: 2, bgra: vec![], w: 0, h: 0, lang: "auto".into(),
+                hwnd: 2, request_id: 22, bgra: vec![], w: 0, h: 0, lang: "auto".into(),
             },
         ];
         requests.sort_by_key(ocr_request_priority);
@@ -3717,6 +3746,7 @@ mod tests {
     fn ocr_error_response_builds_variants_for_all_kinds() {
         let res = OcrRequest::Resurrection {
             hwnd: 1,
+            request_id: 11,
             bgra: vec![],
             w: 0,
             h: 0,
@@ -3726,10 +3756,12 @@ mod tests {
         match ocr_error_response(&meta, "boom", 5) {
             OcrResponse::Resurrection {
                 hwnd,
+                request_id,
                 confirmed,
                 error,
             } => {
                 assert_eq!(hwnd, 1);
+                assert_eq!(request_id, 11);
                 assert!(!confirmed);
                 assert_eq!(error.as_deref(), Some("boom"));
             }
@@ -3794,14 +3826,38 @@ mod tests {
 
         // Сброс (восстановление HP / смена PID / закрытие окна) снимает
         // зависание и считает поздний ответ устаревшим.
+        st.resurrection_request_id = Some(41);
         st.reset_resurrection_in_flight();
         assert!(!st.resurrection_check_stuck(started + Duration::from_secs(100)));
-        assert_eq!(st.resurrection_stale_responses, 1);
+        assert!(st.resurrection_request_id.is_none());
+        assert!(!resurrection_response_matches(&st, 41));
 
         // Без времени старта зависание определить нельзя.
         let mut st2 = ClientState::new();
         st2.resurrection_in_flight = true;
         assert!(!st2.resurrection_check_stuck(started + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn retry_after_delivery_failure_can_bypass_death_latch_once_due() {
+        let st = ClientState {
+            death_latched: true,
+            retry_pending: true,
+            ..ClientState::new()
+        };
+        assert!(!death_latch_allows_attempt(st.death_latched, false));
+        assert!(death_latch_allows_attempt(st.death_latched, true));
+    }
+
+    #[test]
+    fn resurrection_response_id_rejects_out_of_order_stale_results() {
+        let mut st = ClientState::new();
+        st.resurrection_in_flight = true;
+        st.resurrection_request_id = Some(2);
+        assert!(!resurrection_response_matches(&st, 1));
+        assert!(resurrection_response_matches(&st, 2));
+        st.reset_resurrection_in_flight();
+        assert!(!resurrection_response_matches(&st, 2));
     }
 
     #[test]
