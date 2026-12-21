@@ -929,8 +929,9 @@ impl ClientState {
             return false;
         }
         let attempts = pending.attempts;
+        let expired = killer_followup_expired(pending, now);
         pending.request_id = None;
-        if ok || attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
+        if ok || expired || attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
             self.killer_followup_pending = None;
         } else {
             pending.next_retry =
@@ -1011,6 +1012,7 @@ fn fire_alert(
         notify_monitor: true,
         client_key: Some(client_key),
         photo,
+        expires_at: None,
     };
     let queue_error = telegram::try_enqueue(tg_tx, req).err();
     let sent = queue_error.is_none();
@@ -2097,6 +2099,7 @@ impl MonitorEngine {
             notify_monitor: true,
             client_key: Some(hwnd),
             photo: None,
+            expires_at: Some(pending.created + KILLER_FOLLOWUP_TTL),
         };
         let enqueue_result = telegram::try_enqueue(&self.tg_tx, request);
 
@@ -3619,6 +3622,7 @@ mod tests {
             notify_monitor: false,
             client_key: None,
             photo: None,
+            expires_at: None,
         }
     }
 
