@@ -4053,6 +4053,24 @@ mod tests {
     }
 
     #[test]
+    fn ocr_dispatcher_starts_and_exits_when_request_channel_closes() {
+        let (request_tx, request_rx) = mpsc::sync_channel(OCR_CHANNEL_CAPACITY);
+        let (response_tx, response_rx) = mpsc::channel();
+
+        let worker = spawn_ocr_worker(request_rx, response_tx)
+            .expect("OCR dispatcher should start on the test runner");
+        drop(request_tx);
+
+        worker
+            .join()
+            .expect("OCR dispatcher should exit without panicking");
+        assert!(
+            matches!(response_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "response channel should close after the worker exits"
+        );
+    }
+
+    #[test]
     fn ocr_worker_loop_times_out_hung_request_and_keeps_serving() {
         let (req_tx, req_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
