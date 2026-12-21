@@ -680,6 +680,27 @@ mod tests {
     }
 
     #[test]
+    fn alert_interval_config_rejects_u32_overflow_without_wrapping() {
+        let path = temp_config("interval-overflow");
+        std::fs::write(
+            &path,
+            r#"{\"BotToken\":\"1:A\",\"ChatId\":\"2\",\"MinAlertIntervalSec\":4294967296}"#,
+        )
+        .unwrap();
+        let cfg = read_config(&path).expect("credentials keep config valid");
+        assert_eq!(cfg.min_alert_interval_sec, 300);
+
+        std::fs::write(
+            &path,
+            r#"{\"BotToken\":\"1:A\",\"ChatId\":\"2\",\"MinAlertIntervalSec\":4294967295}"#,
+        )
+        .unwrap();
+        let cfg = read_config(&path).expect("maximum u32 interval is valid");
+        assert_eq!(cfg.min_alert_interval_sec, u32::MAX);
+        cleanup(&path);
+    }
+
+    #[test]
     fn creates_new_config_file() {
         let path = temp_config("create");
         assert!(!path.exists());
