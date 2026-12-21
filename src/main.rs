@@ -63,7 +63,7 @@ fn main() {
     }));
 
     // Telegram API обслуживается одним worker: неограниченная очередь могла
-    // накапливать скриншоты во время сетевого сбоя. 8 ожиданий + 1 активный запрос.
+    // накапливать скриншоты во время сетевого сбоя. 4 ожидания + 1 активный запрос.
     let (tg_tx, tg_rx) = mpsc::sync_channel::<TelegramRequest>(telegram::TELEGRAM_QUEUE_CAPACITY);
     let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
     let (ack_tx, ack_rx) = mpsc::channel::<TelegramResult>();
