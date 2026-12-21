@@ -219,9 +219,15 @@ pub fn create_named_mutex(name: &str) -> (bool, HANDLE) {
 
 /// Закрывает handle мьютекса. Не обязательно при выходе (ОС освободит сама),
 /// но аккуратно для guard'а.
-pub fn close_handle(handle: HANDLE) {
+///
+/// # Safety
+///
+/// `handle` должен быть валидным kernel-handle (например, из
+/// `create_named_mutex`) либо null — CloseHandle не принимает мусорные
+/// указатели.
+pub unsafe fn close_handle(handle: HANDLE) {
     if !handle.is_null() {
-        unsafe { CloseHandle(handle) };
+        CloseHandle(handle);
     }
 }
 

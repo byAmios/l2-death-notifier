@@ -41,7 +41,8 @@ impl SingleInstanceGuard {
         } else {
             // Копия уже работает: закрываем полученный handle, иначе он бы
             // держал мьютекс даже после выхода работающей копии.
-            win::close_handle(handle);
+            // handle freshly создан create_named_mutex — валидный kernel-handle.
+            unsafe { win::close_handle(handle) };
             SingleInstance::AlreadyRunning
         }
     }
@@ -49,7 +50,8 @@ impl SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        win::close_handle(self.handle);
+        // handle получен из create_named_mutex — валидный kernel-handle.
+        unsafe { win::close_handle(self.handle) };
     }
 }
 
