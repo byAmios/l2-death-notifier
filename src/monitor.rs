@@ -1668,6 +1668,7 @@ fn fire_disconnect(
         notify_monitor: true,
         client_key: Some(client_key),
         photo,
+        expires_at: None,
     };
     let queue_error = telegram::try_enqueue(tg_tx, req).err();
     let sent = queue_error.is_none();
