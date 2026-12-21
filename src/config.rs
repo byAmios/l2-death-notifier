@@ -684,7 +684,7 @@ mod tests {
         let path = temp_config("interval-overflow");
         std::fs::write(
             &path,
-            r#"{\"BotToken\":\"1:A\",\"ChatId\":\"2\",\"MinAlertIntervalSec\":4294967296}"#,
+            r#"{"BotToken":"1:A","ChatId":"2","MinAlertIntervalSec":4294967296}"#,
         )
         .unwrap();
         let cfg = read_config(&path).expect("credentials keep config valid");
@@ -692,7 +692,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            r#"{\"BotToken\":\"1:A\",\"ChatId\":\"2\",\"MinAlertIntervalSec\":4294967295}"#,
+            r#"{"BotToken":"1:A","ChatId":"2","MinAlertIntervalSec":4294967295}"#,
         )
         .unwrap();
         let cfg = read_config(&path).expect("maximum u32 interval is valid");
