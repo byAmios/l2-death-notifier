@@ -14,6 +14,10 @@ use crate::win;
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Maximum number of Telegram requests waiting behind the single worker.
+/// One additional request may be processed by the worker at any moment.
+pub const TELEGRAM_QUEUE_CAPACITY: usize = 4;
+
 /// Уникальный номер запроса для сопоставления ответа Telegram.
 pub fn next_request_id() -> u64 {
     REQUEST_ID.fetch_add(1, Ordering::Relaxed)
@@ -53,6 +57,32 @@ pub struct TelegramRequest {
     pub notify_monitor: bool,
     pub client_key: Option<usize>,
     pub photo: Option<Arc<RawFrame>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TelegramQueueError {
+    Full,
+    Disconnected,
+}
+
+impl TelegramQueueError {
+    pub fn user_message(self) -> &'static str {
+        match self {
+            Self::Full => "Очередь Telegram заполнена. Повторите попытку позже.",
+            Self::Disconnected => "Фоновый поток Telegram недоступен. Перезапустите программу.",
+        }
+    }
+}
+
+/// Неблокирующая постановка запроса в ограниченную очередь Telegram.
+pub fn try_enqueue(
+    tx: &mpsc::SyncSender<TelegramRequest>,
+    request: TelegramRequest,
+) -> Result<(), TelegramQueueError> {
+    tx.try_send(request).map_err(|error| match error {
+        mpsc::TrySendError::Full(_) => TelegramQueueError::Full,
+        mpsc::TrySendError::Disconnected(_) => TelegramQueueError::Disconnected,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -463,7 +493,40 @@ pub fn msg_test_disconnect_caption(info: &TestDisconnectInfo) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_retry_after;
+    use super::{parse_retry_after, try_enqueue, TelegramQueueError, TelegramRequest, TgKind};
+    use std::sync::mpsc;
+
+    fn test_request() -> TelegramRequest {
+        TelegramRequest {
+            id: 1,
+            kind: TgKind::TestTelegram,
+            token: "token".into(),
+            chat_id: "chat".into(),
+            text: "test".into(),
+            notify_monitor: false,
+            client_key: None,
+            photo: None,
+        }
+    }
+
+    #[test]
+    fn bounded_telegram_queue_rejects_full_without_blocking() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        try_enqueue(&tx, test_request()).expect("first request fits");
+        assert_eq!(try_enqueue(&tx, test_request()), Err(TelegramQueueError::Full));
+        assert!(rx.try_recv().is_ok());
+        try_enqueue(&tx, test_request()).expect("capacity is available after receive");
+    }
+
+    #[test]
+    fn telegram_queue_reports_disconnected_worker() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        assert_eq!(
+            try_enqueue(&tx, test_request()),
+            Err(TelegramQueueError::Disconnected)
+        );
+    }
 
     #[test]
     fn parse_retry_after_reads_telegram_rate_limit_parameter() {

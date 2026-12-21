@@ -76,13 +76,16 @@ const TEST_SENTINEL: usize = 0;
 const TEST_COOLDOWN: Duration = Duration::from_secs(60);
 const TEST_RETRY_TTL: Duration = Duration::from_secs(120);
 
-/// Если Telegram вернул `Retry-After`, повторяем запрос не раньше указанного
-/// срока. Для обычных сетевых ошибок остаётся короткий экспоненциальный backoff.
+/// Если Telegram вернул `Retry-After`, сохраняем указанную задержку. Верхний
+/// предел в 365 дней нужен только для защиты от повреждённого/аномального
+/// ответа API, который иначе мог бы переполнить `Instant` при планировании.
+const MAX_RETRY_AFTER_SEC: u64 = 365 * 24 * 60 * 60;
+
 fn retry_delay(retry_after: Option<u64>, attempts: u32) -> Duration {
     match retry_after {
-        // Retry-After задаётся Telegram в секундах. Не сокращаем его:
-        // повтор раньше указанного времени снова получит 429.
-        Some(seconds) => Duration::from_secs(seconds.max(1)),
+        // Обычные значения Retry-After соблюдаются точно; ограничиваем только
+        // аномальные значения, которые нельзя безопасно представить как deadline.
+        Some(seconds) => Duration::from_secs(seconds.clamp(1, MAX_RETRY_AFTER_SEC)),
         None => Duration::from_secs(u64::from(attempts).saturating_mul(3).min(15)),
     }
 }
@@ -783,6 +786,8 @@ impl ClientState {
             self.killer_ocr_started = false;
             self.killer_ocr_pending = None;
             self.killer_ocr_started_at = None;
+            self.killer_ocr_retry_at = None;
+            self.killer_ocr_attempts = 0;
             self.disconnect_seen_streak = 0;
         }
         self.last_pid = pid;
@@ -878,7 +883,7 @@ impl ClientState {
 /// и тестовой «смертью» (run_test_death): ставит запрос в очередь Telegram,
 /// снимает взвод и ждёт ответа; при недоступности очереди — повтор с бэкоффом.
 fn fire_alert(
-    tg_tx: &mpsc::Sender<TelegramRequest>,
+    tg_tx: &mpsc::SyncSender<TelegramRequest>,
     st: &mut ClientState,
     kind: TgKind,
     client_key: usize,
@@ -898,7 +903,8 @@ fn fire_alert(
         client_key: Some(client_key),
         photo,
     };
-    let sent = tg_tx.send(req).is_ok();
+    let queue_error = telegram::try_enqueue(tg_tx, req).err();
+    let sent = queue_error.is_none();
     st.armed = false;
     st.attempts = st.attempts.saturating_add(1);
     st.last_ack_ok = None;
@@ -916,13 +922,17 @@ fn fire_alert(
     } else {
         st.retry_pending = true;
         st.next_retry = Some(now + Duration::from_secs(5));
-        st.last_error = Some("Очередь Telegram недоступна".into());
+        st.last_error = Some(
+            queue_error
+                .map(|error| error.user_message().to_string())
+                .unwrap_or_else(|| "Неизвестная ошибка очереди Telegram".into()),
+        );
     }
     sent
 }
 
 fn fire_death_alert(
-    tg_tx: &mpsc::Sender<TelegramRequest>,
+    tg_tx: &mpsc::SyncSender<TelegramRequest>,
     ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
     st: &mut ClientState,
     w: &L2Window,
@@ -971,6 +981,11 @@ fn killer_ocr_attempt_due(st: &ClientState, now: Instant) -> bool {
         && st.killer_ocr_retry_at.is_none_or(|retry_at| now >= retry_at)
 }
 
+fn schedule_killer_ocr_retry(st: &mut ClientState, now: Instant) {
+    st.killer_ocr_attempts = st.killer_ocr_attempts.saturating_add(1);
+    st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+}
+
 fn try_queue_killer_ocr(
     ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
     st: &mut ClientState,
@@ -983,15 +998,18 @@ fn try_queue_killer_ocr(
         return;
     }
     let Some(region) = chat_region else {
+        // Настройка может быть добавлена пользователем во время текущей сессии:
+        // проверяем её периодически, не на каждом 100-мс скане.
+        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
         return;
     };
     let Some((cx, cy, cw, ch)) = resolve_chat_rect(w, region) else {
-        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        schedule_killer_ocr_retry(st, now);
         eprintln!("[OCR] область чата не подходит текущему окну или меньше 8×8 px");
         return;
     };
     let Some(img) = win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) else {
-        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        schedule_killer_ocr_retry(st, now);
         eprintln!("[OCR] захват области чата не удался; повтор будет выполнен позже");
         return;
     };
@@ -1014,8 +1032,7 @@ fn try_queue_killer_ocr(
             st.killer_ocr_retry_at = None;
         }
         Err(mpsc::TrySendError::Full(_)) => {
-            st.killer_ocr_attempts = st.killer_ocr_attempts.saturating_add(1);
-            st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+            schedule_killer_ocr_retry(st, now);
             eprintln!("[OCR] входная очередь занята — распознавание убийцы будет повторено позже");
         }
         Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -1497,7 +1514,7 @@ fn reject_test(ui_tx: &mpsc::Sender<UiEvent>, text: &str) {
 /// только disconnect-поля состояния (тревога смерти не затрагивается).
 /// `kind` — `Disconnect` (реальная тревога) или `TestDisconnect` (тест).
 fn fire_disconnect(
-    tg_tx: &mpsc::Sender<TelegramRequest>,
+    tg_tx: &mpsc::SyncSender<TelegramRequest>,
     st: &mut ClientState,
     kind: TgKind,
     client_key: usize,
@@ -1517,7 +1534,8 @@ fn fire_disconnect(
         client_key: Some(client_key),
         photo,
     };
-    let sent = tg_tx.send(req).is_ok();
+    let queue_error = telegram::try_enqueue(tg_tx, req).err();
+    let sent = queue_error.is_none();
     st.disconnect_attempts = st.disconnect_attempts.saturating_add(1);
     st.disconnect_last_error = None;
     if sent {
@@ -1526,9 +1544,16 @@ fn fire_disconnect(
         st.disconnect_retry_pending = false;
         st.disconnect_next_retry = None;
     } else {
+        // Снимаем взвод до планового повтора, иначе при всё ещё видимом
+        // окне переподключения очередь будет опрашиваться на каждом скане.
+        st.disconnect_armed = false;
         st.disconnect_retry_pending = true;
         st.disconnect_next_retry = Some(now + Duration::from_secs(5));
-        st.disconnect_last_error = Some("Очередь Telegram недоступна".into());
+        st.disconnect_last_error = Some(
+            queue_error
+                .map(|error| error.user_message().to_string())
+                .unwrap_or_else(|| "Неизвестная ошибка очереди Telegram".into()),
+        );
     }
     sent
 }
@@ -1620,7 +1645,7 @@ struct MonitorEngine {
     /// Последнее тестовое событие дисконнекта — для автоповтора доставки.
     last_test_disc_event: Option<TestDisconnectEvent>,
     shared: Arc<Mutex<MonitorConfig>>,
-    tg_tx: mpsc::Sender<TelegramRequest>,
+    tg_tx: mpsc::SyncSender<TelegramRequest>,
     ack_rx: mpsc::Receiver<TelegramResult>,
     ui_tx: mpsc::Sender<UiEvent>,
     ctx: eframe::egui::Context,
@@ -1644,7 +1669,7 @@ struct MonitorEngine {
 /// Запускает фоновый поток мониторинга. Поток живёт до установки `stop` в true.
 pub fn spawn_monitor(
     shared: Arc<Mutex<MonitorConfig>>,
-    tg_tx: mpsc::Sender<TelegramRequest>,
+    tg_tx: mpsc::SyncSender<TelegramRequest>,
     ack_rx: mpsc::Receiver<TelegramResult>,
     ui_tx: mpsc::Sender<UiEvent>,
     ctx: eframe::egui::Context,
@@ -1870,8 +1895,19 @@ impl MonitorEngine {
             client_key: None,
             photo: None,
         };
-        if let Err(error) = self.tg_tx.send(request) {
-            eprintln!("[OCR] не удалось поставить follow-up об убийце в очередь Telegram: {error}");
+        let request_id = request.id;
+        if let Err(error) = telegram::try_enqueue(&self.tg_tx, request) {
+            let message = error.user_message().to_string();
+            eprintln!("[OCR] не удалось поставить follow-up об убийце в очередь Telegram: {message}");
+            let _ = self.ui_tx.send(UiEvent::Telegram(TelegramResult {
+                id: request_id,
+                kind: TgKind::KillerFollowUp,
+                ok: false,
+                error: Some(message),
+                retry_after: None,
+                notify_monitor: false,
+                client_key: None,
+            }));
         }
     }
 
@@ -3268,6 +3304,80 @@ impl MonitorEngine {
 mod tests {
     use super::*;
 
+    fn queued_telegram_request() -> TelegramRequest {
+        TelegramRequest {
+            id: 1,
+            kind: TgKind::TestTelegram,
+            token: "token".into(),
+            chat_id: "chat".into(),
+            text: "test".into(),
+            notify_monitor: false,
+            client_key: None,
+            photo: None,
+        }
+    }
+
+    #[test]
+    fn full_telegram_queue_schedules_live_alert_retry_without_latching_death() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        tx.try_send(queued_telegram_request()).unwrap();
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.armed = true;
+
+        let sent = fire_alert(
+            &tx,
+            &mut st,
+            TgKind::LiveAlert,
+            100,
+            "token".into(),
+            "chat".into(),
+            "death".into(),
+            None,
+            now,
+        );
+
+        assert!(!sent);
+        assert!(!st.armed);
+        assert!(st.retry_pending);
+        assert_eq!(st.next_retry, Some(now + Duration::from_secs(5)));
+        assert!(!st.death_latched);
+        assert_eq!(
+            st.last_error.as_deref(),
+            Some("Очередь Telegram заполнена. Повторите попытку позже.")
+        );
+    }
+
+    #[test]
+    fn full_telegram_queue_disarms_disconnect_until_scheduled_retry() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        tx.try_send(queued_telegram_request()).unwrap();
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.disconnect_armed = true;
+
+        let sent = fire_disconnect(
+            &tx,
+            &mut st,
+            TgKind::Disconnect,
+            100,
+            "token".into(),
+            "chat".into(),
+            "disconnect".into(),
+            None,
+            now,
+        );
+
+        assert!(!sent);
+        assert!(!st.disconnect_armed);
+        assert!(st.disconnect_retry_pending);
+        assert_eq!(st.disconnect_next_retry, Some(now + Duration::from_secs(5)));
+        assert_eq!(
+            st.disconnect_last_error.as_deref(),
+            Some("Очередь Telegram заполнена. Повторите попытку позже.")
+        );
+    }
+
     #[test]
     fn client_statuses_snapshot_lists_all_windows() {
         let win = |hwnd: usize, pid: u32, title: &str| L2Window {
@@ -3354,6 +3464,10 @@ mod tests {
         // Даже большой Retry-After соблюдается без прежнего усечения до пяти минут.
         assert_eq!(retry_delay(Some(3600), 1), Duration::from_secs(3600));
         assert_eq!(retry_delay(Some(300), 1), Duration::from_secs(300));
+        assert_eq!(
+            retry_delay(Some(u64::MAX), 1),
+            Duration::from_secs(MAX_RETRY_AFTER_SEC)
+        );
     }
 
     #[test]
@@ -3479,6 +3593,27 @@ mod tests {
         st.death_latched = true;
         st.note_pid(222);
         assert!(st.death_latched, "тот же PID защёлку держит");
+    }
+
+    #[test]
+    fn pid_change_resets_killer_ocr_retry_state_for_new_client() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.last_pid = 100;
+        st.killer_ocr_started = true;
+        st.killer_ocr_pending = Some(KillerOcrPending { request_id: 7, pid: 100 });
+        st.killer_ocr_started_at = Some(now);
+        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        st.killer_ocr_attempts = KILLER_OCR_MAX_ATTEMPTS;
+
+        st.note_pid(200);
+
+        assert!(!st.killer_ocr_started);
+        assert!(st.killer_ocr_pending.is_none());
+        assert!(st.killer_ocr_started_at.is_none());
+        assert!(st.killer_ocr_retry_at.is_none());
+        assert_eq!(st.killer_ocr_attempts, 0);
+        assert!(killer_ocr_attempt_due(&st, now));
     }
 
     #[test]
@@ -3649,6 +3784,24 @@ mod tests {
         let mut st3 = ClientState::new();
         st3.killer_ocr_started_at = Some(started);
         assert!(!st3.expire_killer_ocr_timeout(started + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn killer_ocr_capture_failures_stop_after_bounded_attempts() {
+        let start = Instant::now();
+        let mut st = ClientState::new();
+        for attempt in 0..KILLER_OCR_MAX_ATTEMPTS {
+            let now = start + Duration::from_secs(u64::from(attempt) * 3);
+            assert!(killer_ocr_attempt_due(&st, now));
+            schedule_killer_ocr_retry(&mut st, now);
+            assert!(!killer_ocr_attempt_due(&st, now + Duration::from_secs(1)));
+            if attempt + 1 < KILLER_OCR_MAX_ATTEMPTS {
+                assert!(killer_ocr_attempt_due(&st, now + KILLER_OCR_RETRY_INTERVAL));
+            } else {
+                assert!(!killer_ocr_attempt_due(&st, now + KILLER_OCR_RETRY_INTERVAL));
+            }
+        }
+        assert_eq!(st.killer_ocr_attempts, KILLER_OCR_MAX_ATTEMPTS);
     }
 
     #[test]

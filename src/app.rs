@@ -159,7 +159,7 @@ pub struct L2NotifierApp {
     ocr_preview: Option<(Vec<u8>, usize, usize)>,
     ocr_preview_tex: Option<egui::TextureHandle>,
     shared: Arc<Mutex<MonitorConfig>>,
-    tg_tx: mpsc::Sender<TelegramRequest>,
+    tg_tx: mpsc::SyncSender<TelegramRequest>,
     /// Канал тестовых событий «смерти» в фоновый монитор.
     test_tx: mpsc::Sender<TestDeathEvent>,
     /// Канал тестовых событий «дисконнекта» в фоновый монитор.
@@ -191,7 +191,7 @@ impl L2NotifierApp {
         cc: &eframe::CreationContext<'_>,
         startup: StartupConfig,
         shared: Arc<Mutex<MonitorConfig>>,
-        tg_tx: mpsc::Sender<TelegramRequest>,
+        tg_tx: mpsc::SyncSender<TelegramRequest>,
         test_tx: mpsc::Sender<TestDeathEvent>,
         test_disc_tx: mpsc::Sender<TestDisconnectEvent>,
         test_ocr_tx: mpsc::Sender<()>,
@@ -1526,14 +1526,13 @@ impl L2NotifierApp {
             client_key: None,
             photo: None,
         };
-        match self.tg_tx.send(req) {
+        match telegram::try_enqueue(&self.tg_tx, req) {
             Ok(()) => {
                 self.pending_test = Some((kind, Instant::now()));
                 self.test_outcome = None;
             }
-            Err(_) => {
-                self.validation_error =
-                    Some("Фоновый поток Telegram недоступен. Перезапустите программу.".into());
+            Err(error) => {
+                self.validation_error = Some(error.user_message().into());
             }
         }
     }
