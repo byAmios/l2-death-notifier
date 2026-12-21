@@ -1187,8 +1187,8 @@ mod job_object {
     }
 
     /// Создаёт Job Object с KILL_ON_JOB_CLOSE и назначает дочерний процесс.
-    /// При ошибке возвращает Win32-код; вызывающий код обязан вывести
-    /// предупреждение и сохранить прямой kill/wait как резервный путь.
+    /// При ошибке возвращает Win32-код. OCR-запуск не должен продолжаться
+    /// без этого ограничения: иначе зависший потомок может пережить приложение.
     pub fn create_and_assign(pid: u32) -> Result<JobGuard, String> {
         unsafe {
             let job = CreateJobObjectW(core::ptr::null(), core::ptr::null());
@@ -1264,16 +1264,34 @@ fn abort_child(mut child: std::process::Child, pid: u32, msg: &str) -> (String, 
     (msg.to_string(), pid)
 }
 
+/// Job Object — обязательная граница времени жизни OCR-процесса.
+/// При невозможности назначить процесс в Job Object завершаем его до
+/// передачи stdin и запуска OCR-скрипта, вместо best-effort режима,
+/// который мог бы оставить зависший PowerShell после выхода приложения.
+fn require_job_object(
+    child: std::process::Child,
+    pid: u32,
+    result: Result<job_object::JobGuard, String>,
+) -> Result<(std::process::Child, job_object::JobGuard), (String, u32)> {
+    match result {
+        Ok(job) => Ok((child, job)),
+        Err(error) => Err(abort_child(
+            child,
+            pid,
+            &format!("не удалось ограничить OCR-процесс Job Object: {error}; запуск отменён"),
+        )),
+    }
+}
+
 /// Запускает дочерний процесс OCR с piped stdin/stdout/stderr и жёстко
 /// ограничивает его время: stdin-буфер пишется в отдельном потоке,
 /// stdout/stderr вычитываются параллельными потоками. По превышении дедлайна
 /// процесс принудительно завершается (`kill()` + `wait()`), после чего его
-/// ресурсы (каналы, потоки чтения, дескрипторы) освобождаются — родитель
-/// получает управление гарантированно, а зависший дочерний процесс не
-/// переживает таймаут. Дополнительно процесс помещается в Job Object с
-/// `KILL_ON_JOB_CLOSE`: если родитель завершится аварийно, всё дерево
-/// процессов задачи будет убито (best-effort: при неудаче работаем без задачи —
-/// таймаут + `kill()` остаются в силе). Возвращает `(Output, pid)`; при ошибке
+/// ресурсы (каналы, потоки чтения, дескрипторы) освобождаются. Процесс
+/// обязательно назначается в Job Object с `KILL_ON_JOB_CLOSE`; если это
+/// невозможно, запуск отменяется до передачи скрипта. Поэтому закрытие
+/// родительского приложения также завершает весь процессный job. Возвращает
+/// `(Output, pid)`; при ошибке
 /// — `(сообщение, pid)` (pid=0, если процесс не был запущен).
 /// Каналы и handles потоков pipe. Join выполняется только после получения
 /// сообщения о завершении соответствующего потока.
@@ -1383,19 +1401,12 @@ fn run_process_with_stdin_until(
     };
     let pid = child.id();
 
-    // Job Object — дополнительная защита дерева процессов. Если Windows
-    // запрещает назначение (например, из-за ограничений родительского job),
-    // OCR всё равно может работать: основной PowerShell завершается через
-    // kill/wait, а отказ явно попадает в лог, без ложного обещания KILL_ON_JOB_CLOSE.
-    let mut job = match job_object::create_and_assign(pid) {
-        Ok(guard) => Some(guard),
-        Err(error) => {
-            eprintln!(
-                "[OCR] Job Object не назначен для pid={pid}: {error}; доступен только прямой kill/wait"
-            );
-            None
-        }
-    };
+    // Job Object обязателен: без KILL_ON_JOB_CLOSE зависший PowerShell
+    // мог бы пережить завершение приложения. При отказе назначить процесс
+    // завершаем его до запуска pipe-потоков и передачи OCR-скрипта.
+    let (mut child, job_guard) =
+        require_job_object(child, pid, job_object::create_and_assign(pid))?;
+    let mut job = Some(job_guard);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -3021,6 +3032,23 @@ mod tests {
         assert!(
             process_is_dead(pid),
             "зависший дочерний процесс pid={pid} должен быть убит"
+        );
+    }
+
+    #[test]
+    fn job_object_assignment_failure_aborts_ocr_process_before_payload() {
+        let child = hung_ocr_command()
+            .spawn()
+            .expect("запустить тестовый процесс");
+        let pid = child.id();
+
+        let error = require_job_object(child, pid, Err("simulated assignment failure".into()))
+            .expect_err("без Job Object OCR запуск должен отменяться");
+        assert_eq!(error.1, pid);
+        assert!(error.0.contains("Job Object"));
+        assert!(
+            process_is_dead(pid),
+            "процесс должен быть завершён при неудачном назначении Job Object"
         );
     }
 
