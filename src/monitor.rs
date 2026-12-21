@@ -35,6 +35,13 @@ const RESURRECTION_FAIL_OPEN: u32 = 5;
 /// PowerShell-fallback (2 прохода × OCR_TIMEOUT=6 c + предобработка);
 /// in-process WinRT обычно укладывается меньше 2 секунд.
 const RESURRECTION_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Таймаут одного OCR-запроса в воркере: если обработка дольше этого, поток
+/// запроса считается зависшим (WinRT `join()` может не вернуться никогда) —
+/// он бросается, а воркер продолжает обслуживать следующие запросы.
+/// 20 секунд покрывают худший легитимный случай (legacy-fallback: 2 прохода
+/// × `OCR_TIMEOUT`=6 c + предобработка); in-process WinRT обычно <2 c.
+const OCR_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Безопасный порог HP для снятия защёлки тревоги смерти: защёлка снимается,
 /// только пока HP стабильно держится выше этого порога несколько сканов подряд.
 const HP_SAFE_PERCENT: f32 = 30.0;
@@ -1098,71 +1105,156 @@ enum OcrResponse {
     },
 }
 
+/// Идентификация запроса (вид + ключи): нужна, чтобы собрать ответ с ошибкой,
+/// когда поток запроса завис или не запустился — сам запрос к тому моменту
+/// уже перемещён в поток.
+enum OcrReqMeta {
+    Resurrection { hwnd: usize },
+    Killer { hwnd: usize, request_id: u64 },
+    Test,
+}
+
+fn ocr_request_meta(req: &OcrRequest) -> OcrReqMeta {
+    match req {
+        OcrRequest::Resurrection { hwnd, .. } => OcrReqMeta::Resurrection { hwnd: *hwnd },
+        OcrRequest::Killer {
+            hwnd, request_id, ..
+        } => OcrReqMeta::Killer {
+            hwnd: *hwnd,
+            request_id: *request_id,
+        },
+        OcrRequest::Test { .. } => OcrReqMeta::Test,
+    }
+}
+
+/// Ответ с ошибкой в форме обычной ошибки OCR: монитор обрабатывает его так
+/// же, как любую другую ошибку OCR (fail_streak, причина follow-up,
+/// диагностика «Тест OCR»).
+fn ocr_error_response(meta: &OcrReqMeta, text: &str, millis: u128) -> OcrResponse {
+    match meta {
+        OcrReqMeta::Resurrection { hwnd } => OcrResponse::Resurrection {
+            hwnd: *hwnd,
+            confirmed: false,
+            error: Some(text.to_string()),
+        },
+        OcrReqMeta::Killer { hwnd, request_id } => OcrResponse::Killer {
+            hwnd: *hwnd,
+            request_id: *request_id,
+            name: None,
+            reason: Some(text.to_string()),
+        },
+        OcrReqMeta::Test => OcrResponse::Test {
+            result: Err(text.to_string()),
+            millis,
+        },
+    }
+}
+
+/// Обрабатывает один OCR-запрос. Выполняется в выделенном потоке запроса:
+/// WinRT (MTA) там инициализируется лениво через `init_winrt_mta` внутри
+/// `recognize_text` / `detect_killer`.
+fn process_ocr_request(request: OcrRequest) -> OcrResponse {
+    match request {
+        OcrRequest::Resurrection {
+            hwnd,
+            bgra,
+            w,
+            h,
+            lang,
+        } => match crate::ocr::recognize_text(&bgra, w, h, &lang) {
+            Ok(out) => OcrResponse::Resurrection {
+                hwnd,
+                confirmed: crate::ocr::resurrection_text_found(&out.text),
+                error: None,
+            },
+            Err(error) => OcrResponse::Resurrection {
+                hwnd,
+                confirmed: false,
+                error: Some(error),
+            },
+        },
+        OcrRequest::Killer {
+            hwnd,
+            request_id,
+            bgra,
+            w,
+            h,
+            lang,
+        } => {
+            let (name, reason) = crate::ocr::detect_killer(true, &bgra, w, h, &lang);
+            OcrResponse::Killer {
+                hwnd,
+                request_id,
+                name,
+                reason,
+            }
+        }
+        OcrRequest::Test { bgra, w, h, lang } => {
+            let started = Instant::now();
+            let result = crate::ocr::recognize_text(&bgra, w, h, &lang);
+            let millis = started.elapsed().as_millis();
+            OcrResponse::Test { result, millis }
+        }
+    }
+}
+
+/// Цикл OCR-воркера: каждый запрос обрабатывается в отдельном потоке, ожидание
+/// — не дольше `timeout`. Если запрос завис (WinRT `join()` может не вернуться
+/// никогда), его поток бросается — утекает вместе с кадром, но воркер
+/// продолжает обслуживать следующие запросы (Resurrection / Killer / Test OCR):
+/// одно зависшее распознавание больше не блокирует все уведомления.
+fn ocr_worker_loop(
+    request_rx: mpsc::Receiver<OcrRequest>,
+    response_tx: mpsc::Sender<OcrResponse>,
+    timeout: Duration,
+    process: impl Fn(OcrRequest) -> OcrResponse + Clone + Send + 'static,
+) {
+    while let Ok(request) = request_rx.recv() {
+        let meta = ocr_request_meta(&request);
+        let process = process.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("ocr-request".into())
+            .spawn(move || {
+                let _ = done_tx.send(process(request));
+            });
+        let response = match spawned {
+            Ok(_) => match done_rx.recv_timeout(timeout) {
+                Ok(response) => response,
+                Err(_) => {
+                    eprintln!(
+                        "[OCR] зависший запрос (> {} c, WinRT не вернул) — поток запроса брошен, воркер продолжает обработку",
+                        timeout.as_secs()
+                    );
+                    ocr_error_response(
+                        &meta,
+                        &format!("OCR завис: нет ответа за {} c", timeout.as_secs()),
+                        timeout.as_millis(),
+                    )
+                }
+            },
+            Err(error) => {
+                eprintln!("[OCR] не удалось запустить поток OCR-запроса: {error}");
+                ocr_error_response(&meta, &format!("не удалось запустить поток OCR-запроса: {error}"), 0)
+            }
+        };
+        if response_tx.send(response).is_err() {
+            break;
+        }
+    }
+}
+
 fn resurrection_ocr_worker(
     request_rx: mpsc::Receiver<OcrRequest>,
     response_tx: mpsc::Sender<OcrResponse>,
 ) {
-    // WinRT (MTA) инициализируется на OCR-воркере один раз за жизнь потока.
-    // Блокирующие ожидания WinRT-операций (`join()`) идут только здесь и в
-    // других фоновых потоках, никогда — на UI-потоке.
-    if let Err(err) = crate::ocr::init_winrt_mta() {
-        eprintln!("[OCR] WinRT MTA не инициализирован: {err} (останется legacy PowerShell-fallback)");
-    }
-    while let Ok(request) = request_rx.recv() {
-        match request {
-            OcrRequest::Resurrection {
-                hwnd,
-                bgra,
-                w,
-                h,
-                lang,
-            } => {
-                let response = match crate::ocr::recognize_text(&bgra, w, h, &lang) {
-                    Ok(out) => OcrResponse::Resurrection {
-                        hwnd,
-                        confirmed: crate::ocr::resurrection_text_found(&out.text),
-                        error: None,
-                    },
-                    Err(error) => OcrResponse::Resurrection {
-                        hwnd,
-                        confirmed: false,
-                        error: Some(error),
-                    },
-                };
-                if response_tx.send(response).is_err() {
-                    break;
-                }
-            }
-            OcrRequest::Killer {
-                hwnd,
-                request_id,
-                bgra,
-                w,
-                h,
-                lang,
-            } => {
-                let (name, reason) = crate::ocr::detect_killer(true, &bgra, w, h, &lang);
-                let response = OcrResponse::Killer {
-                    hwnd,
-                    request_id,
-                    name,
-                    reason,
-                };
-                if response_tx.send(response).is_err() {
-                    break;
-                }
-            }
-            OcrRequest::Test { bgra, w, h, lang } => {
-                let started = Instant::now();
-                let result = crate::ocr::recognize_text(&bgra, w, h, &lang);
-                let millis = started.elapsed().as_millis();
-                let response = OcrResponse::Test { result, millis };
-                if response_tx.send(response).is_err() {
-                    break;
-                }
-            }
-        }
-    }
+    // WinRT (MTA) инициализируется на каждый поток: каждый запрос получает свой
+    // поток, а `recognize_text` / `detect_killer` лениво вызывают
+    // `init_winrt_mta` там (thread_local OnceCell). Блокирующие ожидания
+    // (`join()`) идут только на фоновых потоках, никогда — на UI-потоке.
+    // Зависший запрос не блокирует воркер: после OCR_REQUEST_TIMEOUT поток
+    // запроса бросается, а цикл продолжает работу.
+    ocr_worker_loop(request_rx, response_tx, OCR_REQUEST_TIMEOUT, process_ocr_request);
 }
 
 /// Захватывает центральную область окна для последующего распознавания в OCR-воркере.
@@ -3305,6 +3397,146 @@ mod tests {
         let mut st3 = ClientState::new();
         st3.killer_ocr_started_at = Some(started);
         assert!(!st3.expire_killer_ocr_timeout(started + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn ocr_worker_loop_times_out_hung_request_and_keeps_serving() {
+        let (req_tx, req_rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // Resurrection-запросы «висят» (спят дольше таймаута),
+            // остальные обрабатываются сразу.
+            ocr_worker_loop(req_rx, resp_tx, Duration::from_millis(100), |request| match request {
+                OcrRequest::Resurrection { hwnd, .. } => {
+                    std::thread::sleep(Duration::from_millis(500));
+                    OcrResponse::Resurrection {
+                        hwnd,
+                        confirmed: true,
+                        error: None,
+                    }
+                }
+                other => process_ocr_request(other),
+            });
+        });
+
+        // Зависший запрос: воркер не ждёт дольше 100 мс и отдаёт ответ с ошибкой.
+        req_tx
+            .send(OcrRequest::Resurrection {
+                hwnd: 7,
+                bgra: vec![0u8; 16],
+                w: 2,
+                h: 2,
+                lang: "auto".into(),
+            })
+            .unwrap();
+        match resp_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ответ с ошибкой должен прийти за 2 с")
+        {
+            OcrResponse::Resurrection {
+                hwnd,
+                confirmed,
+                error,
+            } => {
+                assert_eq!(hwnd, 7);
+                assert!(!confirmed, "зависший запрос не подтверждён");
+                let err = error.expect("ошибка должна быть");
+                assert!(err.contains("завис"), "сообщение таймаута: {err}");
+            }
+            _ => panic!("ожидался ответ с ошибкой Resurrection"),
+        }
+
+        // Следующий запрос обрабатывается сразу — воркер не заблокирован.
+        req_tx
+            .send(OcrRequest::Killer {
+                hwnd: 8,
+                request_id: 42,
+                bgra: vec![0u8; 16],
+                w: 2,
+                h: 2,
+                lang: "auto".into(),
+            })
+            .unwrap();
+        match resp_rx.recv_timeout(Duration::from_secs(2)).expect("воркер должен продолжить обработку") {
+            OcrResponse::Killer {
+                hwnd,
+                request_id,
+                name,
+                reason,
+            } => {
+                assert_eq!(hwnd, 8);
+                assert_eq!(request_id, 42);
+                assert!(name.is_none());
+                assert!(reason.is_some(), "крошечный кадр — причина, почему убийца не найден");
+            }
+            _ => panic!("ожидался ответ Killer"),
+        }
+
+        drop(req_tx);
+        worker.join().expect("поток воркера должен завершиться штатно");
+    }
+
+    #[test]
+    fn ocr_error_response_builds_variants_for_all_kinds() {
+        let res = OcrRequest::Resurrection {
+            hwnd: 1,
+            bgra: vec![],
+            w: 0,
+            h: 0,
+            lang: "auto".into(),
+        };
+        let meta = ocr_request_meta(&res);
+        match ocr_error_response(&meta, "boom", 5) {
+            OcrResponse::Resurrection {
+                hwnd,
+                confirmed,
+                error,
+            } => {
+                assert_eq!(hwnd, 1);
+                assert!(!confirmed);
+                assert_eq!(error.as_deref(), Some("boom"));
+            }
+            _ => panic!("ожидался Resurrection"),
+        }
+
+        let kil = OcrRequest::Killer {
+            hwnd: 2,
+            request_id: 9,
+            bgra: vec![],
+            w: 0,
+            h: 0,
+            lang: "auto".into(),
+        };
+        let meta = ocr_request_meta(&kil);
+        match ocr_error_response(&meta, "bang", 0) {
+            OcrResponse::Killer {
+                hwnd,
+                request_id,
+                name,
+                reason,
+            } => {
+                assert_eq!(hwnd, 2);
+                assert_eq!(request_id, 9);
+                assert!(name.is_none());
+                assert_eq!(reason.as_deref(), Some("bang"));
+            }
+            _ => panic!("ожидался Killer"),
+        }
+
+        let t_req = OcrRequest::Test {
+            bgra: vec![],
+            w: 0,
+            h: 0,
+            lang: "auto".into(),
+        };
+        let meta = ocr_request_meta(&t_req);
+        match ocr_error_response(&meta, "tick", 7) {
+            OcrResponse::Test { result, millis } => {
+                assert!(result.is_err());
+                assert_eq!(millis, 7);
+            }
+            _ => panic!("ожидался Test"),
+        }
     }
 
     #[test]
