@@ -905,6 +905,33 @@ impl ClientState {
         true
     }
 
+    /// Принимает подтверждение доставки сообщения с именем убийцы.
+    /// Устаревший ACK не меняет текущее состояние; ошибка планирует retry
+    /// того же текста, а не новый OCR.
+    fn apply_killer_followup_ack(
+        &mut self,
+        request_id: u64,
+        ok: bool,
+        retry_after: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        let Some(pending) = self.killer_followup_pending.as_mut() else {
+            return false;
+        };
+        if pending.request_id != Some(request_id) {
+            return false;
+        }
+        let attempts = pending.attempts;
+        pending.request_id = None;
+        if ok || attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
+            self.killer_followup_pending = None;
+        } else {
+            pending.next_retry =
+                Some(now + retry_delay(retry_after, u32::from(attempts)));
+        }
+        true
+    }
+
     /// Проверка окна «Воскрешение» зависла: запрос поставлен, но ответа нет
     /// дольше `RESURRECTION_TIMEOUT` — OCR-воркер висит на блокирующем
     /// ожидании WinRT и никогда не ответит.
@@ -2128,29 +2155,25 @@ impl MonitorEngine {
                     let Some(st) = self.states.get_mut(&hwnd) else {
                         continue;
                     };
-                    let Some(pending) = st.killer_followup_pending.as_mut() else {
-                        continue;
-                    };
-                    if pending.request_id != Some(res.id) {
+                    let attempts = st
+                        .killer_followup_pending
+                        .as_ref()
+                        .map(|pending| pending.attempts)
+                        .unwrap_or(0);
+                    if !st.apply_killer_followup_ack(res.id, res.ok, res.retry_after, now) {
                         continue;
                     }
-                    pending.request_id = None;
-                    if res.ok || pending.attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
-                        st.killer_followup_pending = None;
-                        if res.ok {
-                            eprintln!("[OCR] killer follow-up delivered (hwnd 0x{:X})", hwnd);
-                        } else {
-                            eprintln!(
-                                "[OCR] killer follow-up stopped after {} attempts (hwnd 0x{:X})",
-                                pending.attempts, hwnd
-                            );
-                        }
+                    if res.ok {
+                        eprintln!("[OCR] killer follow-up delivered (hwnd 0x{:X})", hwnd);
+                    } else if attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
+                        eprintln!(
+                            "[OCR] killer follow-up stopped after {} attempts (hwnd 0x{:X})",
+                            attempts, hwnd
+                        );
                     } else {
-                        pending.next_retry =
-                            Some(now + retry_delay(res.retry_after, u32::from(pending.attempts)));
                         eprintln!(
                             "[OCR] killer follow-up delivery failed; retry scheduled for attempt {}",
-                            pending.attempts.saturating_add(1)
+                            attempts.saturating_add(1)
                         );
                     }
                 }
@@ -3007,6 +3030,24 @@ impl MonitorEngine {
             }
         }
         let cfg = self.shared.lock().map(|c| c.clone()).unwrap_or_default();
+        // Сетевые повторы KillerFollowUp используют сохранённый текст и не
+        // зависят от повторного захвата/распознавания чата. Состояние остаётся
+        // живым даже если окно клиента временно исчезло.
+        let killer_followup_due: Vec<usize> = self
+            .states
+            .iter()
+            .filter_map(|(&hwnd, st)| {
+                st.killer_followup_pending.as_ref().and_then(|pending| {
+                    (pending.request_id.is_none()
+                        && pending.attempts < KILLER_FOLLOWUP_MAX_ATTEMPTS
+                        && pending.next_retry.is_none_or(|deadline| now >= deadline))
+                    .then_some(hwnd)
+                })
+            })
+            .collect();
+        for hwnd in killer_followup_due {
+            self.try_send_killer_followup(hwnd, now, &cfg.token, &cfg.chat_id);
+        }
         let (scan_region, legacy_region) = (cfg.scan_region, cfg.hp_region);
 
         let mut detected: Vec<(L2Window, HudDetection)> = Vec::new();
@@ -4089,6 +4130,60 @@ mod tests {
         // Ветка «HP ниже 15%» (не смерть): тот же порядок строк.
         let low_hp = merged_death_text(10.0, 6088, false, Some("Ghost Archer"));
         assert!(low_hp.contains("HP: 10.0% (порог 15%)\nУбийца: Ghost Archer\nКлиент L2"));
+    }
+
+    #[test]
+    fn killer_followup_ack_retries_exact_pending_text_and_ignores_stale_ids() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        let text = "Убийца: Барон Сир (клиент L2 PID 6088)".to_string();
+        st.killer_followup_pending = Some(KillerFollowUpPending {
+            text: text.clone(),
+            request_id: Some(41),
+            attempts: 1,
+            next_retry: None,
+        });
+
+        assert!(!st.apply_killer_followup_ack(40, false, None, now));
+        assert_eq!(
+            st.killer_followup_pending.as_ref().unwrap().request_id,
+            Some(41),
+            "stale ACK must not change the active request"
+        );
+
+        assert!(st.apply_killer_followup_ack(41, false, Some(30), now));
+        let pending = st.killer_followup_pending.as_ref().unwrap();
+        assert_eq!(pending.text, text, "retry keeps the exact recognized text");
+        assert!(pending.request_id.is_none());
+        assert_eq!(pending.attempts, 1);
+        assert_eq!(pending.next_retry, Some(now + Duration::from_secs(30)));
+
+        // Успешная доставка очищает pending; поздние повторы уже не проходят.
+        st.killer_followup_pending.as_mut().unwrap().request_id = Some(42);
+        st.killer_followup_pending.as_mut().unwrap().attempts = 2;
+        assert!(st.apply_killer_followup_ack(
+            42,
+            true,
+            None,
+            now + Duration::from_secs(30)
+        ));
+        assert!(st.killer_followup_pending.is_none());
+        assert!(!st.apply_killer_followup_ack(42, true, None, now));
+    }
+
+    #[test]
+    fn killer_followup_retry_stops_after_maximum_attempts() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.killer_followup_pending = Some(KillerFollowUpPending {
+            text: "Убийца: Test".into(),
+            request_id: Some(99),
+            attempts: KILLER_FOLLOWUP_MAX_ATTEMPTS,
+            next_retry: None,
+        });
+
+        assert!(st.apply_killer_followup_ack(99, false, None, now));
+        assert!(st.killer_followup_pending.is_none());
     }
 
     #[test]
