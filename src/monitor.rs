@@ -1221,6 +1221,15 @@ fn ocr_request_priority(request: &OcrRequest) -> u8 {
     }
 }
 
+/// Форматирует длительность таймаута без потери значений меньше секунды.
+fn format_ocr_timeout(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("{} с", timeout.as_secs())
+    } else {
+        format!("{} мс", timeout.as_millis())
+    }
+}
+
 /// Одновременно обрабатываем несколько OCR-запросов с жёстким лимитом
 /// количества живых потоков. В отличие от прежнего цикла, воркер не ждёт
 /// результат одного запроса перед приёмом следующего: Resurrection не
@@ -1276,7 +1285,10 @@ fn ocr_worker_loop(
                     let job = &mut jobs[index];
                     let error = ocr_error_response(
                         &job.meta,
-                        &format!("OCR: запрос превысил общий лимит {} с", timeout.as_secs()),
+                        &format!(
+                            "OCR: запрос завис и превысил общий лимит {}",
+                            format_ocr_timeout(timeout)
+                        ),
                         timeout.as_millis(),
                     );
                     job.response_sent = true;
@@ -3518,12 +3530,12 @@ mod tests {
         let started = Instant::now();
         let mut st = ClientState::new();
 
-        // «Зависший» OCR: запрос поставлен 6 секунд назад, ответа нет.
+        // «Зависший» OCR: превышен фактический таймаут Killer.
         st.killer_ocr_started = true;
         st.killer_ocr_pending = Some(KillerOcrPending { request_id: 7, pid: 6088 });
         st.killer_ocr_started_at = Some(started);
         assert!(
-            st.expire_killer_ocr_timeout(started + Duration::from_secs(6)),
+            st.expire_killer_ocr_timeout(started + KILLER_OCR_TIMEOUT + Duration::from_secs(1)),
             "запрос, зависший дольше таймаута, должен сбрасываться"
         );
         assert!(st.killer_ocr_pending.is_none(), "отложенный запрос очищен");
