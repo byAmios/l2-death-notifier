@@ -187,6 +187,8 @@ pub struct L2NotifierApp {
 }
 
 impl L2NotifierApp {
+    // Constructor intentionally receives the channels/guards created by main.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         startup: StartupConfig,
@@ -661,7 +663,7 @@ impl L2NotifierApp {
     ) {
         // Порядок байтов снимка — BGRA; ColorImage в egui ждёт пиксели Color32 (R, G, B, A).
         let mut pixels: Vec<Color32> = Vec::with_capacity(img.width * img.height);
-        for px in img.bgra.chunks_exact(4) {
+        for px in img.bgra.as_chunks::<4>().0 {
             pixels.push(Color32::from_rgba_unmultiplied(px[2], px[1], px[0], 255));
         }
         let color = egui::ColorImage::new([img.width, img.height], pixels);
@@ -671,8 +673,7 @@ impl L2NotifierApp {
         // Превью: максимум 560×420 px, без увеличения мелких окон.
         let scale = (560.0 / cw.max(1) as f32)
             .min(420.0 / ch.max(1) as f32)
-            .min(1.0)
-            .max(0.05);
+            .clamp(0.05, 1.0);
         self.region_editor = Some(RegionEditor {
             tex,
             cw,
@@ -696,7 +697,7 @@ impl L2NotifierApp {
     ) {
         // Порядок байтов снимка — BGRA; ColorImage в egui ждёт пиксели Color32 (R, G, B, A).
         let mut pixels: Vec<Color32> = Vec::with_capacity(img.width * img.height);
-        for px in img.bgra.chunks_exact(4) {
+        for px in img.bgra.as_chunks::<4>().0 {
             pixels.push(Color32::from_rgba_unmultiplied(px[2], px[1], px[0], 255));
         }
         let color = egui::ColorImage::new([img.width, img.height], pixels);
@@ -2432,7 +2433,7 @@ fn crop_thumb(src: &win::CapturedImage, rect: (i32, i32, i32, i32)) -> Option<Re
 /// бы друг друга).
 fn load_thumb_texture(ctx: &egui::Context, id: &str, t: &RegionThumb) -> egui::TextureHandle {
     let mut pixels: Vec<Color32> = Vec::with_capacity(t.w * t.h);
-    for px in t.bgra.chunks_exact(4) {
+    for px in t.bgra.as_chunks::<4>().0 {
         pixels.push(Color32::from_rgba_unmultiplied(px[2], px[1], px[0], 255));
     }
     let color = egui::ColorImage::new([t.w, t.h], pixels);
