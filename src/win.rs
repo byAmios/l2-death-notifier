@@ -547,6 +547,11 @@ pub fn capture_screen_region(x: i32, y: i32, width: i32, height: i32) -> Option<
         let mut bits: *mut c_void = std::ptr::null_mut();
         let bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
         if bmp.is_null() || bits.is_null() {
+            // Защита и от частично успешного ответа: если bitmap handle уже
+            // создан, но bits не получен, освобождаем сам bitmap до выхода.
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
             DeleteDC(mem_dc);
             ReleaseDC(std::ptr::null_mut(), screen_dc);
             return None;
