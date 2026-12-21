@@ -88,6 +88,12 @@ const DISCONNECT_REARM_SCANS: u32 = 2;
 /// подтверждения: OCR дорогой (~0.4 c), поэтому при отсутствии окна его не
 /// дёргаем на каждом скане, а ждём этот интервал. Первая проверка — сразу.
 const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
+
+/// Таймаут OCR-запроса убийцы: если WinRT `RecognizeAsync` не ответил за это
+/// время, запрос считается зависшим — состояние сбрасывается в цикле
+/// сканирования, чтобы follow-up не висел вечно и `killer_ocr_started`
+/// не блокировал следующий запуск OCR.
+const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(5);
 static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alert_requires_resurrection(hp: f32) -> bool {
@@ -621,6 +627,9 @@ struct ClientState {
     last_hp_percent: Option<f32>,
     killer_ocr_started: bool,
     killer_ocr_pending: Option<KillerOcrPending>,
+    /// Когда поставлен OCR-запрос убийцы (для таймаута зависшего WinRT).
+    /// `None` — идущего запроса нет.
+    killer_ocr_started_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -665,6 +674,7 @@ impl ClientState {
             last_hp_percent: None,
             killer_ocr_started: false,
             killer_ocr_pending: None,
+            killer_ocr_started_at: None,
         }
     }
 
@@ -690,6 +700,7 @@ impl ClientState {
             self.reset_resurrection_in_flight();
             self.killer_ocr_started = false;
             self.killer_ocr_pending = None;
+            self.killer_ocr_started_at = None;
             if hp > HP_SAFE_PERCENT {
                 self.latch_recovery_streak = self.latch_recovery_streak.saturating_add(1);
                 if self.latch_recovery_streak >= LATCH_RECOVERY_SCANS && self.death_latched {
@@ -715,6 +726,7 @@ impl ClientState {
             self.reset_resurrection_in_flight();
             self.killer_ocr_started = false;
             self.killer_ocr_pending = None;
+            self.killer_ocr_started_at = None;
             self.disconnect_seen_streak = 0;
         }
         self.last_pid = pid;
@@ -735,6 +747,7 @@ impl ClientState {
         self.reset_resurrection_in_flight();
         self.killer_ocr_started = false;
         self.killer_ocr_pending = None;
+        self.killer_ocr_started_at = None;
     }
 
     /// Пора ли проверять окно «Воскрешение» в этом скане: удержания нет —
@@ -749,6 +762,27 @@ impl ClientState {
             self.resurrection_stale_responses = self.resurrection_stale_responses.saturating_add(1);
         }
         self.resurrection_in_flight = false;
+    }
+
+    /// Сбрасывает зависший OCR-запрос убийцы: если WinRT не ответил за
+    /// `KILLER_OCR_TIMEOUT` с момента постановки запроса, follow-up уже не
+    /// доживёт — состояние очищается, чтобы `killer_ocr_started` не
+    /// блокировал следующий запуск OCR. Возвращает true, если состояние
+    /// было очищено.
+    fn expire_killer_ocr_timeout(&mut self, now: Instant) -> bool {
+        if self.killer_ocr_pending.is_none() {
+            return false;
+        }
+        let Some(started_at) = self.killer_ocr_started_at else {
+            return false;
+        };
+        if now.saturating_duration_since(started_at) <= KILLER_OCR_TIMEOUT {
+            return false;
+        }
+        self.killer_ocr_pending = None;
+        self.killer_ocr_started = false;
+        self.killer_ocr_started_at = None;
+        true
     }
 
     /// Сбрасывает взвод уведомления о дисконнекте (окно исчезло — следующее
@@ -875,6 +909,9 @@ fn fire_death_alert(
                                         request_id,
                                         pid: w.pid,
                                     });
+                                    // Отсчёт таймаута: если ответ не придёт за
+                                    // KILLER_OCR_TIMEOUT, запрос считается зависшим.
+                                    st.killer_ocr_started_at = Some(now);
                                 }
                                 Err(error) => {
                                     eprintln!("[OCR] не удалось поставить распознавание убийцы в очередь: {error}");
@@ -1455,6 +1492,7 @@ impl MonitorEngine {
             return;
         }
         st.killer_ocr_pending = None;
+        st.killer_ocr_started_at = None;
 
         let current_pid = win::find_l2_windows()
             .into_iter()
@@ -2331,6 +2369,18 @@ impl MonitorEngine {
     }
 
     fn scan_once(&mut self, now: Instant) {
+        // Таймаут зависшего OCR убийцы: WinRT `RecognizeAsync` может не
+        // ответить никогда — без таймаута follow-up висел бы вечно, а
+        // `killer_ocr_started` блокировал следующий запуск OCR. Проверка
+        // идёт в основном цикле сканирования, без внешних таймеров.
+        for (hwnd, st) in self.states.iter_mut() {
+            if st.expire_killer_ocr_timeout(now) {
+                eprintln!(
+                    "[OCR] таймаут распознавания убийцы (> {} c, окно 0x{hwnd:X}) — запрос сброшен, follow-up не будет отправлен",
+                    KILLER_OCR_TIMEOUT.as_secs()
+                );
+            }
+        }
         let windows = win::find_l2_windows();
         let cfg = self.shared.lock().map(|c| c.clone()).unwrap_or_default();
         let (scan_region, legacy_region) = (cfg.scan_region, cfg.hp_region);
@@ -2507,6 +2557,7 @@ impl MonitorEngine {
                 if window_gone {
                     st.reset_resurrection_in_flight();
                     st.killer_ocr_pending = None;
+                    st.killer_ocr_started_at = None;
                 }
                 let rearm_after = if window_gone {
                     CLOSED_REARM_SCANS
@@ -3156,6 +3207,47 @@ mod tests {
         assert!(killer_response_matches(Some(7), 7, 6088, Some(6088)));
         assert!(!killer_response_matches(Some(7), 7, 6088, Some(9001)));
         assert!(!killer_response_matches(Some(7), 7, 6088, None));
+    }
+
+    #[test]
+    fn killer_ocr_timeout_clears_stuck_pending() {
+        let started = Instant::now();
+        let mut st = ClientState::new();
+
+        // «Зависший» OCR: запрос поставлен 6 секунд назад, ответа нет.
+        st.killer_ocr_started = true;
+        st.killer_ocr_pending = Some(KillerOcrPending { request_id: 7, pid: 6088 });
+        st.killer_ocr_started_at = Some(started);
+        assert!(
+            st.expire_killer_ocr_timeout(started + Duration::from_secs(6)),
+            "запрос, зависший дольше таймаута, должен сбрасываться"
+        );
+        assert!(st.killer_ocr_pending.is_none(), "отложенный запрос очищен");
+        assert!(!st.killer_ocr_started, "флаг запуска OCR снят");
+        assert!(st.killer_ocr_started_at.is_none(), "время старта очищено");
+
+        // Свежий запрос (меньше таймаута) не трогается; ровно KILLER_OCR_TIMEOUT —
+        // это ещё не «больше таймаута».
+        st.killer_ocr_started = true;
+        st.killer_ocr_pending = Some(KillerOcrPending { request_id: 8, pid: 6088 });
+        st.killer_ocr_started_at = Some(started);
+        assert!(!st.expire_killer_ocr_timeout(started + Duration::from_secs(4)));
+        assert!(!st.expire_killer_ocr_timeout(started + KILLER_OCR_TIMEOUT));
+        assert!(st.killer_ocr_pending.is_some(), "свежий запрос не сброшен");
+        assert!(st.expire_killer_ocr_timeout(
+            started + KILLER_OCR_TIMEOUT + Duration::from_secs(1)
+        ));
+        assert!(st.killer_ocr_pending.is_none());
+
+        // Без времени старта сравнивать не с чем — таймаут не срабатывает.
+        let mut st2 = ClientState::new();
+        st2.killer_ocr_pending = Some(KillerOcrPending { request_id: 9, pid: 6089 });
+        assert!(!st2.expire_killer_ocr_timeout(started + Duration::from_secs(100)));
+
+        // Без отложенного запроса таймаут не срабатывает.
+        let mut st3 = ClientState::new();
+        st3.killer_ocr_started_at = Some(started);
+        assert!(!st3.expire_killer_ocr_timeout(started + Duration::from_secs(100)));
     }
 
     #[test]
