@@ -62,7 +62,9 @@ fn main() {
         ocr_language: startup.ocr_language.clone(),
     }));
 
-    let (tg_tx, tg_rx) = mpsc::channel::<TelegramRequest>();
+    // Telegram API обслуживается одним worker: неограниченная очередь могла
+    // накапливать скриншоты во время сетевого сбоя. 8 ожиданий + 1 активный запрос.
+    let (tg_tx, tg_rx) = mpsc::sync_channel::<TelegramRequest>(telegram::TELEGRAM_QUEUE_CAPACITY);
     let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
     let (ack_tx, ack_rx) = mpsc::channel::<TelegramResult>();
     // Тестовые события «смерти»: кнопка UI → фоновый монитор (пайплайн как у реальной тревоги).
