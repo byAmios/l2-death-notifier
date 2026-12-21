@@ -601,6 +601,13 @@ fn parse_chat_region(value: &serde_json::Value) -> Option<ScanRegion> {
 fn read_config(path: &Path) -> Option<StartupConfig> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    // Загружаем любой корректный JSON-объект, даже если в нём пока нет
+    // известных приложению ключей. Это сохраняет путь к исходному файлу:
+    // последующие записи смогут сохранить неизвестные/legacy-поля, а не
+    // создать новый config.json поверх существующего.
+    if !value.is_object() {
+        return None;
+    }
 
     let token = value
         .get("BotToken")
@@ -643,23 +650,6 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
 
     let token = if token.starts_with("PUT_") { String::new() } else { token };
     let chat_id = if chat_id.starts_with("PUT_") { String::new() } else { chat_id };
-    // Файл может содержать только пользовательские настройки, без Telegram
-    // и ручных областей. Не отбрасываем такие значения: иначе, например,
-    // включённый OCR убийцы или отключённый детектор дисконнекта теряются
-    // после перезапуска приложения.
-    let has_non_default_preferences = !enable_disconnect_detection
-        || min_alert_interval_sec != 300
-        || enable_killer_ocr
-        || ocr_language != "Авто";
-    if token.is_empty()
-        && chat_id.is_empty()
-        && scan_region.is_none()
-        && chat_region.is_none()
-        && hp_region.is_none()
-        && !has_non_default_preferences
-    {
-        return None;
-    }
     Some(StartupConfig {
         token,
         chat_id,
@@ -855,16 +845,45 @@ mod tests {
     }
 
     #[test]
-    fn invalid_scan_region_fractions_are_rejected() {
+    fn invalid_scan_region_fractions_are_rejected_without_discarding_config() {
         let path = temp_config("scan-invalid");
         std::fs::write(
             &path,
-            r#"{"scan_region":{"WindowTitle":"x","RelX":0.5,"RelY":0.5,"RelW":0,"RelH":0.2}}"#,
+            r#"{ "scan_region":{"WindowTitle":"x","RelX":0.5,"RelY":0.5,"RelW":0,"RelH":0.2} }"#,
         )
         .unwrap();
-        // Некорректные доли: область не загружается, файл без учётных данных
-        // считается пустым.
-        assert!(read_config(&path).is_none());
+        // Некорректная область игнорируется, но сам корректный JSON-объект
+        // остаётся загруженным, чтобы последующие записи не потеряли его ключи.
+        let cfg = read_config(&path).expect("valid JSON object must be retained");
+        assert!(cfg.scan_region.is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn empty_and_unknown_config_objects_are_loaded_and_preserved() {
+        let path = temp_config("unknown-only");
+        std::fs::write(
+            &path,
+            r#"{ "LegacySection": { "KeepThis": true }, "UnknownOption": 17 }"#,
+        )
+        .unwrap();
+
+        let cfg = read_config(&path).expect("valid config object must keep its source");
+        assert!(cfg.token.is_empty());
+        assert!(cfg.chat_id.is_empty());
+        assert!(cfg.scan_region.is_none());
+
+        // Обновление известных полей не должно удалять неизвестные/legacy-поля.
+        write_config(&path, "123:ABC", "456").unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["LegacySection"]["KeepThis"], true);
+        assert_eq!(value["UnknownOption"], 17);
+
+        std::fs::write(&path, "{}").unwrap();
+        let empty = read_config(&path).expect("empty object must also be retained");
+        assert!(empty.token.is_empty());
+        assert!(empty.chat_id.is_empty());
         cleanup(&path);
     }
 
