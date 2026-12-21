@@ -986,6 +986,7 @@ fn fire_alert(
     text: String,
     photo: Option<Arc<RawFrame>>,
     now: Instant,
+    expires_at: Option<Instant>,
 ) -> bool {
     let request_id = telegram::next_request_id();
     let req = TelegramRequest {
@@ -997,6 +998,7 @@ fn fire_alert(
         notify_monitor: true,
         client_key: Some(client_key),
         photo,
+        expires_at,
     };
     let queue_error = telegram::try_enqueue(tg_tx, req).err();
     let sent = queue_error.is_none();
@@ -1062,6 +1064,7 @@ fn fire_death_alert(
         text,
         photo,
         now,
+        None,
     );
     if sent && hp < 1.0 && enable_killer_ocr {
         try_queue_killer_ocr(ocr_request_tx, st, w, chat_region, ocr_language, now);
@@ -1625,6 +1628,7 @@ fn fire_disconnect(
     text: String,
     photo: Option<Arc<RawFrame>>,
     now: Instant,
+    expires_at: Option<Instant>,
 ) -> bool {
     let request_id = telegram::next_request_id();
     let req = TelegramRequest {
@@ -1636,6 +1640,7 @@ fn fire_disconnect(
         notify_monitor: true,
         client_key: Some(client_key),
         photo,
+        expires_at,
     };
     let queue_error = telegram::try_enqueue(tg_tx, req).err();
     let sent = queue_error.is_none();
@@ -2000,6 +2005,7 @@ impl MonitorEngine {
             notify_monitor: false,
             client_key: None,
             photo: None,
+            expires_at: None,
         };
         let request_id = request.id;
         if let Err(error) = telegram::try_enqueue(&self.tg_tx, request) {
@@ -2675,6 +2681,7 @@ impl MonitorEngine {
             caption,
             Some(photo),
             now,
+            Some(event.created + TEST_RETRY_TTL),
         );
         self.last_test_event = Some(event);
         let _ = self.ui_tx.send(UiEvent::TestDeathFired(TestDeathNotice {
@@ -2875,6 +2882,7 @@ impl MonitorEngine {
             caption,
             Some(photo),
             now,
+            Some(event.created + TEST_RETRY_TTL),
         );
         if !sent {
             eprintln!("[TEST] disconnect queue unavailable — retry in 5s");
@@ -3057,6 +3065,7 @@ impl MonitorEngine {
                                 text,
                                 Some(photo),
                                 now,
+                                None,
                             );
                         }
                     }
@@ -3463,6 +3472,7 @@ mod tests {
             notify_monitor: false,
             client_key: None,
             photo: None,
+            expires_at: None,
         }
     }
 
@@ -3484,6 +3494,7 @@ mod tests {
             "death".into(),
             None,
             now,
+            None,
         );
 
         assert!(!sent);
@@ -3515,6 +3526,7 @@ mod tests {
             "disconnect".into(),
             None,
             now,
+            None,
         );
 
         assert!(!sent);
@@ -3806,6 +3818,7 @@ mod tests {
             "alert".into(),
             None,
             now,
+            None,
         ));
         let request = rx.try_recv().expect("alert entered queue");
         assert_eq!(st.alert_request_id, Some(request.id));
@@ -3827,6 +3840,7 @@ mod tests {
             "disconnect".into(),
             None,
             now,
+            None,
         ));
         let request = rx.try_recv().expect("disconnect entered queue");
         assert_eq!(st.disconnect_request_id, Some(request.id));
