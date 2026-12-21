@@ -979,6 +979,11 @@ fn killer_ocr_attempt_due(st: &ClientState, now: Instant) -> bool {
         && st.killer_ocr_retry_at.is_none_or(|retry_at| now >= retry_at)
 }
 
+fn schedule_killer_ocr_retry(st: &mut ClientState, now: Instant) {
+    st.killer_ocr_attempts = st.killer_ocr_attempts.saturating_add(1);
+    st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+}
+
 fn try_queue_killer_ocr(
     ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
     st: &mut ClientState,
@@ -991,15 +996,18 @@ fn try_queue_killer_ocr(
         return;
     }
     let Some(region) = chat_region else {
+        // Настройка может быть добавлена пользователем во время текущей сессии:
+        // проверяем её периодически, не на каждом 100-мс скане.
+        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
         return;
     };
     let Some((cx, cy, cw, ch)) = resolve_chat_rect(w, region) else {
-        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        schedule_killer_ocr_retry(st, now);
         eprintln!("[OCR] область чата не подходит текущему окну или меньше 8×8 px");
         return;
     };
     let Some(img) = win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) else {
-        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        schedule_killer_ocr_retry(st, now);
         eprintln!("[OCR] захват области чата не удался; повтор будет выполнен позже");
         return;
     };
@@ -1022,8 +1030,7 @@ fn try_queue_killer_ocr(
             st.killer_ocr_retry_at = None;
         }
         Err(mpsc::TrySendError::Full(_)) => {
-            st.killer_ocr_attempts = st.killer_ocr_attempts.saturating_add(1);
-            st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+            schedule_killer_ocr_retry(st, now);
             eprintln!("[OCR] входная очередь занята — распознавание убийцы будет повторено позже");
         }
         Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -3754,6 +3761,24 @@ mod tests {
         let mut st3 = ClientState::new();
         st3.killer_ocr_started_at = Some(started);
         assert!(!st3.expire_killer_ocr_timeout(started + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn killer_ocr_capture_failures_stop_after_bounded_attempts() {
+        let start = Instant::now();
+        let mut st = ClientState::new();
+        for attempt in 0..KILLER_OCR_MAX_ATTEMPTS {
+            let now = start + Duration::from_secs(u64::from(attempt) * 3);
+            assert!(killer_ocr_attempt_due(&st, now));
+            schedule_killer_ocr_retry(&mut st, now);
+            assert!(!killer_ocr_attempt_due(&st, now + Duration::from_secs(1)));
+            if attempt + 1 < KILLER_OCR_MAX_ATTEMPTS {
+                assert!(killer_ocr_attempt_due(&st, now + KILLER_OCR_RETRY_INTERVAL));
+            } else {
+                assert!(!killer_ocr_attempt_due(&st, now + KILLER_OCR_RETRY_INTERVAL));
+            }
+        }
+        assert_eq!(st.killer_ocr_attempts, KILLER_OCR_MAX_ATTEMPTS);
     }
 
     #[test]
