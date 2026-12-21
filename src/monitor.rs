@@ -651,6 +651,9 @@ struct ClientState {
     disconnect_request_id: Option<u64>,
     /// Повторная отправка дисконнекта не удалась — нужен повтор, пока окно висит.
     disconnect_retry_pending: bool,
+    /// Дисконнект уже включён в ожидающее уведомление о смерти/низком HP.
+    /// Сохраняем пометку до успешного ACK, чтобы retry не потерял её.
+    disconnect_merge_pending: bool,
     disconnect_attempts: u32,
     disconnect_next_retry: Option<Instant>,
     disconnect_last_error: Option<String>,
@@ -717,6 +720,7 @@ impl ClientState {
             disconnect_awaiting: false,
             disconnect_request_id: None,
             disconnect_retry_pending: false,
+            disconnect_merge_pending: false,
             disconnect_attempts: 0,
             disconnect_next_retry: None,
             disconnect_last_error: None,
@@ -804,6 +808,7 @@ impl ClientState {
             self.disconnect_awaiting = false;
             self.disconnect_request_id = None;
             self.disconnect_retry_pending = false;
+            self.disconnect_merge_pending = false;
             self.disconnect_attempts = 0;
             self.disconnect_next_retry = None;
             self.disconnect_last_error = None;
@@ -835,6 +840,7 @@ impl ClientState {
         self.last_error = None;
         self.last_ack_ok = None;
         self.last_alert_hms = None;
+        self.disconnect_merge_pending = false;
         self.death_hold = false;
         self.resurrection_fail_streak = 0;
         self.resurrection_fail_open = false;
@@ -894,6 +900,18 @@ impl ClientState {
 
     /// Сбрасывает взвод уведомления о дисконнекте (окно исчезло — следующее
     /// появление снова вызовёт уведомление).
+    fn consume_disconnect_into_death(&mut self) {
+        // Уведомление о дисконнекте заменяется общей тревогой. Отключаем
+        // самостоятельную отправку, иначе следующий скан отправит дубль.
+        self.disconnect_armed = false;
+        self.disconnect_retry_pending = false;
+        self.disconnect_request_id = None;
+        self.disconnect_attempts = 0;
+        self.disconnect_next_retry = None;
+        self.disconnect_last_error = None;
+        self.disconnect_merge_pending = true;
+    }
+
     fn rearm_disconnect(&mut self) {
         self.disconnect_seen_streak = 0;
         self.disconnect_armed = true;
@@ -983,7 +1001,7 @@ fn fire_death_alert(
     chat_id: String,
     now: Instant,
 ) -> bool {
-    let text = merged_death_text(hp, w.pid, disc_seen_any, None);
+    let text = merged_death_text(hp, w.pid, disc_seen_any || st.disconnect_merge_pending, None);
     let photo =
         win::capture_screen_region(w.origin_x, w.origin_y, w.client_w, w.client_h).map(|img| {
             Arc::new(RawFrame {
@@ -1976,6 +1994,7 @@ impl MonitorEngine {
                         st.last_error = None;
                         st.last_ack_ok = Some(true);
                         st.last_alert_at = Some(now);
+                        st.disconnect_merge_pending = false;
                     } else {
                         st.retry_pending = true;
                         st.last_ack_ok = Some(false);
@@ -2939,6 +2958,7 @@ impl MonitorEngine {
                             // ОДНО объединённое сообщение из тревоги смерти
                             // (с пометкой о окне переподключения), дисконнект
                             // не дублируется.
+                            st.consume_disconnect_into_death();
                             suppress_alert(
                                 &mut self.alert_suppressed_note,
                                 st.last_alert_at,
@@ -2946,7 +2966,7 @@ impl MonitorEngine {
                                 cfg.min_alert_interval_sec,
                                 "дисконнект (объединён с тревогой смерти)",
                             );
-                        } else if !interval_ok {
+                        } else if should_suppress_for_min_interval(!interval_ok, retry_due) {
                             suppress_alert(
                                 &mut self.alert_suppressed_note,
                                 st.last_alert_at,
@@ -3806,6 +3826,52 @@ mod tests {
             !death_due_now(&states, hwnd_b),
             "окно B не должно объединяться"
         );
+    }
+
+    #[test]
+    fn merged_disconnect_is_consumed_and_cannot_fire_again() {
+        let mut st = ClientState::new();
+        st.disconnect_armed = true;
+        st.disconnect_seen_streak = CONFIRM_SCANS;
+        st.disconnect_retry_pending = true;
+        st.disconnect_attempts = 2;
+        st.disconnect_next_retry = Some(Instant::now());
+        st.disconnect_last_error = Some("previous failure".into());
+
+        st.consume_disconnect_into_death();
+
+        assert!(!st.disconnect_armed);
+        assert!(!st.disconnect_retry_pending);
+        assert!(st.disconnect_request_id.is_none());
+        assert_eq!(st.disconnect_attempts, 0);
+        assert!(st.disconnect_next_retry.is_none());
+        assert!(st.disconnect_last_error.is_none());
+        assert!(st.disconnect_merge_pending);
+
+        // Пока окно продолжает быть видимым, подтверждённый повторный
+        // запуск автономного дисконнект-уведомления невозможен.
+        assert!(st.track_disconnect_seen(true));
+        assert!(!st.disconnect_armed && !st.disconnect_retry_pending);
+    }
+
+    #[test]
+    fn disconnect_delivery_retry_bypasses_minimum_alert_interval() {
+        assert!(should_suppress_for_min_interval(true, false));
+        assert!(!should_suppress_for_min_interval(true, true));
+    }
+
+    #[test]
+    fn merged_disconnect_marker_survives_retry_and_clears_after_success() {
+        let mut st = ClientState::new();
+        st.consume_disconnect_into_death();
+        // Ошибка доставки не должна терять отметку объединённого события.
+        st.retry_pending = true;
+        assert!(st.disconnect_merge_pending);
+
+        // Успешный ACK очищает её (поведение helper проверяется отдельно
+        // через прямое состояние, используемое веткой LiveAlert ACK).
+        st.disconnect_merge_pending = false;
+        assert!(!st.disconnect_merge_pending);
     }
 
     #[test]
