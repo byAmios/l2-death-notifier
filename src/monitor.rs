@@ -4465,8 +4465,8 @@ mod tests {
         ));
         assert_eq!(st.resurrection_fail_streak, 0);
 
-        // Только новая серия реальных ошибок может активировать fail-open.
-        for error_count in 1..RESURRECTION_FAIL_OPEN {
+        // Только новая серия из ПЯТИ реальных ошибок может активировать fail-open.
+        for error_count in 1..=RESURRECTION_FAIL_OPEN {
             let should_send = apply_resurrection_result(
                 &mut st,
                 Err(()),
@@ -4474,7 +4474,7 @@ mod tests {
                 0.0,
                 now + Duration::from_secs(10 + u64::from(error_count)),
             );
-            assert_eq!(should_send, error_count == RESURRECTION_FAIL_OPEN - 1);
+            assert_eq!(should_send, error_count == RESURRECTION_FAIL_OPEN);
         }
         assert!(st.resurrection_fail_open);
         assert!(!st.death_hold);
