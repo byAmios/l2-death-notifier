@@ -255,7 +255,7 @@ fn encode_frame_jpeg(frame: &RawFrame) -> Result<Vec<u8>, String> {
         .checked_mul(3)
         .ok_or_else(|| "размер RGB-кадра переполнен".to_string())?;
     let mut rgb = Vec::with_capacity(rgb_capacity);
-    for px in frame.bgra.chunks_exact(4) {
+    for px in frame.bgra.chunks_exact(4).take(pixels) {
         rgb.extend_from_slice(&[px[2], px[1], px[0]]);
     }
     let mut out = Vec::new();
@@ -505,7 +505,7 @@ pub fn msg_test_disconnect_caption(info: &TestDisconnectInfo) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_retry_after, try_enqueue, TelegramQueueError, TelegramRequest, TgKind};
+    use super::{encode_frame_jpeg, parse_retry_after, try_enqueue, RawFrame, TelegramQueueError, TelegramRequest, TgKind};
     use std::sync::mpsc;
 
     fn test_request() -> TelegramRequest {
