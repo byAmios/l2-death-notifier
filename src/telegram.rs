@@ -16,7 +16,7 @@ static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum number of Telegram requests waiting behind the single worker.
 /// One additional request may be processed by the worker at any moment.
-pub const TELEGRAM_QUEUE_CAPACITY: usize = 8;
+pub const TELEGRAM_QUEUE_CAPACITY: usize = 4;
 
 /// Уникальный номер запроса для сопоставления ответа Telegram.
 pub fn next_request_id() -> u64 {
