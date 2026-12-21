@@ -650,6 +650,39 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
 
     let token = if token.starts_with("PUT_") { String::new() } else { token };
     let chat_id = if chat_id.starts_with("PUT_") { String::new() } else { chat_id };
+
+    // Пустой файл или файл только с известными настройками по умолчанию
+    // не должен перекрывать более полный config.json в рабочей папке.
+    // Неизвестные/legacy-ключи, напротив, считаются содержимым: сохраняем
+    // источник, чтобы последующие записи не удалили эти данные.
+    const KNOWN_KEYS: &[&str] = &[
+        "BotToken",
+        "ChatId",
+        "scan_region",
+        "HpRegion",
+        "EnableDisconnectDetection",
+        "MinAlertIntervalSec",
+        "EnableKillerOcr",
+        "ChatRegion",
+        "OcrLanguage",
+    ];
+    let has_unknown_keys = value
+        .as_object()
+        .is_some_and(|object| object.keys().any(|key| !KNOWN_KEYS.contains(&key.as_str())));
+    let has_non_default_preferences = !enable_disconnect_detection
+        || min_alert_interval_sec != 300
+        || enable_killer_ocr
+        || ocr_language != "Авто";
+    if token.is_empty()
+        && chat_id.is_empty()
+        && scan_region.is_none()
+        && chat_region.is_none()
+        && hp_region.is_none()
+        && !has_non_default_preferences
+        && !has_unknown_keys
+    {
+        return None;
+    }
     Some(StartupConfig {
         token,
         chat_id,
@@ -881,9 +914,20 @@ mod tests {
         assert_eq!(value["UnknownOption"], 17);
 
         std::fs::write(&path, "{}").unwrap();
-        let empty = read_config(&path).expect("empty object must also be retained");
-        assert!(empty.token.is_empty());
-        assert!(empty.chat_id.is_empty());
+        assert!(
+            read_config(&path).is_none(),
+            "empty config must not shadow a populated config in the working directory"
+        );
+
+        std::fs::write(
+            &path,
+            r#"{ "EnableDisconnectDetection": true, "MinAlertIntervalSec": 300, "EnableKillerOcr": false, "OcrLanguage": "Авто" }"#,
+        )
+        .unwrap();
+        assert!(
+            read_config(&path).is_none(),
+            "known default values are not a populated config"
+        );
         cleanup(&path);
     }
 
