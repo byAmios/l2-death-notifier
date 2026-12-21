@@ -66,8 +66,14 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Жёсткий предел на один вызов OCR: дольше — считаем движок зависшим.
+/// Жёсткий предел на один дочерний OCR-проход.
 const OCR_TIMEOUT: Duration = Duration::from_secs(6);
+/// Общий дедлайн одного recognize_text(), включая предобработку и оба прохода.
+/// 13 секунд оставляют запас до таймаутов монитора и не позволяют двум
+/// шестисекундным проходам перезапускать таймер друг друга.
+const OCR_TOTAL_TIMEOUT: Duration = Duration::from_secs(13);
+/// Максимальное время на закрытие pipe-потоков после завершения дерева процесса.
+const PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Шаблоны строк чата L2 о смерти (проверка без учёта регистра).
 const KILLER_PATTERNS: [&str; 6] = [
@@ -781,9 +787,10 @@ fn run_ocr_pass(
     factor: f64,
     lang: &str,
     bmp: &[u8],
+    deadline: std::time::Instant,
 ) -> Result<OcrPass, String> {
     let script = build_ocr_script(prep, w, h, proc_w, proc_h, factor, lang);
-    run_ocr_script(&script, bmp, lang)
+    run_ocr_script(&script, bmp, lang, deadline)
 }
 
 /// Основной производственный путь: запускает OCR-скрипт PowerShell на готовом
@@ -793,7 +800,12 @@ fn run_ocr_pass(
 /// ([`run_process_with_stdin`]: дедлайн + принудительное завершение + Job
 /// Object) — зависание WinRT не блокирует приложение. Ошибка процесса → Err с
 /// диагностикой (HRESULT и т.п.).
-fn run_ocr_script(script: &str, bmp: &[u8], lang: &str) -> Result<OcrPass, String> {
+fn run_ocr_script(
+    script: &str,
+    bmp: &[u8],
+    lang: &str,
+    deadline: std::time::Instant,
+) -> Result<OcrPass, String> {
     // stdin: [4 байта длины скрипта][скрипт UTF-8][BMP кадра]. Bootstrap
     // дочитает скрипт, а сам скрипт — остаток (BMP) из того же потока.
     let mut payload: Vec<u8> = Vec::with_capacity(4 + script.len() + bmp.len());
@@ -808,7 +820,14 @@ fn run_ocr_script(script: &str, bmp: &[u8], lang: &str) -> Result<OcrPass, Strin
         "-EncodedCommand",
         base64_utf16le(OCR_BOOTSTRAP).as_str(),
     ]);
-    let (out, _pid) = run_process_with_stdin(cmd, payload, OCR_TIMEOUT)
+    // Один общий дедлайн охватывает все проходы recognize_text(). Каждый
+    // отдельный PowerShell-процесс дополнительно ограничен OCR_TIMEOUT.
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return Err("OCR: общий дедлайн запроса истёк до запуска процесса".into());
+    }
+    let pass_deadline = deadline.min(now + OCR_TIMEOUT);
+    let (out, _pid) = run_process_with_stdin_until(cmd, payload, pass_deadline)
         .map_err(|(err, _)| err)?;
     if out.status.success() {
         // Пустой текст — НЕ ошибка движка, а просто пустой результат OCR.
@@ -914,6 +933,7 @@ fn build_ocr_script(
 /// просто пропускает строку «Убийца».
 pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<OcrOutcome, String> {
     let started = std::time::Instant::now();
+    let deadline = started + OCR_TOTAL_TIMEOUT;
     if w < 8 || h < 8 {
         return Err("область чата слишком мала для OCR".into());
     }
@@ -921,6 +941,9 @@ pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<Ocr
     // затем апскейл 2-3x и белое поле 16 px. На выходе — ровно тот кадр,
     // который уйдёт в Windows OCR (и он же показывается превью в UI).
     let prep = preprocess_bgra(bgra, w, h);
+    if std::time::Instant::now() >= deadline {
+        return Err("OCR: общий дедлайн истёк во время предобработки".into());
+    }
     // Валидация: если предобработка стёрла текст (не-белых пикселей <1%) —
     // кадр в OCR НЕ отдаём, возвращаем понятную ошибку со статистикой.
     if prep.nonwhite_pct < 1.0 {
@@ -940,7 +963,10 @@ pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<Ocr
     // Кадр → BMP в памяти (без файла) → stdin дочернего процесса.
     let bmp = encode_bmp(&frame, proc_w, proc_h)?;
     let preview = (frame, proc_w, proc_h);
-    let pass_res = run_ocr_pass(&prep, w, h, proc_w, proc_h, factor, lang, &bmp);
+    if std::time::Instant::now() >= deadline {
+        return Err("OCR: общий дедлайн истёк до запуска первого прохода".into());
+    }
+    let pass_res = run_ocr_pass(&prep, w, h, proc_w, proc_h, factor, lang, &bmp, deadline);
     // Буфер BMP больше не нужен — освобождаем память сразу после вызова.
     drop(bmp);
     match pass_res {
@@ -951,31 +977,42 @@ pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<Ocr
             // символов) — прогоняем альтернативный кадр (max-канал, p0.5..p95,
             // 2x) и выбираем результат с меньшим мусором и структурой урона.
             let (garb1, nonws1) = garbage_stats(&best.engines);
-            if garb1 >= 6 && garb1 * 100 >= nonws1.max(1) * 5 {
+            if garb1 >= 6
+                && garb1 * 100 >= nonws1.max(1) * 5
+                && std::time::Instant::now() < deadline
+            {
                 let prep2 = preprocess_bgra_alt(bgra, w, h);
-                if prep2.nonwhite_pct >= 1.0 && prep2.dark_pct <= 90.0 {
+                if prep2.nonwhite_pct >= 1.0
+                    && prep2.dark_pct <= 90.0
+                    && std::time::Instant::now() < deadline
+                {
                     let (frame2, pw2, ph2, f2) =
                         upscale_and_pad_factor(&prep2.pixels, w, h, Some(2.0));
                     if let Ok(bmp2) = encode_bmp(&frame2, pw2, ph2) {
-                        let pass2 =
-                            run_ocr_pass(&prep2, w, h, pw2, ph2, f2, lang, &bmp2);
-                        drop(bmp2);
-                        if let Ok(p2) = pass2 {
-                            let s1 = result_score(&best.engines);
-                            let s2 = result_score(&p2.engines);
-                            eprintln!(
-                                "[OCR] доп. проход (alt 2x): мусор {}→{}, оценка {:?}→{:?}",
-                                garb1,
-                                garbage_stats(&p2.engines).0,
-                                s1,
-                                s2
+                        // Альтернативный проход использует остаток того же
+                        // дедлайна, а не получает новые шесть секунд.
+                        if std::time::Instant::now() < deadline {
+                            let pass2 = run_ocr_pass(
+                                &prep2, w, h, pw2, ph2, f2, lang, &bmp2, deadline,
                             );
-                            if s2 > s1 {
-                                best = p2;
-                                best_preview = (frame2, pw2, ph2);
-                                best_stats = prep2.stats.clone();
+                            if let Ok(p2) = pass2 {
+                                let s1 = result_score(&best.engines);
+                                let s2 = result_score(&p2.engines);
+                                eprintln!(
+                                    "[OCR] доп. проход (alt 2x): мусор {}→{}, оценка {:?}→{:?}",
+                                    garb1,
+                                    garbage_stats(&p2.engines).0,
+                                    s1,
+                                    s2
+                                );
+                                if s2 > s1 {
+                                    best = p2;
+                                    best_preview = (frame2, pw2, ph2);
+                                    best_stats = prep2.stats.clone();
+                                }
                             }
                         }
+                        drop(bmp2);
                     }
                 }
             }
@@ -1016,15 +1053,24 @@ pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<Ocr
 }
 
 mod job_object {
-    //! Job Object (Windows): гарантирует, что дерево дочернего процесса
-    //! умрёт при закрытии дескриптора задачи родителем
-    //! (`KILL_ON_JOB_CLOSE`), в том числе если родитель завершится аварийно.
-    //! Best-effort: при любой неудаче возвращаем `None` —ocr работает без
-    //! задачи, таймаут + `kill()` остаются в силе.
+    //! Windows Job Object с KILL_ON_JOB_CLOSE. Используется расширенная
+    //! структура информации (класс 9), а процесс открывается с правами,
+    //! необходимыми для AssignProcessToJobObject.
 
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
-    const JOB_OBJECT_BASIC_LIMIT_INFORMATION: i32 = 2;
+    const PROCESS_TERMINATE: u32 = 0x0001;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
 
     #[repr(C)]
     struct BasicLimitInformation {
@@ -1037,6 +1083,16 @@ mod job_object {
         affinity: usize,
         priority_class: u32,
         scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct ExtendedLimitInformation {
+        basic_limit_information: BasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
     }
 
     extern "system" {
@@ -1056,12 +1112,46 @@ mod job_object {
         ) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+        fn QueryInformationJobObject(
+            job: *mut core::ffi::c_void,
+            class: i32,
+            info: *mut core::ffi::c_void,
+            length: u32,
+            returned_length: *mut u32,
+        ) -> i32;
     }
 
-    ///Guard, удерживающий дескриптор задачи: при drop (закрытие) всё дерево
-    /// процессов задачи убивается (`KILL_ON_JOB_CLOSE`).
+    fn last_error(operation: &str) -> String {
+        // GetLastError вызывается сразу после неудачного WinAPI-вызова.
+        let code = unsafe { GetLastError() };
+        format!("{operation}: Win32 error {code}")
+    }
+
+    /// Guard удерживает Job Object. При Drop закрытие последнего handle
+    /// завершает все процессы, входящие в задачу.
     pub struct JobGuard {
         job: *mut core::ffi::c_void,
+    }
+
+    impl JobGuard {
+        #[cfg(test)]
+        pub fn kill_on_close_enabled(&self) -> Result<bool, String> {
+            let mut info: ExtendedLimitInformation = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &mut info as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<ExtendedLimitInformation>() as u32,
+                    core::ptr::null_mut(),
+                )
+            } != 0;
+            if !ok {
+                return Err(last_error("QueryInformationJobObject"));
+            }
+            Ok(info.basic_limit_information.limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0)
+        }
     }
 
     impl Drop for JobGuard {
@@ -1072,47 +1162,71 @@ mod job_object {
         }
     }
 
-    /// Создаёт задачу с `KILL_ON_JOB_CLOSE` и помещает в неё процесс `pid`.
-    /// При любой неудаче возвращает `None` (вызывающий работает без задачи).
-    pub fn create_and_assign(pid: u32) -> Option<JobGuard> {
+    /// Создаёт Job Object с KILL_ON_JOB_CLOSE и назначает дочерний процесс.
+    /// При ошибке возвращает Win32-код; вызывающий код обязан вывести
+    /// предупреждение и сохранить прямой kill/wait как резервный путь.
+    pub fn create_and_assign(pid: u32) -> Result<JobGuard, String> {
         unsafe {
             let job = CreateJobObjectW(core::ptr::null(), core::ptr::null());
             if job.is_null() {
-                return None;
+                return Err(last_error("CreateJobObjectW"));
             }
-            let info = BasicLimitInformation {
-                per_process_user_time_limit: 0,
-                per_job_user_time_limit: 0,
-                limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                minimum_working_set_size: 0,
-                maximum_working_set_size: 0,
-                active_process_limit: 0,
-                affinity: 0,
-                priority_class: 0,
-                scheduling_class: 0,
+
+            let info = ExtendedLimitInformation {
+                basic_limit_information: BasicLimitInformation {
+                    per_process_user_time_limit: 0,
+                    per_job_user_time_limit: 0,
+                    limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    minimum_working_set_size: 0,
+                    maximum_working_set_size: 0,
+                    active_process_limit: 0,
+                    affinity: 0,
+                    priority_class: 0,
+                    scheduling_class: 0,
+                },
+                io_info: IoCounters {
+                    read_operation_count: 0,
+                    write_operation_count: 0,
+                    other_operation_count: 0,
+                    read_transfer_count: 0,
+                    write_transfer_count: 0,
+                    other_transfer_count: 0,
+                },
+                process_memory_limit: 0,
+                job_memory_limit: 0,
+                peak_process_memory_used: 0,
+                peak_job_memory_used: 0,
             };
+
             let ok = SetInformationJobObject(
                 job,
-                JOB_OBJECT_BASIC_LIMIT_INFORMATION,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                 &info as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<BasicLimitInformation>() as u32,
+                std::mem::size_of::<ExtendedLimitInformation>() as u32,
             ) != 0;
             if !ok {
+                let error = last_error("SetInformationJobObject");
                 CloseHandle(job);
-                return None;
+                return Err(error);
             }
-            let proc = OpenProcess(PROCESS_SET_QUOTA, 0, pid);
-            if proc.is_null() {
+
+            let access = PROCESS_SET_QUOTA | PROCESS_TERMINATE;
+            let process = OpenProcess(access, 0, pid);
+            if process.is_null() {
+                let error = last_error("OpenProcess для Job Object");
                 CloseHandle(job);
-                return None;
+                return Err(error);
             }
-            if AssignProcessToJobObject(job, proc) == 0 {
-                CloseHandle(proc);
+
+            if AssignProcessToJobObject(job, process) == 0 {
+                let error = last_error("AssignProcessToJobObject");
+                CloseHandle(process);
                 CloseHandle(job);
-                return None;
+                return Err(error);
             }
-            CloseHandle(proc);
-            Some(JobGuard { job })
+
+            CloseHandle(process);
+            Ok(JobGuard { job })
         }
     }
 }
@@ -1137,25 +1251,95 @@ fn abort_child(mut child: std::process::Child, pid: u32, msg: &str) -> (String, 
 /// процессов задачи будет убито (best-effort: при неудаче работаем без задачи —
 /// таймаут + `kill()` остаются в силе). Возвращает `(Output, pid)`; при ошибке
 /// — `(сообщение, pid)` (pid=0, если процесс не был запущен).
+/// Pipe-потоки дочернего OCR. Хранятся вместе, чтобы каждый путь завершения
+/// процесса выполнил одну и ту же очистку.
+struct ProcessIo {
+    stdout_rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+    stderr_rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+    stdin_writer: std::thread::JoinHandle<()>,
+    stdout_reader: std::thread::JoinHandle<()>,
+    stderr_reader: std::thread::JoinHandle<()>,
+}
+
+/// Вызывается только после завершения процесса и закрытия Job Object: к этому
+/// моменту все writer/reader endpoints со стороны дерева процессов закрыты.
+fn collect_process_output(io: ProcessIo) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let ProcessIo {
+        stdout_rx,
+        stderr_rx,
+        stdin_writer,
+        stdout_reader,
+        stderr_reader,
+    } = io;
+
+    // Процесс уже завершён, поэтому writer должен получить EOF/BrokenPipe.
+    // Сохраняем и join-им его handle, не оставляя бесконтрольный поток.
+    stdin_writer
+        .join()
+        .map_err(|_| "поток записи stdin OCR завершился аварийно".to_string())?;
+
+    let drain_deadline = std::time::Instant::now() + PROCESS_OUTPUT_DRAIN_TIMEOUT;
+    let stdout_wait = drain_deadline.saturating_duration_since(std::time::Instant::now());
+    let stdout = stdout_rx
+        .recv_timeout(stdout_wait)
+        .map_err(|_| "таймаут закрытия stdout процесса OCR".to_string())??;
+
+    let stderr_wait = drain_deadline.saturating_duration_since(std::time::Instant::now());
+    let stderr = stderr_rx
+        .recv_timeout(stderr_wait)
+        .map_err(|_| "таймаут закрытия stderr процесса OCR".to_string())??;
+
+    stdout_reader
+        .join()
+        .map_err(|_| "поток чтения stdout OCR завершился аварийно".to_string())?;
+    stderr_reader
+        .join()
+        .map_err(|_| "поток чтения stderr OCR завершился аварийно".to_string())?;
+
+    Ok((stdout, stderr))
+}
+
+/// Совместимая обёртка для тестов и коротких вызовов с относительным таймаутом.
 fn run_process_with_stdin(
-    mut cmd: std::process::Command,
+    cmd: std::process::Command,
     stdin_payload: Vec<u8>,
     timeout: Duration,
+) -> Result<(std::process::Output, u32), (String, u32)> {
+    run_process_with_stdin_until(cmd, stdin_payload, std::time::Instant::now() + timeout)
+}
+
+/// Запускает дочерний PowerShell до абсолютного дедлайна. Один дедлайн
+/// ограничивает spawn/выполнение процесса; после его завершения все процессы
+/// Job Object закрываются до ожидания EOF от stdout/stderr.
+fn run_process_with_stdin_until(
+    mut cmd: std::process::Command,
+    stdin_payload: Vec<u8>,
+    deadline: std::time::Instant,
 ) -> Result<(std::process::Output, u32), (String, u32)> {
     use std::os::windows::process::CommandExt;
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW — окно не мигает
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => return Err((format!("запуск процесса OCR: {e}"), 0)),
     };
     let pid = child.id();
-    // Job Object KILL_ON_JOB_CLOSE: дерево дочернего процесса будет убито при
-    // закрытии дескриптора задачи (в т.ч. при аварийном завершении родителя).
-    let _job = job_object::create_and_assign(pid);
-    let deadline = std::time::Instant::now() + timeout;
+
+    // Назначение Job Object не считается успешным молча. При отказе остаётся
+    // прямой kill/wait для PowerShell, но лог явно показывает, что защита
+    // дерева процессов недоступна на этой системе.
+    let mut job = match job_object::create_and_assign(pid) {
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            eprintln!(
+                "[OCR] не удалось назначить PowerShell pid={pid} в Job Object: {error}; используется прямой kill/wait"
+            );
+            None
+        }
+    };
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1163,82 +1347,102 @@ fn run_process_with_stdin(
     let (mut child_stdout, mut child_stderr, mut child_stdin) =
         match (stdout_pipe, stderr_pipe, stdin_pipe) {
             (Some(o), Some(e), Some(i)) => (o, e, i),
-            _ => return Err(abort_child(child, pid, "каналы процесса OCR недоступны")),
+            _ => {
+                let result = abort_child(child, pid, "каналы процесса OCR недоступны");
+                drop(job.take());
+                return Err(result);
+            }
         };
-    // Пишем stdin в отдельном потоке: основной поток тем временем вычитывает
-    // stdout/stderr (иначе дедлок на большом BMP). drop закрывает stdin →
-    // дочерний процесс видит EOF и дочитывает кадр.
-    std::thread::spawn(move || {
-        use std::io::Write;
-        let _ = child_stdin.write_all(&stdin_payload);
-    });
+
+    let stdin_writer = std::thread::Builder::new()
+        .name("ocr-stdin".into())
+        .spawn(move || {
+            use std::io::Write;
+            if let Err(error) = child_stdin.write_all(&stdin_payload) {
+                // BrokenPipe ожидаем, если PowerShell завершился раньше записи.
+                eprintln!("[OCR] запись stdin завершилась: {error}");
+            }
+        })
+        .map_err(|error| {
+            let result = abort_child(child, pid, &format!("не удалось запустить writer stdin: {error}"));
+            drop(job.take());
+            result
+        })?;
 
     let (stdout_tx, stdout_rx) = mpsc::channel();
-    let stdout_reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        let result = child_stdout
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-            .map_err(|e| format!("чтение stdout процесса OCR: {e}"));
-        let _ = stdout_tx.send(result);
-    });
-    let (stderr_tx, stderr_rx) = mpsc::channel();
-    let stderr_reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        let result = child_stderr
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-            .map_err(|e| format!("чтение stderr процесса OCR: {e}"));
-        let _ = stderr_tx.send(result);
-    });
+    let stdout_reader = std::thread::Builder::new()
+        .name("ocr-stdout".into())
+        .spawn(move || {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            let result = child_stdout
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+                .map_err(|e| format!("чтение stdout процесса OCR: {e}"));
+            let _ = stdout_tx.send(result);
+        })
+        .expect("не удалось создать поток чтения stdout OCR");
 
-    let collect_output = || {
-        let stdout = stdout_rx.recv();
-        let stderr = stderr_rx.recv();
-        let stdout_joined = stdout_reader.join();
-        let stderr_joined = stderr_reader.join();
-        match (stdout, stderr, stdout_joined, stderr_joined) {
-            (Ok(Ok(stdout)), Ok(Ok(stderr)), Ok(()), Ok(())) => Ok((stdout, stderr)),
-            (Err(_), _, _, _) => Err("канал stdout процесса OCR закрыт".to_string()),
-            (_, Err(_), _, _) => Err("канал stderr процесса OCR закрыт".to_string()),
-            (Ok(Err(e)), _, _, _) => Err(e),
-            (_, Ok(Err(e)), _, _) => Err(e),
-            (_, _, Err(_), _) => {
-                Err("поток чтения stdout процесса OCR завершился с ошибкой".into())
-            }
-            (_, _, _, Err(_)) => {
-                Err("поток чтения stderr процесса OCR завершился с ошибкой".into())
-            }
-        }
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let stderr_reader = std::thread::Builder::new()
+        .name("ocr-stderr".into())
+        .spawn(move || {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            let result = child_stderr
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+                .map_err(|e| format!("чтение stderr процесса OCR: {e}"));
+            let _ = stderr_tx.send(result);
+        })
+        .expect("не удалось создать поток чтения stderr OCR");
+
+    let io = ProcessIo {
+        stdout_rx,
+        stderr_rx,
+        stdin_writer,
+        stdout_reader,
+        stderr_reader,
     };
+
+    if std::time::Instant::now() >= deadline {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(job.take());
+        let _ = collect_process_output(io);
+        return Err(("OCR timeout: дедлайн истёк во время запуска процесса".into(), pid));
+    }
 
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
             }
             Ok(None) => {
-                // Дедлайн истёк: принудительно завершаем зависший дочерний
-                // процесс. kill() (TerminateProcess) + wait() гарантируют
-                // захват процесса и освобождение его дескрипторов; Job Object
-                // (если создан) добивает всё дерево при закрытии дескриптора.
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = collect_output();
+                // Закрытие Job Object убивает потомков, которые могли удерживать
+                // унаследованные pipe handles, прежде чем читать EOF.
+                drop(job.take());
+                let _ = collect_process_output(io);
                 return Err(("OCR timeout: процесс остановлен".to_string(), pid));
             }
-            Err(e) => {
+            Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = collect_output();
-                return Err((format!("ожидание процесса OCR: {e}"), pid));
+                drop(job.take());
+                let _ = collect_process_output(io);
+                return Err((format!("ожидание процесса OCR: {error}"), pid));
             }
         }
     };
-    let (stdout, stderr) = collect_output().map_err(|e| (e, pid))?;
+
+    // Даже при штатном выходе закрываем задачу до чтения pipe EOF: фоновый
+    // потомок PowerShell не должен удерживать stdout/stderr и блокировать сбор.
+    drop(job.take());
+    let (stdout, stderr) = collect_process_output(io).map_err(|error| (error, pid))?;
     Ok((
         std::process::Output {
             status,
@@ -2688,6 +2892,46 @@ mod tests {
             process_is_dead(pid),
             "зависший дочерний процесс pid={pid} должен быть убит"
         );
+    }
+
+    #[test]
+    fn job_object_kill_on_close_terminates_process_tree() {
+        use std::io::BufRead;
+        use std::os::windows::process::CommandExt;
+
+        // Родитель сначала ждёт, чтобы тест успел назначить его в Job Object,
+        // затем запускает потомка и печатает PID. Потомок наследует членство
+        // в Job Object; закрытие JobGuard обязано завершить обоих.
+        let script = "$child = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 300' -PassThru; [Console]::Out.WriteLine($child.Id); [Console]::Out.Flush(); Start-Sleep -Seconds 300";
+        let mut command = std::process::Command::new("powershell");
+        command
+            .args(["-NoProfile", "-Command", script])
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut parent = command.spawn().expect("запустить PowerShell parent");
+        let parent_pid = parent.id();
+        let job = job_object::create_and_assign(parent_pid)
+            .expect("Job Object должен создаться и назначить parent");
+        assert!(
+            job.kill_on_close_enabled().expect("QueryInformationJobObject"),
+            "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE должен быть установлен"
+        );
+
+        let stdout = parent.stdout.take().expect("stdout parent");
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut child_pid_line = String::new();
+        reader
+            .read_line(&mut child_pid_line)
+            .expect("получить PID дочернего PowerShell");
+        let child_pid: u32 = child_pid_line.trim().parse().expect("валидный PID потомка");
+        assert!(child_pid > 0);
+
+        drop(job);
+        let _ = parent.wait();
+        assert!(process_is_dead(parent_pid), "parent должен завершиться при закрытии Job");
+        assert!(process_is_dead(child_pid), "потомок должен завершиться при закрытии Job");
     }
 
     #[test]
