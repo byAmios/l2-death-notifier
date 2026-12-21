@@ -2832,6 +2832,14 @@ impl MonitorEngine {
             }
         }
         let windows = win::find_l2_windows();
+        // Синхронизируем PID до детектора дисконнекта: HWND может быть
+        // переиспользован новым процессом, и старое состояние не должно
+        // влиять на решения этого же скана (включая cooldown и disconnect).
+        for window in &windows {
+            if let Some(st) = self.states.get_mut(&window.hwnd) {
+                st.note_pid(window.pid);
+            }
+        }
         let cfg = self.shared.lock().map(|c| c.clone()).unwrap_or_default();
         let (scan_region, legacy_region) = (cfg.scan_region, cfg.hp_region);
 
