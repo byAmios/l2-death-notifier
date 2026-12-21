@@ -515,7 +515,7 @@ pub fn msg_test_disconnect_caption(info: &TestDisconnectInfo) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_retry_after, try_enqueue, TelegramQueueError, TelegramRequest, TgKind};
+    use super::{classify_response_failure, parse_retry_after, try_enqueue, RawFrame, TgError, TelegramQueueError, TelegramRequest, TgKind};
     use std::sync::mpsc;
 
     fn test_request() -> TelegramRequest {
