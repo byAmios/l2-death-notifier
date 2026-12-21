@@ -1993,54 +1993,99 @@ impl MonitorEngine {
             return;
         };
 
+        st.killer_followup_pending = Some(KillerFollowUpPending {
+            text: killer_follow_up_text(&name, pending.pid),
+            request_id: None,
+            attempts: 0,
+            next_retry: Some(now),
+        });
         let cfg = self.shared.lock().map(|c| c.clone()).unwrap_or_default();
-        let token = cfg.token.trim().to_string();
-        let chat_id = cfg.chat_id.trim().to_string();
-        if token.is_empty() || chat_id.is_empty() {
-            eprintln!("[OCR] имя убийцы распознано, но follow-up не отправлен: не заданы токен бота или Chat ID");
+        self.try_send_killer_followup(hwnd, now, &cfg.token, &cfg.chat_id);
+    }
+
+    /// Отправляет уже распознанный текст убийцы. В отличие от OCR-повтора,
+    /// сетевой retry повторно использует тот же текст и не зависит от того,
+    /// осталась ли строка в чате игры.
+    fn try_send_killer_followup(
+        &mut self,
+        hwnd: usize,
+        now: Instant,
+        token: &str,
+        chat_id: &str,
+    ) {
+        let Some(pending) = self
+            .states
+            .get(&hwnd)
+            .and_then(|st| st.killer_followup_pending.as_ref())
+        else {
+            return;
+        };
+        if pending.request_id.is_some()
+            || pending.attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS
+            || pending.next_retry.is_some_and(|deadline| now < deadline)
+        {
             return;
         }
-        let request = TelegramRequest {
-            id: telegram::next_request_id(),
-            kind: TgKind::KillerFollowUp,
-            token,
-            chat_id,
-            text: killer_follow_up_text(&name, pending.pid),
-            notify_monitor: false,
-            client_key: None,
-            photo: None,
-        };
-        let request_id = request.id;
-        if let Err(error) = telegram::try_enqueue(&self.tg_tx, request) {
-            let message = error.user_message().to_string();
-            match error {
-                telegram::TelegramQueueError::Full => {
-                    // Имя уже распознано, но очередь временно заполнена.
-                    // Повторно снимаем чат через существующий bounded retry,
-                    // чтобы не потерять follow-up под нагрузкой нескольких клиентов.
-                    if schedule_killer_ocr_result_retry(st, now) {
-                        eprintln!(
-                            "[OCR] очередь Telegram заполнена; повтор OCR убийцы через {} с (попытка {}/{})",
-                            KILLER_OCR_RETRY_INTERVAL.as_secs(),
-                            st.killer_ocr_attempts,
-                            KILLER_OCR_MAX_ATTEMPTS
-                        );
-                    }
-                }
-                telegram::TelegramQueueError::Disconnected => {
-                    // Worker завершился: очередь уже не восстановится в этой
-                    // сессии, поэтому не запускаем бессмысленные OCR-повторы.
-                    st.killer_ocr_started = true;
-                    st.killer_ocr_attempts = KILLER_OCR_MAX_ATTEMPTS;
-                    st.killer_ocr_retry_at = None;
+
+        if token.trim().is_empty() || chat_id.trim().is_empty() {
+            if let Some(st) = self.states.get_mut(&hwnd) {
+                if let Some(pending) = st.killer_followup_pending.as_mut() {
+                    pending.next_retry = Some(now + Duration::from_secs(5));
                 }
             }
-            eprintln!("[OCR] не удалось поставить follow-up об убийце в очередь Telegram: {message}");
+            return;
+        }
+
+        let request_id = telegram::next_request_id();
+        let request = TelegramRequest {
+            id: request_id,
+            kind: TgKind::KillerFollowUp,
+            token: token.trim().to_string(),
+            chat_id: chat_id.trim().to_string(),
+            text: pending.text.clone(),
+            notify_monitor: true,
+            client_key: Some(hwnd),
+            photo: None,
+        };
+        let enqueue_result = telegram::try_enqueue(&self.tg_tx, request);
+
+        let mut give_up = false;
+        if let Some(st) = self.states.get_mut(&hwnd) {
+            if let Some(pending) = st.killer_followup_pending.as_mut() {
+                match enqueue_result {
+                    Ok(()) => {
+                        pending.request_id = Some(request_id);
+                        pending.attempts = pending.attempts.saturating_add(1);
+                        pending.next_retry = None;
+                    }
+                    Err(telegram::TelegramQueueError::Full) => {
+                        pending.attempts = pending.attempts.saturating_add(1);
+                        if pending.attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
+                            give_up = true;
+                        } else {
+                            pending.next_retry = Some(now + KILLER_FOLLOWUP_RETRY_INTERVAL);
+                        }
+                    }
+                    Err(telegram::TelegramQueueError::Disconnected) => {
+                        give_up = true;
+                    }
+                }
+            }
+            if give_up {
+                st.killer_followup_pending = None;
+            }
+        }
+
+        if let Err(error) = enqueue_result {
+            eprintln!(
+                "[OCR] не удалось поставить распознанного убийцу в очередь Telegram: {}",
+                error.user_message()
+            );
             let _ = self.ui_tx.send(UiEvent::Telegram(TelegramResult {
                 id: request_id,
                 kind: TgKind::KillerFollowUp,
                 ok: false,
-                error: Some(message),
+                error: Some(error.user_message().to_string()),
                 retry_after: None,
                 notify_monitor: false,
                 client_key: None,
@@ -2076,6 +2121,36 @@ impl MonitorEngine {
                             res.error
                                 .clone()
                                 .unwrap_or_else(|| "неизвестная ошибка Telegram".into()),
+                        );
+                    }
+                }
+                (TgKind::KillerFollowUp, Some(hwnd)) => {
+                    let Some(st) = self.states.get_mut(&hwnd) else {
+                        continue;
+                    };
+                    let Some(pending) = st.killer_followup_pending.as_mut() else {
+                        continue;
+                    };
+                    if pending.request_id != Some(res.id) {
+                        continue;
+                    }
+                    pending.request_id = None;
+                    if res.ok || pending.attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
+                        st.killer_followup_pending = None;
+                        if res.ok {
+                            eprintln!("[OCR] killer follow-up delivered (hwnd 0x{:X})", hwnd);
+                        } else {
+                            eprintln!(
+                                "[OCR] killer follow-up stopped after {} attempts (hwnd 0x{:X})",
+                                pending.attempts, hwnd
+                            );
+                        }
+                    } else {
+                        pending.next_retry =
+                            Some(now + retry_delay(res.retry_after, u32::from(pending.attempts)));
+                        eprintln!(
+                            "[OCR] killer follow-up delivery failed; retry scheduled for attempt {}",
+                            pending.attempts.saturating_add(1)
                         );
                     }
                 }
