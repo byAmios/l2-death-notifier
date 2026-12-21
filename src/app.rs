@@ -541,7 +541,12 @@ impl L2NotifierApp {
             },
         };
 
-        match config::save_settings(&token, &chat_id, self.config_source.as_deref()) {
+        match config::save_settings_with_interval(
+            &token,
+            &chat_id,
+            interval,
+            self.config_source.as_deref(),
+        ) {
             Ok(path) => {
                 self.token = token;
                 self.chat_id = chat_id;
@@ -551,16 +556,8 @@ impl L2NotifierApp {
                     ok: true,
                     text: format!("Сохранено в {}", path.display()),
                 });
-                // Минимальный интервал между тревогами — тем же файлом.
-                if let Err(err) =
-                    config::save_min_alert_interval(interval, self.config_source.as_deref())
-                {
-                    self.save_feedback = Some(SaveOutcome { ok: false, text: err });
-                    return;
-                }
-                // Мгновенно применяем новые token/chat_id к общему конфигу,
-                // который читает фоновый монитор (иначе он продолжит слать
-                // уведомления со старыми значениями до следующего кадра).
+                // Все поля записаны одной атомарной заменой; применяем значения
+                // к фоновому монитору только после полного успеха.
                 self.sync_config();
             }
             Err(err) => {
