@@ -50,6 +50,8 @@ const OCR_POOL_LIMIT: usize = 4;
 /// Ограничение ожидания в очереди. При переполнении сохраняются самые
 /// приоритетные запросы (Resurrection раньше Killer и Test).
 const OCR_PENDING_LIMIT: usize = 4;
+/// Ограниченный входной mailbox между монитором и OCR-dispatcher.
+const OCR_CHANNEL_CAPACITY: usize = 4;
 /// Безопасный порог HP для снятия защёлки тревоги смерти: защёлка снимается,
 /// только пока HP стабильно держится выше этого порога несколько сканов подряд.
 const HP_SAFE_PERCENT: f32 = 30.0;
@@ -905,7 +907,7 @@ fn fire_alert(
 
 fn fire_death_alert(
     tg_tx: &mpsc::Sender<TelegramRequest>,
-    ocr_request_tx: &mpsc::Sender<OcrRequest>,
+    ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
     st: &mut ClientState,
     w: &L2Window,
     enable_killer_ocr: bool,
@@ -953,7 +955,7 @@ fn fire_death_alert(
                                 h: img.height,
                                 lang: ocr_language.to_string(),
                             };
-                            match ocr_request_tx.send(request) {
+                            match ocr_request_tx.try_send(request) {
                                 Ok(()) => {
                                     st.killer_ocr_pending = Some(KillerOcrPending {
                                         request_id,
@@ -963,8 +965,11 @@ fn fire_death_alert(
                                     // KILLER_OCR_TIMEOUT, запрос считается зависшим.
                                     st.killer_ocr_started_at = Some(now);
                                 }
-                                Err(error) => {
-                                    eprintln!("[OCR] не удалось поставить распознавание убийцы в очередь: {error}");
+                                Err(mpsc::TrySendError::Full(_)) => {
+                                    eprintln!("[OCR] входная очередь занята — распознавание убийцы пропущено");
+                                }
+                                Err(mpsc::TrySendError::Disconnected(_)) => {
+                                    eprintln!("[OCR] OCR-воркер недоступен — распознавание убийцы пропущено");
                                 }
                             }
                         }
@@ -1553,7 +1558,7 @@ struct MonitorEngine {
     /// Канал кнопки «Тест OCR» из интерфейса: сигнал без данных — кулдауна
     /// у этого теста нет, монитор просто снимает область чата и распознаёт её.
     test_ocr_rx: mpsc::Receiver<()>,
-    ocr_request_tx: mpsc::Sender<OcrRequest>,
+    ocr_request_tx: mpsc::SyncSender<OcrRequest>,
     ocr_response_rx: mpsc::Receiver<OcrResponse>,
     /// Чёрный кадр (exclusive fullscreen): предупреждение отправлено при
     /// ПОЯВЛении состояния и снято при возврате к обычному кадру — не спамим.
@@ -1578,7 +1583,7 @@ pub fn spawn_monitor(
     std::thread::Builder::new()
         .name("l2-monitor".into())
         .spawn(move || {
-            let (ocr_request_tx, ocr_request_rx) = mpsc::channel();
+            let (ocr_request_tx, ocr_request_rx) = mpsc::sync_channel(OCR_CHANNEL_CAPACITY);
             let (ocr_response_tx, ocr_response_rx) = mpsc::channel();
             std::thread::spawn(move || {
                 resurrection_ocr_worker(ocr_request_rx, ocr_response_tx);
@@ -2058,13 +2063,22 @@ impl MonitorEngine {
             h: img.height,
             lang: cfg.ocr_language,
         };
-        if self.ocr_request_tx.send(request).is_err() {
-            eprintln!("[OCR] Тест: OCR-воркер недоступен");
+        if let Err(error) = self.ocr_request_tx.try_send(request) {
+            let message = match error {
+                mpsc::TrySendError::Full(_) => {
+                    eprintln!("[OCR] Тест: входная очередь занята");
+                    "Очередь OCR занята. Повторите тест позже.".to_string()
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    eprintln!("[OCR] Тест: OCR-воркер недоступен");
+                    "OCR-воркер недоступен. Перезапустите программу.".to_string()
+                }
+            };
             self.send_test_ocr(
-                "OCR-воркер недоступен. Перезапустите программу.".to_string(),
+                message,
                 None,
                 0,
-                "движок не создан".to_string(),
+                "OCR-запрос не был запущен".to_string(),
                 String::new(),
                 String::new(),
                 "ошибка".to_string(),
@@ -2902,12 +2916,19 @@ impl MonitorEngine {
                                         h: height,
                                         lang: cfg.ocr_language.clone(),
                                     };
-                                    if let Err(e) = self.ocr_request_tx.send(request) {
-                                        let error = e.to_string();
+                                    if let Err(error) = self.ocr_request_tx.try_send(request) {
+                                        let message = match error {
+                                            mpsc::TrySendError::Full(_) => {
+                                                "входная очередь OCR занята — проверка будет повторена".to_string()
+                                            }
+                                            mpsc::TrySendError::Disconnected(_) => {
+                                                "OCR-воркер недоступен".to_string()
+                                            }
+                                        };
                                         send_alert = apply_resurrection_result(
                                             st,
                                             Err(()),
-                                            Some(&error),
+                                            Some(&message),
                                             hp,
                                             now,
                                         );
