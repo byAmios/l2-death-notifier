@@ -140,26 +140,26 @@ pub fn load_startup_config() -> StartupConfig {
         }
     }
     // Сначала выбираем конфиг с распознанными данными/настройками.
-    // Файл только с неизвестными legacy-полями сохраняем как fallback:
-    // он не должен перекрыть второй config.json с токеном и рабочими
-    // настройками, но останется источником для сохранения, если он один.
-    let mut unknown_only_fallback = None;
+    // Пустые/default-only и неизвестные legacy-конфиги сохраняем как fallback:
+    // они не перекрывают второй config.json с рабочими настройками, но
+    // остаются источником для сохранения, если являются единственным файлом.
+    let mut fallback_config = None;
     for path in candidates {
         if let Some(mut cfg) = read_config(&path) {
             cfg.source = Some(path);
             if has_recognized_config_data(&cfg) {
                 return cfg;
             }
-            if unknown_only_fallback.is_none() {
-                unknown_only_fallback = Some(cfg);
+            if fallback_config.is_none() {
+                fallback_config = Some(cfg);
             }
         }
     }
-    unknown_only_fallback.unwrap_or_default()
+    fallback_config.unwrap_or_default()
 }
 
-/// Есть ли в файле данные, которые текущая версия приложения понимает и
-/// должна предпочесть конфигу, содержащему только неизвестные legacy-поля.
+/// Есть ли в файле распознанные пользовательские данные, которые нужно
+/// предпочесть пустому/default-only или содержащему только legacy-поля конфигу.
 fn has_recognized_config_data(cfg: &StartupConfig) -> bool {
     !cfg.token.is_empty()
         || !cfg.chat_id.is_empty()
@@ -675,38 +675,6 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
     let token = if token.starts_with("PUT_") { String::new() } else { token };
     let chat_id = if chat_id.starts_with("PUT_") { String::new() } else { chat_id };
 
-    // Пустой файл или файл только с известными настройками по умолчанию
-    // не должен перекрывать более полный config.json в рабочей папке.
-    // Неизвестные/legacy-ключи, напротив, считаются содержимым: сохраняем
-    // источник, чтобы последующие записи не удалили эти данные.
-    const KNOWN_KEYS: &[&str] = &[
-        "BotToken",
-        "ChatId",
-        "scan_region",
-        "HpRegion",
-        "EnableDisconnectDetection",
-        "MinAlertIntervalSec",
-        "EnableKillerOcr",
-        "ChatRegion",
-        "OcrLanguage",
-    ];
-    let has_unknown_keys = value
-        .as_object()
-        .is_some_and(|object| object.keys().any(|key| !KNOWN_KEYS.contains(&key.as_str())));
-    let has_non_default_preferences = !enable_disconnect_detection
-        || min_alert_interval_sec != 300
-        || enable_killer_ocr
-        || ocr_language != "Авто";
-    if token.is_empty()
-        && chat_id.is_empty()
-        && scan_region.is_none()
-        && chat_region.is_none()
-        && hp_region.is_none()
-        && !has_non_default_preferences
-        && !has_unknown_keys
-    {
-        return None;
-    }
     Some(StartupConfig {
         token,
         chat_id,
@@ -975,9 +943,10 @@ mod tests {
         assert_eq!(value["UnknownOption"], 17);
 
         std::fs::write(&path, "{}").unwrap();
+        let empty = read_config(&path).expect("empty object must retain its source path");
         assert!(
-            read_config(&path).is_none(),
-            "empty config must not shadow a populated config in the working directory"
+            !has_recognized_config_data(&empty),
+            "empty config must be only a fallback, not shadow populated config"
         );
 
         std::fs::write(
@@ -985,9 +954,10 @@ mod tests {
             r#"{ "EnableDisconnectDetection": true, "MinAlertIntervalSec": 300, "EnableKillerOcr": false, "OcrLanguage": "Авто" }"#,
         )
         .unwrap();
+        let defaults = read_config(&path).expect("default-only object must retain its source path");
         assert!(
-            read_config(&path).is_none(),
-            "known default values are not a populated config"
+            !has_recognized_config_data(&defaults),
+            "known default values must not outrank a populated config"
         );
         cleanup(&path);
     }
