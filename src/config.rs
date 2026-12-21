@@ -139,13 +139,37 @@ pub fn load_startup_config() -> StartupConfig {
             candidates.push(p);
         }
     }
+    // Сначала выбираем конфиг с распознанными данными/настройками.
+    // Файл только с неизвестными legacy-полями сохраняем как fallback:
+    // он не должен перекрыть второй config.json с токеном и рабочими
+    // настройками, но останется источником для сохранения, если он один.
+    let mut unknown_only_fallback = None;
     for path in candidates {
         if let Some(mut cfg) = read_config(&path) {
             cfg.source = Some(path);
-            return cfg;
+            if has_recognized_config_data(&cfg) {
+                return cfg;
+            }
+            if unknown_only_fallback.is_none() {
+                unknown_only_fallback = Some(cfg);
+            }
         }
     }
-    StartupConfig::default()
+    unknown_only_fallback.unwrap_or_default()
+}
+
+/// Есть ли в файле данные, которые текущая версия приложения понимает и
+/// должна предпочесть конфигу, содержащему только неизвестные legacy-поля.
+fn has_recognized_config_data(cfg: &StartupConfig) -> bool {
+    !cfg.token.is_empty()
+        || !cfg.chat_id.is_empty()
+        || cfg.scan_region.is_some()
+        || cfg.hp_region.is_some()
+        || cfg.chat_region.is_some()
+        || !cfg.enable_disconnect_detection
+        || cfg.min_alert_interval_sec != 300
+        || cfg.enable_killer_ocr
+        || cfg.ocr_language != "Авто"
 }
 
 /// Сохраняет токен и Chat ID в config.json.
@@ -716,6 +740,42 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn unknown_only_config_is_fallback_but_not_preferred_over_known_settings() {
+        let unknown = StartupConfig {
+            source: Some(PathBuf::from("legacy.json")),
+            ..StartupConfig::default()
+        };
+        assert!(
+            !has_recognized_config_data(&unknown),
+            "unknown-only config should remain a fallback"
+        );
+
+        let with_token = StartupConfig {
+            token: "123:ABC".into(),
+            ..StartupConfig::default()
+        };
+        assert!(has_recognized_config_data(&with_token));
+
+        let with_custom_preference = StartupConfig {
+            enable_killer_ocr: true,
+            ..StartupConfig::default()
+        };
+        assert!(has_recognized_config_data(&with_custom_preference));
+
+        let with_region = StartupConfig {
+            scan_region: Some(ScanRegion {
+                window_title: String::new(),
+                rel_x: 0.1,
+                rel_y: 0.1,
+                rel_w: 0.2,
+                rel_h: 0.2,
+            }),
+            ..StartupConfig::default()
+        };
+        assert!(has_recognized_config_data(&with_region));
     }
 
     #[test]
