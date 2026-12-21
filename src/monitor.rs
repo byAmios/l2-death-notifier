@@ -878,7 +878,7 @@ impl ClientState {
 /// и тестовой «смертью» (run_test_death): ставит запрос в очередь Telegram,
 /// снимает взвод и ждёт ответа; при недоступности очереди — повтор с бэкоффом.
 fn fire_alert(
-    tg_tx: &mpsc::Sender<TelegramRequest>,
+    tg_tx: &mpsc::SyncSender<TelegramRequest>,
     st: &mut ClientState,
     kind: TgKind,
     client_key: usize,
@@ -898,7 +898,8 @@ fn fire_alert(
         client_key: Some(client_key),
         photo,
     };
-    let sent = tg_tx.send(req).is_ok();
+    let queue_error = telegram::try_enqueue(tg_tx, req).err();
+    let sent = queue_error.is_none();
     st.armed = false;
     st.attempts = st.attempts.saturating_add(1);
     st.last_ack_ok = None;
@@ -916,13 +917,17 @@ fn fire_alert(
     } else {
         st.retry_pending = true;
         st.next_retry = Some(now + Duration::from_secs(5));
-        st.last_error = Some("Очередь Telegram недоступна".into());
+        st.last_error = Some(
+            queue_error
+                .map(|error| error.user_message().to_string())
+                .unwrap_or_else(|| "Неизвестная ошибка очереди Telegram".into()),
+        );
     }
     sent
 }
 
 fn fire_death_alert(
-    tg_tx: &mpsc::Sender<TelegramRequest>,
+    tg_tx: &mpsc::SyncSender<TelegramRequest>,
     ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
     st: &mut ClientState,
     w: &L2Window,
@@ -1497,7 +1502,7 @@ fn reject_test(ui_tx: &mpsc::Sender<UiEvent>, text: &str) {
 /// только disconnect-поля состояния (тревога смерти не затрагивается).
 /// `kind` — `Disconnect` (реальная тревога) или `TestDisconnect` (тест).
 fn fire_disconnect(
-    tg_tx: &mpsc::Sender<TelegramRequest>,
+    tg_tx: &mpsc::SyncSender<TelegramRequest>,
     st: &mut ClientState,
     kind: TgKind,
     client_key: usize,
@@ -1517,7 +1522,8 @@ fn fire_disconnect(
         client_key: Some(client_key),
         photo,
     };
-    let sent = tg_tx.send(req).is_ok();
+    let queue_error = telegram::try_enqueue(tg_tx, req).err();
+    let sent = queue_error.is_none();
     st.disconnect_attempts = st.disconnect_attempts.saturating_add(1);
     st.disconnect_last_error = None;
     if sent {
@@ -1528,7 +1534,11 @@ fn fire_disconnect(
     } else {
         st.disconnect_retry_pending = true;
         st.disconnect_next_retry = Some(now + Duration::from_secs(5));
-        st.disconnect_last_error = Some("Очередь Telegram недоступна".into());
+        st.disconnect_last_error = Some(
+            queue_error
+                .map(|error| error.user_message().to_string())
+                .unwrap_or_else(|| "Неизвестная ошибка очереди Telegram".into()),
+        );
     }
     sent
 }
@@ -1620,7 +1630,7 @@ struct MonitorEngine {
     /// Последнее тестовое событие дисконнекта — для автоповтора доставки.
     last_test_disc_event: Option<TestDisconnectEvent>,
     shared: Arc<Mutex<MonitorConfig>>,
-    tg_tx: mpsc::Sender<TelegramRequest>,
+    tg_tx: mpsc::SyncSender<TelegramRequest>,
     ack_rx: mpsc::Receiver<TelegramResult>,
     ui_tx: mpsc::Sender<UiEvent>,
     ctx: eframe::egui::Context,
@@ -1644,7 +1654,7 @@ struct MonitorEngine {
 /// Запускает фоновый поток мониторинга. Поток живёт до установки `stop` в true.
 pub fn spawn_monitor(
     shared: Arc<Mutex<MonitorConfig>>,
-    tg_tx: mpsc::Sender<TelegramRequest>,
+    tg_tx: mpsc::SyncSender<TelegramRequest>,
     ack_rx: mpsc::Receiver<TelegramResult>,
     ui_tx: mpsc::Sender<UiEvent>,
     ctx: eframe::egui::Context,
@@ -1870,8 +1880,19 @@ impl MonitorEngine {
             client_key: None,
             photo: None,
         };
-        if let Err(error) = self.tg_tx.send(request) {
-            eprintln!("[OCR] не удалось поставить follow-up об убийце в очередь Telegram: {error}");
+        let request_id = request.id;
+        if let Err(error) = telegram::try_enqueue(&self.tg_tx, request) {
+            let message = error.user_message().to_string();
+            eprintln!("[OCR] не удалось поставить follow-up об убийце в очередь Telegram: {message}");
+            let _ = self.ui_tx.send(UiEvent::Telegram(TelegramResult {
+                id: request_id,
+                kind: TgKind::KillerFollowUp,
+                ok: false,
+                error: Some(message),
+                retry_after: None,
+                notify_monitor: false,
+                client_key: None,
+            }));
         }
     }
 
