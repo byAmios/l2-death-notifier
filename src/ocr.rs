@@ -99,18 +99,45 @@ const KILLER_PATTERNS: [&str; 6] = [
     "убит ",
 ];
 
+/// Максимальный входной кадр OCR (32 млн пикселей): предотвращает
+/// переполнение счётчиков и неконтролируемые аллокации на некорректной области.
+const MAX_OCR_PIXELS: usize = 32 * 1024 * 1024;
+
+fn checked_bgra_len(w: usize, h: usize) -> Option<usize> {
+    let pixels = w.checked_mul(h)?;
+    if pixels > MAX_OCR_PIXELS {
+        return None;
+    }
+    pixels.checked_mul(4)
+}
+
 /// Кодирует кадр в непрерывный 24-бит BMP (BGR, строки снизу вверх,
 /// выравнивание 4 px) ПРЯМО В ПАМЯТИ (`Vec<u8>`), без записи на диск.
 /// Байты уходят через stdin в дочерний процесс PowerShell (основной путь).
 pub fn encode_bmp(bgra: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
-    if w == 0 || h == 0 || bgra.len() < w * h * 4 {
-        return Err("кадр чата слишком мал для BMP".into());
+    let Some(required) = checked_bgra_len(w, h) else {
+        return Err("размер кадра OCR некорректен или превышает лимит 32 млн пикселей".into());
+    };
+    if w == 0 || h == 0 || bgra.len() < required || w > i32::MAX as usize || h > i32::MAX as usize {
+        return Err("кадр чата слишком мал или имеет некорректные размеры для BMP".into());
     }
-    let row = w * 3;
+    let row = w
+        .checked_mul(3)
+        .ok_or_else(|| "переполнение ширины BMP".to_string())?;
     let pad = (4 - row % 4) % 4;
-    let mut out: Vec<u8> = Vec::with_capacity(54 + (row + pad) * h);
+    let stride = row
+        .checked_add(pad)
+        .ok_or_else(|| "переполнение stride BMP".to_string())?;
+    let pixel_bytes = stride
+        .checked_mul(h)
+        .ok_or_else(|| "переполнение размера BMP".to_string())?;
+    let file_bytes = 54usize
+        .checked_add(pixel_bytes)
+        .filter(|&size| size <= u32::MAX as usize)
+        .ok_or_else(|| "BMP превышает ограничение размера 32-битного формата".to_string())?;
+    let mut out: Vec<u8> = Vec::with_capacity(file_bytes);
     out.extend_from_slice(b"BM");
-    out.extend_from_slice(&(54u32 + ((row + pad) as u32 * h as u32)).to_le_bytes());
+    out.extend_from_slice(&(file_bytes as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&54u32.to_le_bytes());
     out.extend_from_slice(&40u32.to_le_bytes());
@@ -960,6 +987,12 @@ pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<Ocr
     let deadline = started + OCR_TOTAL_TIMEOUT;
     if w < 8 || h < 8 {
         return Err("область чата слишком мала для OCR".into());
+    }
+    let Some(required) = checked_bgra_len(w, h) else {
+        return Err("размер кадра OCR некорректен или превышает лимит 32 млн пикселей".into());
+    };
+    if bgra.len() < required {
+        return Err("буфер кадра OCR короче заявленных размеров".into());
     }
     // Предобработка в Rust (быстро): grayscale + авто-инверсия + контраст,
     // затем апскейл 2-3x и белое поле 16 px. На выходе — ровно тот кадр,
@@ -2790,6 +2823,15 @@ mod tests {
             encode_bmp(&[], 7, 4).unwrap_err(),
             "кадр чата слишком мал для BMP"
         );
+    }
+
+    #[test]
+    fn bmp_and_ocr_reject_invalid_or_oversized_frame_dimensions() {
+        assert!(encode_bmp(&[], 0, 0).is_err());
+        assert!(encode_bmp(&[0; 4], usize::MAX, 2).is_err());
+        assert!(encode_bmp(&[0; 4], 8, 8).is_err());
+        assert!(recognize_text(&[], usize::MAX, usize::MAX, "auto").is_err());
+        assert!(recognize_text(&[0; 4], 8, 8, "auto").is_err());
     }
 
     #[test]
