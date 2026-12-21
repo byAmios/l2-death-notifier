@@ -242,6 +242,14 @@ fn is_black_frame(img: &win::CapturedImage) -> bool {
     (sum as f32 / n as f32) < 3.0 && (max - min) <= 8
 }
 
+/// Состояние дисконнекта можно обновлять только по достоверному кадру.
+/// Если окно перекрыто, захват не удался или GDI вернул чёрный кадр,
+/// отсутствие диалога неизвестно — нельзя сбрасывать streak и перевзводить
+/// уже отправленную тревогу.
+fn disconnect_capture_is_observable(img: Option<&win::CapturedImage>) -> bool {
+    img.is_some_and(|frame| !is_black_frame(frame))
+}
+
 /// Снимок состояния одного отслеживаемого клиента L2 для компактного списка в UI.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClientStatus {
@@ -2959,24 +2967,30 @@ impl MonitorEngine {
                     None
                 };
                 // Чёрный кадр (exclusive fullscreen): предупреждаем один раз
-                // при появлении состояния; при возврате к обычному кадру
-                // обычный статус следующего тика снимет предупреждение.
+                // при появлении состояния. Перекрытие/ошибка захвата и чёрный
+                // кадр НЕ означают, что диалог исчез — пропускаем обновление
+                // disconnect state, чтобы не перевзводить уже отправленную тревогу.
                 if let Some(i) = &img {
-                    let black = is_black_frame(i);
-                    if black && !self.black_frame_warned {
-                        self.black_frame_warned = true;
-                        let mut status = MonitorStatus::default();
-                        status.severity = Severity::Warn;
-                        status.headline = "Чёрный кадр захвата".to_string();
-                        status.detail = "Захват окна L2 возвращает чёрный кадр. Переключите игру в оконный или безрамочный режим, иначе детектор дисконнекта/смерти не работает.".to_string();
-                        let _ = self.ui_tx.send(UiEvent::Monitor(status));
-                    } else if !black {
+                    if is_black_frame(i) {
+                        if !self.black_frame_warned {
+                            self.black_frame_warned = true;
+                            let mut status = MonitorStatus::default();
+                            status.severity = Severity::Warn;
+                            status.headline = "Чёрный кадр захвата".to_string();
+                            status.detail = "Захват окна L2 возвращает чёрный кадр. Переключите игру в оконный или безрамочный режим, иначе детектор дисконнекта/смерти не работает.".to_string();
+                            let _ = self.ui_tx.send(UiEvent::Monitor(status));
+                        }
+                    } else {
                         self.black_frame_warned = false;
                     }
                 }
-                let seen = img
-                    .as_ref()
-                    .is_some_and(|i| detect_disconnect(&i.bgra, i.width, i.height));
+                if !disconnect_capture_is_observable(img.as_ref()) {
+                    // Не трогаем disconnect_missing / streak: фактическое
+                    // наличие диалога в этот скан неизвестно.
+                    continue;
+                }
+                let img = img.expect("observable capture was checked above");
+                let seen = detect_disconnect(&img.bgra, img.width, img.height);
                 // Решения о подавлении принимаются ДО взятия мутабельного
                 // доступа к состоянию (иначе конфликтовать borrow'ы).
                 let death_due = death_due_now(&self.states, w.hwnd);
@@ -3639,6 +3653,25 @@ mod tests {
             hud_check_points(&hp, &mp, 100, 80),
             vec![(30, 22), (32, 42), (12, 22), (48, 22), (14, 42), (50, 42)]
         );
+    }
+
+    #[test]
+    fn unobservable_disconnect_capture_does_not_count_as_dialog_absence() {
+        assert!(!disconnect_capture_is_observable(None));
+
+        let black = win::CapturedImage {
+            width: 8,
+            height: 8,
+            bgra: vec![0; 8 * 8 * 4],
+        };
+        assert!(!disconnect_capture_is_observable(Some(&black)));
+
+        let visible = win::CapturedImage {
+            width: 8,
+            height: 8,
+            bgra: vec![255; 8 * 8 * 4],
+        };
+        assert!(disconnect_capture_is_observable(Some(&visible)));
     }
 
     #[test]
