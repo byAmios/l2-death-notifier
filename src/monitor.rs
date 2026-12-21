@@ -625,6 +625,8 @@ struct ClientState {
     armed: bool,
     /// Уведомление отправлено в очередь Telegram и ждёт ответа.
     awaiting_ack: bool,
+    /// ID текущего LiveAlert/TestDeath; ACK от предыдущего PID игнорируется.
+    alert_request_id: Option<u64>,
     /// Последняя отправка не удалась — нужен повтор, когда HP всё ещё низкий.
     retry_pending: bool,
     attempts: u32,
@@ -642,6 +644,8 @@ struct ClientState {
     disconnect_armed: bool,
     /// Уведомление о дисконнекте отправлено в очередь и ждёт ответа.
     disconnect_awaiting: bool,
+    /// ID текущего Disconnect/TestDisconnect; старые ACK не меняют новое состояние.
+    disconnect_request_id: Option<u64>,
     /// Повторная отправка дисконнекта не удалась — нужен повтор, пока окно висит.
     disconnect_retry_pending: bool,
     disconnect_attempts: u32,
@@ -697,6 +701,7 @@ impl ClientState {
             missing_streak: 0,
             armed: true,
             awaiting_ack: false,
+            alert_request_id: None,
             retry_pending: false,
             attempts: 0,
             next_retry: None,
@@ -707,6 +712,7 @@ impl ClientState {
             disconnect_seen_streak: 0,
             disconnect_armed: true,
             disconnect_awaiting: false,
+            disconnect_request_id: None,
             disconnect_retry_pending: false,
             disconnect_attempts: 0,
             disconnect_next_retry: None,
@@ -769,10 +775,36 @@ impl ClientState {
         }
     }
 
-    /// Фиксирует PID окна: смена PID (персонаж/окно сменились) снимает защёлку
-    /// тревоги смерти. Первый вызов только запоминает PID.
+    /// Фиксирует PID окна. При смене процесса HWND может быть переиспользован:
+    /// состояние нового клиента должно быть независимым от старых тревог,
+    /// cooldown и неподтверждённых запросов. Первый вызов только запоминает PID.
     fn note_pid(&mut self, pid: u32) {
         if self.last_pid != 0 && self.last_pid != pid {
+            self.low_streak = 0;
+            self.high_streak = 0;
+            self.missing_streak = 0;
+
+            self.armed = true;
+            self.awaiting_ack = false;
+            self.alert_request_id = None;
+            self.retry_pending = false;
+            self.attempts = 0;
+            self.next_retry = None;
+            self.last_ack_ok = None;
+            self.last_error = None;
+            self.last_alert_hms = None;
+            self.last_alert_at = None;
+
+            self.disconnect_missing = 0;
+            self.disconnect_seen_streak = 0;
+            self.disconnect_armed = true;
+            self.disconnect_awaiting = false;
+            self.disconnect_request_id = None;
+            self.disconnect_retry_pending = false;
+            self.disconnect_attempts = 0;
+            self.disconnect_next_retry = None;
+            self.disconnect_last_error = None;
+
             self.death_latched = false;
             self.latch_recovery_streak = 0;
             self.death_hold = false;
@@ -780,10 +812,13 @@ impl ClientState {
             self.resurrection_fail_open = false;
             self.resurrection_check_at = None;
             self.reset_resurrection_in_flight();
+
             self.killer_ocr_started = false;
             self.killer_ocr_pending = None;
             self.killer_ocr_started_at = None;
-            self.disconnect_seen_streak = 0;
+            self.killer_ocr_retry_at = None;
+            self.killer_ocr_attempts = 0;
+            self.last_hp_percent = None;
         }
         self.last_pid = pid;
     }
@@ -888,8 +923,9 @@ fn fire_alert(
     photo: Option<Arc<RawFrame>>,
     now: Instant,
 ) -> bool {
+    let request_id = telegram::next_request_id();
     let req = TelegramRequest {
-        id: telegram::next_request_id(),
+        id: request_id,
         kind,
         token,
         chat_id,
@@ -903,6 +939,7 @@ fn fire_alert(
     st.attempts = st.attempts.saturating_add(1);
     st.last_ack_ok = None;
     if sent {
+        st.alert_request_id = Some(request_id);
         st.awaiting_ack = true;
         st.retry_pending = false;
         st.next_retry = None;
@@ -914,6 +951,8 @@ fn fire_alert(
             st.death_latched = true;
         }
     } else {
+        st.alert_request_id = None;
+        st.awaiting_ack = false;
         st.retry_pending = true;
         st.next_retry = Some(now + Duration::from_secs(5));
         st.last_error = Some("Очередь Telegram недоступна".into());
@@ -1078,6 +1117,10 @@ fn resurrection_response_matches(
     request_id: u64,
 ) -> bool {
     st.resurrection_in_flight && st.resurrection_request_id == Some(request_id)
+}
+
+fn ack_matches_request(pending_request_id: Option<u64>, response_request_id: u64) -> bool {
+    pending_request_id == Some(response_request_id)
 }
 
 fn death_due_now(states: &HashMap<usize, ClientState>, hwnd: usize) -> bool {
@@ -1507,8 +1550,9 @@ fn fire_disconnect(
     photo: Option<Arc<RawFrame>>,
     now: Instant,
 ) -> bool {
+    let request_id = telegram::next_request_id();
     let req = TelegramRequest {
-        id: telegram::next_request_id(),
+        id: request_id,
         kind,
         token,
         chat_id,
@@ -1521,11 +1565,14 @@ fn fire_disconnect(
     st.disconnect_attempts = st.disconnect_attempts.saturating_add(1);
     st.disconnect_last_error = None;
     if sent {
+        st.disconnect_request_id = Some(request_id);
         st.disconnect_armed = false;
         st.disconnect_awaiting = true;
         st.disconnect_retry_pending = false;
         st.disconnect_next_retry = None;
     } else {
+        st.disconnect_request_id = None;
+        st.disconnect_awaiting = false;
         st.disconnect_retry_pending = true;
         st.disconnect_next_retry = Some(now + Duration::from_secs(5));
         st.disconnect_last_error = Some("Очередь Telegram недоступна".into());
@@ -1879,7 +1926,13 @@ impl MonitorEngine {
         while let Ok(res) = self.ack_rx.try_recv() {
             match (res.kind, res.client_key) {
                 (TgKind::LiveAlert, Some(hwnd)) => {
-                    let st = self.states.entry(hwnd).or_insert_with(ClientState::new);
+                    let Some(st) = self.states.get_mut(&hwnd) else {
+                        continue;
+                    };
+                    if !ack_matches_request(st.alert_request_id, res.id) {
+                        continue;
+                    }
+                    st.alert_request_id = None;
                     st.awaiting_ack = false;
                     if res.ok {
                         st.retry_pending = false;
@@ -1910,6 +1963,10 @@ impl MonitorEngine {
                         let Some(st) = self.test_state.as_mut() else {
                             continue;
                         };
+                        if !ack_matches_request(st.alert_request_id, res.id) {
+                            continue;
+                        }
+                        st.alert_request_id = None;
                         st.awaiting_ack = false;
                         if ok {
                             st.retry_pending = false;
@@ -1936,7 +1993,13 @@ impl MonitorEngine {
                 (TgKind::Disconnect, Some(hwnd)) => {
                     // Результат доставки реального дисконнекта: ретраи только
                     // по disconnect-полям (тревога смерти не затрагивается).
-                    let st = self.states.entry(hwnd).or_insert_with(ClientState::new);
+                    let Some(st) = self.states.get_mut(&hwnd) else {
+                        continue;
+                    };
+                    if !ack_matches_request(st.disconnect_request_id, res.id) {
+                        continue;
+                    }
+                    st.disconnect_request_id = None;
                     st.disconnect_awaiting = false;
                     if res.ok {
                         st.disconnect_retry_pending = false;
@@ -1971,6 +2034,10 @@ impl MonitorEngine {
                         let Some(st) = self.test_disc_state.as_mut() else {
                             continue;
                         };
+                        if !ack_matches_request(st.disconnect_request_id, res.id) {
+                            continue;
+                        }
+                        st.disconnect_request_id = None;
                         st.disconnect_awaiting = false;
                         if ok {
                             st.disconnect_retry_pending = false;
@@ -3462,11 +3529,29 @@ mod tests {
     }
 
     #[test]
+    fn stale_telegram_ack_is_ignored_when_request_id_changes() {
+        assert!(ack_matches_request(Some(42), 42));
+        assert!(!ack_matches_request(None, 42));
+        assert!(!ack_matches_request(Some(43), 42));
+    }
+
+    #[test]
     fn pid_change_unlatches_death() {
         let mut st = ClientState::new();
         st.note_pid(111);
         st.death_latched = true;
+        st.armed = false;
+        st.awaiting_ack = true;
+        st.alert_request_id = Some(50);
+        st.retry_pending = true;
+        st.attempts = 3;
+        st.next_retry = Some(Instant::now() + Duration::from_secs(20));
+        st.last_alert_at = Some(Instant::now());
         st.disconnect_seen_streak = 1;
+        st.disconnect_armed = false;
+        st.disconnect_awaiting = true;
+        st.disconnect_request_id = Some(51);
+        st.disconnect_retry_pending = true;
         st.note_pid(222);
         assert!(
             !st.death_latched,
@@ -3476,6 +3561,13 @@ mod tests {
             st.disconnect_seen_streak, 0,
             "смена PID сбрасывает серию обнаружения дисконнекта"
         );
+        assert!(st.armed, "новый PID должен получить взвод смерти");
+        assert!(!st.awaiting_ack && st.alert_request_id.is_none());
+        assert!(!st.retry_pending && st.attempts == 0 && st.next_retry.is_none());
+        assert!(st.last_alert_at.is_none(), "cooldown старого PID не переносится");
+        assert!(st.disconnect_armed);
+        assert!(!st.disconnect_awaiting && st.disconnect_request_id.is_none());
+        assert!(!st.disconnect_retry_pending && st.disconnect_next_retry.is_none());
         st.death_latched = true;
         st.note_pid(222);
         assert!(st.death_latched, "тот же PID защёлку держит");
