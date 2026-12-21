@@ -123,6 +123,8 @@ const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
 /// Таймаут дополнительного OCR убийцы. Учитывает максимум двух волн очереди
 /// (до 8 ожидающих запросов, 4 параллельных слота) плюс общий OCR-дедлайн.
 const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(45);
+const KILLER_OCR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const KILLER_OCR_MAX_ATTEMPTS: u8 = 3;
 static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static RESURRECTION_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -677,6 +679,9 @@ struct ClientState {
     /// Когда поставлен OCR-запрос убийцы (для таймаута зависшего WinRT).
     /// `None` — идущего запроса нет.
     killer_ocr_started_at: Option<Instant>,
+    /// Повторная попытка постановки Killer OCR после переполнения очереди/таймаута.
+    killer_ocr_retry_at: Option<Instant>,
+    killer_ocr_attempts: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -723,6 +728,8 @@ impl ClientState {
             killer_ocr_started: false,
             killer_ocr_pending: None,
             killer_ocr_started_at: None,
+            killer_ocr_retry_at: None,
+            killer_ocr_attempts: 0,
         }
     }
 
@@ -749,6 +756,8 @@ impl ClientState {
             self.killer_ocr_started = false;
             self.killer_ocr_pending = None;
             self.killer_ocr_started_at = None;
+            self.killer_ocr_retry_at = None;
+            self.killer_ocr_attempts = 0;
             if hp > HP_SAFE_PERCENT {
                 self.latch_recovery_streak = self.latch_recovery_streak.saturating_add(1);
                 if self.latch_recovery_streak >= LATCH_RECOVERY_SCANS && self.death_latched {
@@ -796,6 +805,8 @@ impl ClientState {
         self.killer_ocr_started = false;
         self.killer_ocr_pending = None;
         self.killer_ocr_started_at = None;
+        self.killer_ocr_retry_at = None;
+        self.killer_ocr_attempts = 0;
     }
 
     /// Пора ли проверять окно «Воскрешение» в этом скане: удержания нет —
@@ -829,6 +840,7 @@ impl ClientState {
         self.killer_ocr_pending = None;
         self.killer_ocr_started = false;
         self.killer_ocr_started_at = None;
+        self.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
         true
     }
 
@@ -944,55 +956,75 @@ fn fire_death_alert(
         photo,
         now,
     );
-    if sent && hp < 1.0 && enable_killer_ocr && !st.killer_ocr_started {
-        st.killer_ocr_started = true;
-        match chat_region {
-            Some(region) => match resolve_chat_rect(w, region) {
-                Some((cx, cy, cw, ch)) => {
-                    match win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) {
-                        Some(img) => {
-                            let request_id = next_killer_ocr_request_id();
-                            let request = OcrRequest::Killer {
-                                hwnd: w.hwnd,
-                                request_id,
-                                bgra: img.bgra,
-                                w: img.width,
-                                h: img.height,
-                                lang: ocr_language.to_string(),
-                            };
-                            match ocr_request_tx.try_send(request) {
-                                Ok(()) => {
-                                    st.killer_ocr_pending = Some(KillerOcrPending {
-                                        request_id,
-                                        pid: w.pid,
-                                    });
-                                    // Отсчёт таймаута: если ответ не придёт за
-                                    // KILLER_OCR_TIMEOUT, запрос считается зависшим.
-                                    st.killer_ocr_started_at = Some(now);
-                                }
-                                Err(mpsc::TrySendError::Full(_)) => {
-                                    eprintln!("[OCR] входная очередь занята — распознавание убийцы пропущено");
-                                }
-                                Err(mpsc::TrySendError::Disconnected(_)) => {
-                                    eprintln!("[OCR] OCR-воркер недоступен — распознавание убийцы пропущено");
-                                }
-                            }
-                        }
-                        None => {
-                            eprintln!("[OCR] захват области чата не удался");
-                        }
-                    }
-                }
-                None => {
-                    eprintln!("[OCR] область чата не подходит окну или меньше 8×8 px");
-                }
-            },
-            None => {
-                eprintln!("[OCR] область чата не выбрана");
-            }
-        }
+    if sent && hp < 1.0 && enable_killer_ocr {
+        try_queue_killer_ocr(ocr_request_tx, st, w, chat_region, ocr_language, now);
     }
     sent
+}
+
+/// Ставит дополнительный OCR-запрос убийцы. Отказ очереди/таймаут не
+/// помечает распознавание завершённым: монитор повторит постановку с паузой,
+/// но не более KILLER_OCR_MAX_ATTEMPTS фактических отправок.
+fn killer_ocr_attempt_due(st: &ClientState, now: Instant) -> bool {
+    !st.killer_ocr_started
+        && st.killer_ocr_pending.is_none()
+        && st.killer_ocr_attempts < KILLER_OCR_MAX_ATTEMPTS
+        && st.killer_ocr_retry_at.is_none_or(|retry_at| now >= retry_at)
+}
+
+fn try_queue_killer_ocr(
+    ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
+    st: &mut ClientState,
+    w: &L2Window,
+    chat_region: Option<&ScanRegion>,
+    ocr_language: &str,
+    now: Instant,
+) {
+    if !killer_ocr_attempt_due(st, now) {
+        return;
+    }
+    let Some(region) = chat_region else {
+        return;
+    };
+    let Some((cx, cy, cw, ch)) = resolve_chat_rect(w, region) else {
+        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        eprintln!("[OCR] область чата не подходит текущему окну или меньше 8×8 px");
+        return;
+    };
+    let Some(img) = win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) else {
+        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        eprintln!("[OCR] захват области чата не удался; повтор будет выполнен позже");
+        return;
+    };
+
+    let request_id = next_killer_ocr_request_id();
+    let request = OcrRequest::Killer {
+        hwnd: w.hwnd,
+        request_id,
+        bgra: img.bgra,
+        w: img.width,
+        h: img.height,
+        lang: ocr_language.to_string(),
+    };
+    match ocr_request_tx.try_send(request) {
+        Ok(()) => {
+            st.killer_ocr_started = true;
+            st.killer_ocr_attempts = st.killer_ocr_attempts.saturating_add(1);
+            st.killer_ocr_pending = Some(KillerOcrPending { request_id, pid: w.pid });
+            st.killer_ocr_started_at = Some(now);
+            st.killer_ocr_retry_at = None;
+        }
+        Err(mpsc::TrySendError::Full(_)) => {
+            st.killer_ocr_attempts = st.killer_ocr_attempts.saturating_add(1);
+            st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+            eprintln!("[OCR] входная очередь занята — распознавание убийцы будет повторено позже");
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            st.killer_ocr_attempts = KILLER_OCR_MAX_ATTEMPTS;
+            st.killer_ocr_retry_at = None;
+            eprintln!("[OCR] OCR-воркер недоступен — повторные попытки остановлены");
+        }
+    }
 }
 
 /// Минимальный интервал между тревогами: true, если новая тревога подавлена
@@ -2901,6 +2933,19 @@ impl MonitorEngine {
             // Смена PID окна (персонаж/окно сменились) снимает защёлку смерти.
             st.note_pid(w.pid);
             st.track_hp(hp);
+            // Если смерть уже отправлена, но постановка дополнительного OCR
+            // не удалась (очередь/захват/таймаут), пробуем отдельно от защёлки
+            // смерти: это не создаёт повторную тревогу о смерти в Telegram.
+            if st.death_latched && hp < 1.0 && cfg.enable_killer_ocr {
+                try_queue_killer_ocr(
+                    &self.ocr_request_tx,
+                    st,
+                    w,
+                    cfg.chat_region.as_ref(),
+                    &cfg.ocr_language,
+                    now,
+                );
+            }
             if hp >= HP_ALERT_PERCENT
                 && st.high_streak >= CONFIRM_SCANS
                 && (!st.armed || st.retry_pending)
@@ -3566,6 +3611,7 @@ mod tests {
         assert!(st.killer_ocr_pending.is_none(), "отложенный запрос очищен");
         assert!(!st.killer_ocr_started, "флаг запуска OCR снят");
         assert!(st.killer_ocr_started_at.is_none(), "время старта очищено");
+        assert_eq!(st.killer_ocr_retry_at, Some(started + KILLER_OCR_TIMEOUT + Duration::from_secs(1) + KILLER_OCR_RETRY_INTERVAL));
 
         // Свежий запрос (меньше таймаута) не трогается; ровно KILLER_OCR_TIMEOUT —
         // это ещё не «больше таймаута».
@@ -3589,6 +3635,20 @@ mod tests {
         let mut st3 = ClientState::new();
         st3.killer_ocr_started_at = Some(started);
         assert!(!st3.expire_killer_ocr_timeout(started + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn killer_ocr_queue_retry_is_bounded_and_respects_backoff() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        assert!(!killer_ocr_attempt_due(&st, now));
+        assert!(killer_ocr_attempt_due(&st, now + KILLER_OCR_RETRY_INTERVAL));
+        st.killer_ocr_attempts = KILLER_OCR_MAX_ATTEMPTS;
+        assert!(!killer_ocr_attempt_due(&st, now + Duration::from_secs(30)));
+        st.killer_ocr_attempts = 0;
+        st.killer_ocr_started = true;
+        assert!(!killer_ocr_attempt_due(&st, now + Duration::from_secs(30)));
     }
 
     #[test]
