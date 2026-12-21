@@ -44,14 +44,21 @@ impl ScanRegion {
         h: i32,
         window_title: &str,
     ) -> ScanRegion {
-        let cw = client_w.max(1) as f64;
-        let ch = client_h.max(1) as f64;
-        let rel_x = (x as f64 / cw).clamp(0.0, 1.0);
-        let rel_y = (y as f64 / ch).clamp(0.0, 1.0);
-        // Размер не должен выходить за правую/нижнюю границу клиента,
-        // даже если метод вызван не редактором, а сторонним кодом.
-        let rel_w = (w as f64 / cw).clamp(0.0, 1.0 - rel_x);
-        let rel_h = (h as f64 / ch).clamp(0.0, 1.0 - rel_y);
+        let client_w = client_w.max(1);
+        let client_h = client_h.max(1);
+        let left = x.clamp(0, client_w);
+        let top = y.clamp(0, client_h);
+        // Обрезаем ПРЯМОУГОЛЬНИК по всем четырём сторонам. Простое
+        // ограничение начала координат теряет корректное пересечение,
+        // когда исходная область начинается левее/выше окна клиента.
+        let right = x.saturating_add(w).clamp(0, client_w);
+        let bottom = y.saturating_add(h).clamp(0, client_h);
+        let cw = client_w as f64;
+        let ch = client_h as f64;
+        let rel_x = left as f64 / cw;
+        let rel_y = top as f64 / ch;
+        let rel_w = (right - left).max(0) as f64 / cw;
+        let rel_h = (bottom - top).max(0) as f64 / ch;
         ScanRegion {
             window_title: window_title.to_string(),
             rel_x,
@@ -865,6 +872,21 @@ mod tests {
         // считается пустым.
         assert!(read_config(&path).is_none());
         cleanup(&path);
+    }
+
+    #[test]
+    fn scan_region_from_px_clips_negative_origin_to_actual_intersection() {
+        let region = ScanRegion::from_px(
+            640,
+            480,
+            -10,
+            -5,
+            100,
+            50,
+            "Lineage II",
+        );
+        assert!(region.fractions_valid());
+        assert_eq!(region.to_px(640, 480), (0, 0, 90, 45));
     }
 
     #[test]
