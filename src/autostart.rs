@@ -5,7 +5,7 @@
 //! удаляется только по действию пользователя (галочка в окне программы).
 //! Другие ключи и значения реестра не затрагиваются.
 
-#![allow(non_snake_case, clippy::missing_safety_doc)]
+#![allow(non_snake_case, clippy::missing_safety_doc, clippy::upper_case_acronyms)]
 
 use std::ffi::c_void;
 use std::path::Path;
@@ -134,7 +134,7 @@ fn query_value(name: &str) -> Option<String> {
         || (kind != REG_SZ && kind != REG_EXPAND_SZ)
         || size == 0
         || size > MAX_VALUE_BYTES
-        || size % 2 != 0
+        || !size.is_multiple_of(2)
     {
         unsafe { RegCloseKey(key) };
         return None;
@@ -160,7 +160,7 @@ fn query_value(name: &str) -> Option<String> {
     // Реестр мог вернуть больше/меньше байт, чем ожидалось, — берём только целые UTF-16.
     let valid = (read_size as usize).min(bytes.len()) & !1usize;
     let mut units = Vec::with_capacity(valid / 2);
-    for chunk in bytes[..valid].chunks_exact(2) {
+    for chunk in bytes[..valid].as_chunks::<2>().0 {
         let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
         if unit == 0 {
             break;
