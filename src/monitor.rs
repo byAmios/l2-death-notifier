@@ -1996,6 +1996,28 @@ impl MonitorEngine {
         let request_id = request.id;
         if let Err(error) = telegram::try_enqueue(&self.tg_tx, request) {
             let message = error.user_message().to_string();
+            match error {
+                telegram::TelegramQueueError::Full => {
+                    // Имя уже распознано, но очередь временно заполнена.
+                    // Повторно снимаем чат через существующий bounded retry,
+                    // чтобы не потерять follow-up под нагрузкой нескольких клиентов.
+                    if schedule_killer_ocr_result_retry(st, now) {
+                        eprintln!(
+                            "[OCR] очередь Telegram заполнена; повтор OCR убийцы через {} с (попытка {}/{})",
+                            KILLER_OCR_RETRY_INTERVAL.as_secs(),
+                            st.killer_ocr_attempts,
+                            KILLER_OCR_MAX_ATTEMPTS
+                        );
+                    }
+                }
+                telegram::TelegramQueueError::Disconnected => {
+                    // Worker завершился: очередь уже не восстановится в этой
+                    // сессии, поэтому не запускаем бессмысленные OCR-повторы.
+                    st.killer_ocr_started = true;
+                    st.killer_ocr_attempts = KILLER_OCR_MAX_ATTEMPTS;
+                    st.killer_ocr_retry_at = None;
+                }
+            }
             eprintln!("[OCR] не удалось поставить follow-up об убийце в очередь Telegram: {message}");
             let _ = self.ui_tx.send(UiEvent::Telegram(TelegramResult {
                 id: request_id,
