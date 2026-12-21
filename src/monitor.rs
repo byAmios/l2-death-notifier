@@ -27,6 +27,14 @@ const SCAN_INTERVAL: Duration = Duration::from_millis(500);
 /// Сколько сканов подряд нужно для подтверждения низкого HP / восстановления.
 const CONFIRM_SCANS: u32 = 2;
 const RESURRECTION_FAIL_OPEN: u32 = 5;
+
+/// Таймаут проверки окна «Воскрешение»: если OCR-воркер не ответил за это
+/// время (блокирующее ожидание WinRT — `RecognizeAsync`/`join()` — может не
+/// вернуться никогда), проверка считается зависшей и тревога отправляется
+/// без подтверждения (fail-open). 15 секунд покрывают худший случай legacy
+/// PowerShell-fallback (2 прохода × OCR_TIMEOUT=6 c + предобработка);
+/// in-process WinRT обычно укладывается меньше 2 секунд.
+const RESURRECTION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Безопасный порог HP для снятия защёлки тревоги смерти: защёлка снимается,
 /// только пока HP стабильно держится выше этого порога несколько сканов подряд.
 const HP_SAFE_PERCENT: f32 = 30.0;
@@ -636,6 +644,9 @@ struct ClientState {
     resurrection_fail_streak: u32,
     resurrection_fail_open: bool,
     resurrection_in_flight: bool,
+    /// Когда поставлен запрос проверки окна «Воскрешение» (для таймаута
+    /// зависшего воркера). `None` — идущего запроса нет.
+    resurrection_started_at: Option<Instant>,
     resurrection_stale_responses: u32,
     resurrection_disc_seen: bool,
     last_hp_percent: Option<f32>,
@@ -683,6 +694,7 @@ impl ClientState {
             resurrection_fail_streak: 0,
             resurrection_fail_open: false,
             resurrection_in_flight: false,
+            resurrection_started_at: None,
             resurrection_stale_responses: 0,
             resurrection_disc_seen: false,
             last_hp_percent: None,
@@ -776,6 +788,7 @@ impl ClientState {
             self.resurrection_stale_responses = self.resurrection_stale_responses.saturating_add(1);
         }
         self.resurrection_in_flight = false;
+        self.resurrection_started_at = None;
     }
 
     /// Сбрасывает зависший OCR-запрос убийцы: если WinRT не ответил за
@@ -797,6 +810,16 @@ impl ClientState {
         self.killer_ocr_started = false;
         self.killer_ocr_started_at = None;
         true
+    }
+
+    /// Проверка окна «Воскрешение» зависла: запрос поставлен, но ответа нет
+    /// дольше `RESURRECTION_TIMEOUT` — OCR-воркер висит на блокирующем
+    /// ожидании WinRT и никогда не ответит.
+    fn resurrection_check_stuck(&self, now: Instant) -> bool {
+        self.resurrection_in_flight
+            && self
+                .resurrection_started_at
+                .is_some_and(|t| now.saturating_duration_since(t) > RESURRECTION_TIMEOUT)
     }
 
     /// Сбрасывает взвод уведомления о дисконнекте (окно исчезло — следующее
@@ -1408,6 +1431,7 @@ impl MonitorEngine {
                 continue;
             }
             st.resurrection_in_flight = false;
+            st.resurrection_started_at = None;
 
             let Some(hp) = st.last_hp_percent else {
                 continue;
@@ -2664,6 +2688,7 @@ impl MonitorEngine {
                                         );
                                     } else {
                                         st.resurrection_in_flight = true;
+                                        st.resurrection_started_at = Some(now);
                                     }
                                 }
                                 Err(e) => {
@@ -2671,6 +2696,20 @@ impl MonitorEngine {
                                         apply_resurrection_result(st, Err(()), Some(&e), hp, now);
                                 }
                             }
+                        } else if st.resurrection_check_stuck(now) {
+                            // Воркер OCR завис: ответ может не прийти никогда
+                            // (блокирующее ожидание WinRT). Fail-open —
+                            // отправляем без подтверждения, чтобы настоящая
+                            // смерть не пропала молча.
+                            eprintln!(
+                                "[RESURRECTION] таймаут зависшего OCR (> {} c, ответа нет) — отправляю без подтверждения",
+                                RESURRECTION_TIMEOUT.as_secs()
+                            );
+                            st.reset_resurrection_in_flight();
+                            st.death_hold = false;
+                            st.resurrection_fail_streak = 0;
+                            st.resurrection_fail_open = true;
+                            send_alert = true;
                         }
                     } else {
                         st.death_hold = false;
@@ -3266,6 +3305,34 @@ mod tests {
         let mut st3 = ClientState::new();
         st3.killer_ocr_started_at = Some(started);
         assert!(!st3.expire_killer_ocr_timeout(started + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn resurrection_timeout_fails_open_when_worker_stuck() {
+        let started = Instant::now();
+        let mut st = ClientState::new();
+        st.resurrection_in_flight = true;
+        st.resurrection_started_at = Some(started);
+
+        // В пределах таймаута и ровно на границе — не зависла.
+        assert!(!st.resurrection_check_stuck(started + Duration::from_secs(14)));
+        assert!(!st.resurrection_check_stuck(started + RESURRECTION_TIMEOUT));
+        // Ответа нет дольше таймаута — зависла: тревога должна отпустить.
+        assert!(
+            st.resurrection_check_stuck(started + RESURRECTION_TIMEOUT + Duration::from_secs(1)),
+            "зависший воркер должен отпускать тревогу (fail-open)"
+        );
+
+        // Сброс (восстановление HP / смена PID / закрытие окна) снимает
+        // зависание и считает поздний ответ устаревшим.
+        st.reset_resurrection_in_flight();
+        assert!(!st.resurrection_check_stuck(started + Duration::from_secs(100)));
+        assert_eq!(st.resurrection_stale_responses, 1);
+
+        // Без времени старта зависание определить нельзя.
+        let mut st2 = ClientState::new();
+        st2.resurrection_in_flight = true;
+        assert!(!st2.resurrection_check_stuck(started + Duration::from_secs(100)));
     }
 
     #[test]
