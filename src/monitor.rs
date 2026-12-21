@@ -1606,13 +1606,14 @@ fn resurrection_ocr_worker(
 }
 
 /// Захватывает центральную область окна для последующего распознавания в OCR-воркере.
-fn capture_resurrection_frame(w: &L2Window) -> Result<(Vec<u8>, usize, usize), String> {
+fn capture_resurrection_frame(
+    w: &L2Window,
+) -> Result<Option<(Vec<u8>, usize, usize)>, String> {
     let rect = resolve_disconnect_rect(w.client_w, w.client_h)?;
     if !disconnect_rect_is_on_top(w, rect) {
-        return Err(
-            "центральная область окна L2 перекрыта другим приложением — проверка воскрешения отложена"
-                .to_string(),
-        );
+        // Это не ошибка OCR: чужое окно закрывает игру, поэтому результат
+        // проверки неизвестен и fail-open не должен срабатывать.
+        return Ok(None);
     }
     let img = win::capture_screen_region(
         w.origin_x + rect.0,
@@ -1621,7 +1622,21 @@ fn capture_resurrection_frame(w: &L2Window) -> Result<(Vec<u8>, usize, usize), S
         rect.3,
     )
     .ok_or_else(|| "захват центральной области клиента не удался".to_string())?;
-    Ok((img.bgra, img.width, img.height))
+    if is_black_frame(&img) {
+        // Exclusive fullscreen / чёрный GDI-кадр также означает, что OCR
+        // не сможет надёжно проверить окно воскрешения.
+        return Ok(None);
+    }
+    Ok(Some((img.bgra, img.width, img.height)))
+}
+
+/// Нет достоверного кадра для проверки воскрешения: удерживаем тревогу и
+/// сбрасываем серию ошибок OCR. Перекрытие/чёрный кадр не расходуют fail-open.
+fn hold_resurrection_for_unobservable_capture(st: &mut ClientState, now: Instant) {
+    st.resurrection_fail_streak = 0;
+    st.resurrection_fail_open = false;
+    st.death_hold = true;
+    st.resurrection_check_at = Some(now + RESURRECTION_RECHECK);
 }
 
 /// Подпись тревоги смерти: когда в том же скане видно окно «Переподключение»,
@@ -3193,7 +3208,7 @@ impl MonitorEngine {
                             st.resurrection_check_at = Some(now + RESURRECTION_RECHECK);
                             st.resurrection_disc_seen = disc_seen.contains(&w.hwnd);
                             match capture_resurrection_frame(w) {
-                                Ok((bgra, width, height)) => {
+                                Ok(Some((bgra, width, height))) => {
                                     let request_id = next_resurrection_ocr_request_id();
                                     let request = OcrRequest::Resurrection {
                                         hwnd: w.hwnd,
@@ -3224,6 +3239,12 @@ impl MonitorEngine {
                                         st.resurrection_started_at = Some(now);
                                         st.resurrection_request_id = Some(request_id);
                                     }
+                                }
+                                Ok(None) => {
+                                    hold_resurrection_for_unobservable_capture(st, now);
+                                    eprintln!(
+                                        "[RESURRECTION] центральная область перекрыта или кадр недоступен для OCR — удерживаю тревогу, повтор через 1 с"
+                                    );
                                 }
                                 Err(e) => {
                                     send_alert =
@@ -4486,6 +4507,33 @@ mod tests {
             st.resurrection_fail_streak, 0,
             "смена PID сбрасывает счётчик ошибок OCR"
         );
+    }
+
+    #[test]
+    fn unobservable_resurrection_capture_holds_alert_without_spending_error_budget() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.resurrection_fail_streak = RESURRECTION_FAIL_OPEN - 1;
+        st.resurrection_fail_open = false;
+
+        hold_resurrection_for_unobservable_capture(&mut st, now);
+
+        assert!(st.death_hold);
+        assert_eq!(st.resurrection_fail_streak, 0);
+        assert!(!st.resurrection_fail_open);
+        assert_eq!(st.resurrection_check_at, Some(now + RESURRECTION_RECHECK));
+
+        // Следующая настоящая ошибка начинает новую серию и сама по себе
+        // не вызывает fail-open.
+        assert!(!apply_resurrection_result(
+            &mut st,
+            Err(()),
+            Some("synthetic OCR error"),
+            0.0,
+            now + RESURRECTION_RECHECK,
+        ));
+        assert_eq!(st.resurrection_fail_streak, 1);
+        assert!(st.death_hold);
     }
 
     #[test]
