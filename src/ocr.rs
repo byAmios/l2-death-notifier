@@ -807,6 +807,31 @@ fn run_ocr_pass(
     run_ocr_script(&script, bmp, lang, deadline)
 }
 
+/// Разрешает только системный Windows PowerShell 5.1 по абсолютному пути.
+/// Не используем короткое имя "powershell": поиск через текущую папку/PATH
+/// допускает запуск постороннего exe вместо системного OCR-хоста.
+fn powershell_executable() -> Result<std::path::PathBuf, String> {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .ok_or_else(|| "не удалось определить SystemRoot для Windows PowerShell".to_string())?;
+    let root = std::path::PathBuf::from(root);
+    if !root.is_absolute() {
+        return Err("SystemRoot должен содержать абсолютный путь".into());
+    }
+    let executable = root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if !executable.is_file() {
+        return Err(format!(
+            "системный Windows PowerShell 5.1 не найден: {}",
+            executable.display()
+        ));
+    }
+    Ok(executable)
+}
+
 /// Основной производственный путь: запускает OCR-скрипт PowerShell на готовом
 /// кадре БЕЗ записи на диск: скрипт и BMP уходят в дочерний PowerShell через
 /// stdin (bootstrap-загрузчик — через `-EncodedCommand`). WinRT-операции
@@ -826,7 +851,7 @@ fn run_ocr_script(
     payload.extend_from_slice(&(script.len() as u32).to_le_bytes());
     payload.extend_from_slice(script.as_bytes());
     payload.extend_from_slice(bmp);
-    let mut cmd = std::process::Command::new("powershell");
+    let mut cmd = std::process::Command::new(powershell_executable()?);
     cmd.args([
         "-NoProfile",
         "-ExecutionPolicy",
@@ -2789,6 +2814,23 @@ mod tests {
         assert_eq!(
             encode_bmp(&[], 7, 4).unwrap_err(),
             "кадр чата слишком мал для BMP"
+        );
+    }
+
+    #[test]
+    fn powershell_executable_uses_absolute_windows_system_path() {
+        let path = powershell_executable().expect("system Windows PowerShell 5.1 must exist on CI");
+        assert!(path.is_absolute(), "PowerShell path must be absolute");
+        assert!(
+            path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("powershell.exe")),
+            "expected powershell.exe, got {}",
+            path.display()
+        );
+        let normalized = path.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            normalized.contains("\\system32\\windowspowershell\\v1.0\\powershell.exe"),
+            "PowerShell must resolve from the Windows system directory: {}",
+            path.display()
         );
     }
 
