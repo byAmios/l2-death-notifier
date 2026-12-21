@@ -436,11 +436,17 @@ fn resolve_scan_rect(
             // Доли → пиксели текущего размера клиента: область не «съезжает»
             // при ресайзе окна и смене масштаба Windows.
             let (x, y, pw, ph) = r.to_px(w.client_w, w.client_h);
-            let x = x.clamp(0, w.client_w.saturating_sub(1));
-            let y = y.clamp(0, w.client_h.saturating_sub(1));
-            // Минимальный размер 20×20 px — defensive на случай битого конфига.
-            let cw = pw.clamp(20, (w.client_w - x).max(20));
-            let ch = ph.clamp(20, (w.client_h - y).max(20));
+            // Не допускаем кроп, выходящий за клиентскую область: прежний
+            // clamp(..., max(20)) мог сохранить минимум 20 px даже тогда,
+            // когда до правой/нижней границы оставалось меньше 20 px.
+            let client_w = w.client_w.max(1);
+            let client_h = w.client_h.max(1);
+            let min_w = 20.min(client_w);
+            let min_h = 20.min(client_h);
+            let x = x.clamp(0, client_w.saturating_sub(min_w));
+            let y = y.clamp(0, client_h.saturating_sub(min_h));
+            let cw = pw.clamp(min_w, (client_w - x).max(min_w));
+            let ch = ph.clamp(min_h, (client_h - y).max(min_h));
             (x, y, cw, ch)
         }
         (None, Some(r)) => {
@@ -3518,6 +3524,32 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn manual_scan_rect_never_extends_past_client_edges() {
+        let w = L2Window {
+            hwnd: 1,
+            pid: 1,
+            title: "Lineage II".to_string(),
+            origin_x: 0,
+            origin_y: 0,
+            client_w: 640,
+            client_h: 480,
+        };
+        let r = ScanRegion {
+            window_title: "Lineage II".to_string(),
+            rel_x: 0.99,
+            rel_y: 0.99,
+            rel_w: 0.01,
+            rel_h: 0.01,
+        };
+        let (x, y, cw, ch) = resolve_scan_rect(&w, Some(&r), None);
+        assert!(x >= 0 && y >= 0);
+        assert!(cw >= 20 && ch >= 20);
+        assert!(x + cw <= w.client_w);
+        assert!(y + ch <= w.client_h);
+        assert_eq!((x, y, cw, ch), (620, 460, 20, 20));
     }
 
     #[test]
