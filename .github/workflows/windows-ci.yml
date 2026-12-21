@@ -4,14 +4,16 @@ on:
   push:
     branches:
       - main
-      - fix/ocr-deadline-jobobject
-      - fix/reliability-retry-ocr-telegram
   pull_request:
     branches:
       - main
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   windows:
@@ -26,8 +28,8 @@ jobs:
       - name: Cargo check
         run: cargo check --locked
 
-      - name: Cargo tests
-        run: cargo test --locked
+      - name: Cargo tests (sequential, WinRT OCR is resource-intensive)
+        run: cargo test --locked -- --test-threads=1
 
       - name: Clippy
         run: cargo clippy --locked --all-targets
