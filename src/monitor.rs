@@ -33,7 +33,7 @@ const RESURRECTION_FAIL_OPEN: u32 = 5;
 /// (fail-open). Это страховочный слой поверх общего дедлайна OCR в 13 секунд.
 /// До 4 ожидающих и 4 активных запросов ограничены приоритетной очередью;
 /// 30 секунд покрывают одну волну ожидания и собственное выполнение запроса.
-const RESURRECTION_TIMEOUT: Duration = Duration::from_secs(30);
+const RESURRECTION_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Таймаут одного OCR-запроса в воркере. Внутренний общий дедлайн recognize_text
 /// равен 13 секундам; 20 секунд оставляют запас на диспетчеризацию и системные
@@ -121,7 +121,7 @@ const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
 
 /// Таймаут дополнительного OCR убийцы. Учитывает максимум двух волн очереди
 /// (до 8 ожидающих запросов, 4 параллельных слота) плюс общий OCR-дедлайн.
-const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(30);
+const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(45);
 static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alert_requires_resurrection(hp: f32) -> bool {
