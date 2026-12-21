@@ -643,11 +643,20 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
 
     let token = if token.starts_with("PUT_") { String::new() } else { token };
     let chat_id = if chat_id.starts_with("PUT_") { String::new() } else { chat_id };
+    // Файл может содержать только пользовательские настройки, без Telegram
+    // и ручных областей. Не отбрасываем такие значения: иначе, например,
+    // включённый OCR убийцы или отключённый детектор дисконнекта теряются
+    // после перезапуска приложения.
+    let has_non_default_preferences = !enable_disconnect_detection
+        || min_alert_interval_sec != 300
+        || enable_killer_ocr
+        || ocr_language != "Авто";
     if token.is_empty()
         && chat_id.is_empty()
         && scan_region.is_none()
         && chat_region.is_none()
         && hp_region.is_none()
+        && !has_non_default_preferences
     {
         return None;
     }
@@ -933,6 +942,29 @@ mod tests {
         std::fs::write(&path, r#"{"OcrLanguage":"","BotToken":"1:A"}"#).unwrap();
         let cfg = read_config(&path).unwrap();
         assert_eq!(cfg.ocr_language, "Авто");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn settings_only_config_is_loaded_without_credentials_or_regions() {
+        let path = temp_config("settings-only");
+        std::fs::write(
+            &path,
+            r#"{ "EnableDisconnectDetection": false, "MinAlertIntervalSec": 45, "EnableKillerOcr": true, "OcrLanguage": "Русский" }"#,
+        )
+        .unwrap();
+
+        let cfg = read_config(&path).expect("meaningful settings must keep the config");
+        assert!(cfg.token.is_empty());
+        assert!(cfg.chat_id.is_empty());
+        assert!(!cfg.enable_disconnect_detection);
+        assert_eq!(cfg.min_alert_interval_sec, 45);
+        assert!(cfg.enable_killer_ocr);
+        assert_eq!(cfg.ocr_language, "Русский");
+        assert!(cfg.scan_region.is_none());
+        assert!(cfg.chat_region.is_none());
+        assert!(cfg.hp_region.is_none());
+
         cleanup(&path);
     }
 
