@@ -122,11 +122,9 @@ const DISCONNECT_REARM_SCANS: u32 = 2;
 /// дёргаем на каждом скане, а ждём этот интервал. Первая проверка — сразу.
 const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
 
-/// Таймаут OCR-запроса убийцы: если WinRT `RecognizeAsync` не ответил за это
-/// время, запрос считается зависшим — состояние сбрасывается в цикле
-/// сканирования, чтобы follow-up не висел вечно и `killer_ocr_started`
-/// не блокировал следующий запуск OCR.
-const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(5);
+/// Таймаут дополнительного OCR убийцы. Должен быть не меньше общего OCR-дедлайна:
+/// распознавание убийцы не задерживает основное уведомление, а только follow-up.
+const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(15);
 static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alert_requires_resurrection(hp: f32) -> bool {
@@ -1212,80 +1210,167 @@ fn process_ocr_request(request: OcrRequest) -> OcrResponse {
     }
 }
 
-/// Цикл OCR-воркера: каждый запрос обрабатывается в отдельном потоке, ожидание
-/// — не дольше `timeout`. Поток запроса выполняет `recognize_text`, внутри
-/// которого дочерний процесс PowerShell OCR имеет жёсткий дедлайн
-/// (`run_process_with_stdin`: kill по таймауту + Job Object), поэтому поток
-/// гарантированно завершается и освобождает слот. `timeout` — страховка: если
-/// поток всё же не вернулся, он бросается, а воркер продолжает обслуживать
-/// следующие запросы (Resurrection / Killer / Test OCR). Число живых потоков
-/// ограничено пулом (`OCR_POOL_LIMIT`) — при заполненном пуле новые запросы
-/// отклоняются сразу с ошибкой, ресурсы не накапливаются.
+/// Приоритет запросов: подтверждение смерти должно запускаться раньше
+/// дополнительного распознавания убийцы и пользовательского теста.
+fn ocr_request_priority(request: &OcrRequest) -> u8 {
+    match request {
+        OcrRequest::Resurrection { .. } => 0,
+        OcrRequest::Killer { .. } => 1,
+        OcrRequest::Test { .. } => 2,
+    }
+}
+
+/// Одновременно обрабатываем несколько OCR-запросов с жёстким лимитом
+/// количества живых потоков. В отличие от прежнего цикла, воркер не ждёт
+/// результат одного запроса перед приёмом следующего: Resurrection не
+/// простаивает за Killer/Test, а завершения и таймауты отслеживаются независимо.
 fn ocr_worker_loop(
     request_rx: mpsc::Receiver<OcrRequest>,
     response_tx: mpsc::Sender<OcrResponse>,
     timeout: Duration,
     process: impl Fn(OcrRequest) -> OcrResponse + Clone + Send + 'static,
 ) {
-    // Число живых потоков-запросов (обрабатывается + зависло). Зависший поток
-    // слот не возвращает — именно пул их и считает.
-    let mut live: usize = 0;
-    while let Ok(request) = request_rx.recv() {
-        let meta = ocr_request_meta(&request);
-        if live >= OCR_POOL_LIMIT {
-            eprintln!(
-                "[OCR] пул заполнен зависшими запросами ({live}/{OCR_POOL_LIMIT}) — запрос отклонён, новый поток не создаётся"
-            );
-            let rejected = ocr_error_response(
-                &meta,
-                &format!(
-                    "пул OCR заполнен зависшими запросами ({live}/{OCR_POOL_LIMIT}) — запрос отклонён"
-                ),
-                0,
-            );
-            if response_tx.send(rejected).is_err() {
-                break;
-            }
-            continue;
-        }
-        let process = process.clone();
-        let (done_tx, done_rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("ocr-request".into())
-            .spawn(move || {
-                let _ = done_tx.send(process(request));
-            });
-        let response = match spawned {
-            Ok(_) => {
-                live += 1;
-                match done_rx.recv_timeout(timeout) {
-                    Ok(response) => {
-                        // Поток завершился — слот освобождён.
-                        live -= 1;
-                        response
+    struct PendingJob {
+        meta: OcrReqMeta,
+        result_rx: mpsc::Receiver<OcrResponse>,
+        join: std::thread::JoinHandle<()>,
+        deadline: Instant,
+        response_sent: bool,
+    }
+
+    let mut jobs: Vec<PendingJob> = Vec::new();
+    let mut pending_requests: Vec<OcrRequest> = Vec::new();
+    let mut disconnected = false;
+
+    loop {
+        // Забираем завершившиеся запросы. Если ответ уже был отправлен по
+        // таймауту, поздний результат только дожидается завершения потока и
+        // отбрасывается, чтобы не создать устаревшее уведомление.
+        let mut index = 0;
+        while index < jobs.len() {
+            let ready = match jobs[index].result_rx.try_recv() {
+                Ok(response) => Some(Ok(response)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = ready {
+                let mut job = jobs.swap_remove(index);
+                let _ = job.join.join();
+                if !job.response_sent {
+                    let response = match result {
+                        Ok(response) => response,
+                        Err(()) => ocr_error_response(
+                            &job.meta,
+                            "OCR-поток завершился без ответа (возможна паника)",
+                            0,
+                        ),
+                    };
+                    if response_tx.send(response).is_err() {
+                        disconnected = true;
                     }
-                    Err(_) => {
-                        eprintln!(
-                            "[OCR] зависший запрос (> {} c, дочерний процесс OCR не вернул) — поток запроса брошен, воркер продолжает обработку",
-                            timeout.as_secs()
-                        );
-                        // Слот НЕ освобождается: поток завис и ответ не вернёт.
-                        ocr_error_response(
-                            &meta,
-                            &format!("OCR завис: нет ответа за {} c", timeout.as_secs()),
-                            timeout.as_millis(),
-                        )
+                }
+            } else {
+                if !jobs[index].response_sent && Instant::now() >= jobs[index].deadline {
+                    let job = &mut jobs[index];
+                    let error = ocr_error_response(
+                        &job.meta,
+                        &format!("OCR: запрос превысил общий лимит {} с", timeout.as_secs()),
+                        timeout.as_millis(),
+                    );
+                    job.response_sent = true;
+                    if response_tx.send(error).is_err() {
+                        disconnected = true;
+                    }
+                }
+                index += 1;
+            }
+        }
+
+        // Забираем всю текущую пачку, чтобы отсортировать её по приоритету.
+        if !disconnected {
+            loop {
+                match request_rx.try_recv() {
+                    Ok(request) => pending_requests.push(request),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
                     }
                 }
             }
-            Err(error) => {
-                // Поток не запущен — слот не израсходован.
-                eprintln!("[OCR] не удалось запустить поток OCR-запроса: {error}");
-                ocr_error_response(&meta, &format!("не удалось запустить поток OCR-запроса: {error}"), 0)
+        }
+
+        pending_requests.sort_by_key(ocr_request_priority);
+
+        // Запускаем доступные слоты. Дедлайн начинается при фактическом
+        // старте worker-потока, а не при постановке запроса в mpsc-очередь.
+        while !pending_requests.is_empty() && jobs.len() < OCR_POOL_LIMIT {
+            let request = pending_requests.remove(0);
+            let meta = ocr_request_meta(&request);
+            let process = process.clone();
+            let (done_tx, done_rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("ocr-request".into())
+                .spawn(move || {
+                    let _ = done_tx.send(process(request));
+                });
+
+            match spawned {
+                Ok(join) => jobs.push(PendingJob {
+                    meta,
+                    result_rx: done_rx,
+                    join,
+                    deadline: Instant::now() + timeout,
+                    response_sent: false,
+                }),
+                Err(error) => {
+                    let response = ocr_error_response(
+                        &meta,
+                        &format!("не удалось запустить поток OCR-запроса: {error}"),
+                        0,
+                    );
+                    if response_tx.send(response).is_err() {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
-        };
-        if response_tx.send(response).is_err() {
+        }
+
+        // Если очередь накопилась, но все слоты заняты, отклоняем оставшиеся
+        // запросы сразу. У них не начинается таймер ожидания в очереди.
+        while !pending_requests.is_empty() {
+            let request = pending_requests.remove(0);
+            let meta = ocr_request_meta(&request);
+            let response = ocr_error_response(
+                &meta,
+                &format!(
+                    "пул OCR занят ({}/{}) — запрос отклонён без ожидания очереди",
+                    jobs.len(),
+                    OCR_POOL_LIMIT
+                ),
+                0,
+            );
+            if response_tx.send(response).is_err() {
+                disconnected = true;
+                break;
+            }
+        }
+
+        if disconnected && jobs.is_empty() {
             break;
+        }
+
+        // Короткое ожидание нового входящего сообщения; за это время следующий
+        // проход цикла проверит результаты и дедлайны всех активных запросов.
+        if !disconnected {
+            match request_rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(request) => pending_requests.push(request),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
