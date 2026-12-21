@@ -1373,16 +1373,17 @@ fn run_process_with_stdin_until(
     };
     let pid = child.id();
 
-    // Для OCR Job Object обязателен: без него наследованные pipe handles
-    // потомка могут навсегда задержать writer/readers после kill родителя.
-    // При отказе назначения завершаем PowerShell и возвращаем ошибку, а не
-    // продолжаем с ложным обещанием KILL_ON_JOB_CLOSE.
+    // Job Object — дополнительная защита дерева процессов. Если Windows
+    // запрещает назначение (например, из-за ограничений родительского job),
+    // OCR всё равно может работать: основной PowerShell завершается через
+    // kill/wait, а отказ явно попадает в лог, без ложного обещания KILL_ON_JOB_CLOSE.
     let mut job = match job_object::create_and_assign(pid) {
         Ok(guard) => Some(guard),
         Err(error) => {
-            eprintln!("[OCR] Job Object недоступен для pid={pid}: {error}");
-            let result = abort_child(child, pid, &format!("не удалось создать/назначить Job Object: {error}"));
-            return Err(result);
+            eprintln!(
+                "[OCR] Job Object не назначен для pid={pid}: {error}; доступен только прямой kill/wait"
+            );
+            None
         }
     };
 
