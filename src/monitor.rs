@@ -716,6 +716,10 @@ struct KillerFollowUpPending {
     next_retry: Option<Instant>,
 }
 
+fn killer_followup_expired(pending: &KillerFollowUpPending, now: Instant) -> bool {
+    now.saturating_duration_since(pending.created) > KILLER_FOLLOWUP_TTL
+}
+
 impl ClientState {
     fn new() -> Self {
         Self {
@@ -2044,6 +2048,22 @@ impl MonitorEngine {
         token: &str,
         chat_id: &str,
     ) {
+        let expired = self
+            .states
+            .get(&hwnd)
+            .and_then(|st| st.killer_followup_pending.as_ref())
+            .is_some_and(|pending| killer_followup_expired(pending, now));
+        if expired {
+            if let Some(st) = self.states.get_mut(&hwnd) {
+                st.killer_followup_pending = None;
+            }
+            eprintln!(
+                "[OCR] killer follow-up expired before delivery (hwnd 0x{:X})",
+                hwnd
+            );
+            return;
+        }
+
         let Some(pending) = self
             .states
             .get(&hwnd)
@@ -2053,7 +2073,6 @@ impl MonitorEngine {
         };
         if pending.request_id.is_some()
             || pending.attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS
-            || now.saturating_duration_since(pending.created) > KILLER_FOLLOWUP_TTL
             || pending.next_retry.is_some_and(|deadline| now < deadline)
         {
             return;
@@ -3041,9 +3060,9 @@ impl MonitorEngine {
             .filter_map(|(&hwnd, st)| {
                 st.killer_followup_pending.as_ref().and_then(|pending| {
                     (pending.request_id.is_none()
-                        && pending.attempts < KILLER_FOLLOWUP_MAX_ATTEMPTS
-                        && now.saturating_duration_since(pending.created) <= KILLER_FOLLOWUP_TTL
-                        && pending.next_retry.is_none_or(|deadline| now >= deadline))
+                        && (killer_followup_expired(pending, now)
+                            || (pending.attempts < KILLER_FOLLOWUP_MAX_ATTEMPTS
+                                && pending.next_retry.is_none_or(|deadline| now >= deadline))))
                     .then_some(hwnd)
                 })
             })
@@ -4177,24 +4196,23 @@ mod tests {
 
     #[test]
     fn killer_followup_queue_wait_does_not_spend_send_attempts_and_expires() {
-        let now = Instant::now();
+        let created = Instant::now();
         let pending = KillerFollowUpPending {
             text: "Убийца: Test".into(),
-            created: now,
+            created,
             request_id: None,
             attempts: 0,
-            next_retry: Some(now + KILLER_FOLLOWUP_RETRY_INTERVAL),
+            next_retry: Some(created + KILLER_FOLLOWUP_RETRY_INTERVAL),
         };
         assert_eq!(pending.attempts, 0, "queue full is not a network send");
-        assert!(
-            now + KILLER_FOLLOWUP_TTL
-                > pending.created + KILLER_FOLLOWUP_TTL - Duration::from_nanos(1)
-        );
-        assert!(
-            (now + KILLER_FOLLOWUP_TTL + Duration::from_nanos(1))
-                .saturating_duration_since(pending.created)
-                > KILLER_FOLLOWUP_TTL
-        );
+        assert!(!killer_followup_expired(
+            &pending,
+            created + KILLER_FOLLOWUP_TTL
+        ));
+        assert!(killer_followup_expired(
+            &pending,
+            created + KILLER_FOLLOWUP_TTL + Duration::from_nanos(1)
+        ));
     }
 
     #[test]
