@@ -1,0 +1,35 @@
+name: Windows Rust CI
+
+on:
+  push:
+    branches:
+      - main
+      - fix/ocr-deadline-jobobject
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo check
+        run: cargo check --locked
+
+      - name: Cargo tests
+        run: cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets
+
+      - name: Release build
+        run: cargo build --locked --release

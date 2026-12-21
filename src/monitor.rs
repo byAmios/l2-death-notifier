@@ -30,31 +30,26 @@ const RESURRECTION_FAIL_OPEN: u32 = 5;
 
 /// Таймаут проверки окна «Воскрешение»: если OCR-воркер не ответил за это
 /// время, проверка считается зависшей и тревога отправляется без подтверждения
-/// (fail-open). Это страховочный слой поверх жёсткого дедлайна дочернего
-/// процесса OCR (`run_process_with_stdin`): 15 секунд покрывают худший случай
-/// (2 прохода × `OCR_TIMEOUT`=6 c + запуск PowerShell), но если воркер по
-/// какой-то причине не ответит, тревога всё равно отправится через 15 секунд.
-const RESURRECTION_TIMEOUT: Duration = Duration::from_secs(15);
+/// (fail-open). Это страховочный слой поверх общего дедлайна OCR в 13 секунд.
+/// До 4 ожидающих и 4 активных запросов ограничены приоритетной очередью;
+/// 30 секунд покрывают одну волну ожидания и собственное выполнение запроса.
+const RESURRECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Таймаут одного OCR-запроса в воркере. Теперь это страховка: каждый запрос
-/// выполняет `recognize_text`, внутри которого дочерний процесс PowerShell
-/// имеет жёсткий дедлайн (`OCR_TIMEOUT`=6 c на проход + принудительное
-/// завершение), поэтому поток запроса гарантированно возвращается. 20 секунд
-/// покрывают худший легитимный случай (2 прохода × 6 c + запуск); если поток
-/// всё же не вернулся, он бросается, а воркер продолжает обработку.
+/// Таймаут одного OCR-запроса в воркере. Внутренний общий дедлайн recognize_text
+/// равен 13 секундам; 20 секунд оставляют запас на диспетчеризацию и системные
+/// задержки. Если обработчик всё же не вернулся, результат переводится в ошибку.
 const OCR_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Предел одновременно живых потоков OCR-запросов (обрабатывается + зависло).
-/// Это insurance-слой: каждый OCR-запрос теперь имеет жёсткий дедлайн
-/// дочернего процесса (`run_process_with_stdin`: kill по таймауту + Job
-/// Object `KILL_ON_JOB_CLOSE`), поэтому поток запроса гарантированно
-/// завершается и освобождает слот — пул НЕ может заполниться зависшими
-/// запросами навсегда. Лимит защищает от патологического накопления, если
-/// дедлайн сам откажет: при заполненном пуле новые запросы отклоняются сразу
-/// с ошибкой (монитор воспринимает это как обычный сбой OCR — fail-open
-/// воскрешения, ошибка статуса у killer/test). Обычная одновременность — 2–3
-/// запроса (воскрешение + убийца + тест), 4 даёт запас.
+/// Каждый запрос ограничен общим дедлайном recognize_text() и дедлайном
+/// дочернего PowerShell-процесса; Job Object дополнительно закрывает дерево
+/// процессов при завершении. Пул ограничивает патологическое накопление,
+/// а отдельная bounded queue сохраняет приоритет Resurrection над Killer/Test.
+/// Один слот остаётся резервом для критической проверки смерти.
 const OCR_POOL_LIMIT: usize = 4;
+/// Ограничение ожидания в очереди. При переполнении сохраняются самые
+/// приоритетные запросы (Resurrection раньше Killer и Test).
+const OCR_PENDING_LIMIT: usize = 4;
 /// Безопасный порог HP для снятия защёлки тревоги смерти: защёлка снимается,
 /// только пока HP стабильно держится выше этого порога несколько сканов подряд.
 const HP_SAFE_PERCENT: f32 = 30.0;
@@ -122,9 +117,9 @@ const DISCONNECT_REARM_SCANS: u32 = 2;
 /// дёргаем на каждом скане, а ждём этот интервал. Первая проверка — сразу.
 const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
 
-/// Таймаут дополнительного OCR убийцы. Должен быть не меньше общего OCR-дедлайна:
-/// распознавание убийцы не задерживает основное уведомление, а только follow-up.
-const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(15);
+/// Таймаут дополнительного OCR убийцы. Учитывает максимум двух волн очереди
+/// (до 8 ожидающих запросов, 4 параллельных слота) плюс общий OCR-дедлайн.
+const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(30);
 static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alert_requires_resurrection(hp: f32) -> bool {
@@ -1236,16 +1231,17 @@ fn ocr_worker_loop(
         join: std::thread::JoinHandle<()>,
         deadline: Instant,
         response_sent: bool,
+        is_resurrection: bool,
     }
 
     let mut jobs: Vec<PendingJob> = Vec::new();
     let mut pending_requests: Vec<OcrRequest> = Vec::new();
-    let mut disconnected = false;
+    let mut request_closed = false;
+    let mut response_closed = false;
 
     loop {
-        // Забираем завершившиеся запросы. Если ответ уже был отправлен по
-        // таймауту, поздний результат только дожидается завершения потока и
-        // отбрасывается, чтобы не создать устаревшее уведомление.
+        // Забираем завершившиеся запросы. После таймаута поздний ответ
+        // отбрасывается, но поток удерживается в пуле до фактического выхода.
         let mut index = 0;
         while index < jobs.len() {
             let ready = match jobs[index].result_rx.try_recv() {
@@ -1254,9 +1250,9 @@ fn ocr_worker_loop(
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some(result) = ready {
-                let mut job = jobs.swap_remove(index);
+                let job = jobs.swap_remove(index);
                 let _ = job.join.join();
-                if !job.response_sent {
+                if !job.response_sent && !response_closed {
                     let response = match result {
                         Ok(response) => response,
                         Err(()) => ocr_error_response(
@@ -1266,7 +1262,7 @@ fn ocr_worker_loop(
                         ),
                     };
                     if response_tx.send(response).is_err() {
-                        disconnected = true;
+                        response_closed = true;
                     }
                 }
             } else {
@@ -1278,22 +1274,22 @@ fn ocr_worker_loop(
                         timeout.as_millis(),
                     );
                     job.response_sent = true;
-                    if response_tx.send(error).is_err() {
-                        disconnected = true;
+                    if !response_closed && response_tx.send(error).is_err() {
+                        response_closed = true;
                     }
                 }
                 index += 1;
             }
         }
 
-        // Забираем всю текущую пачку, чтобы отсортировать её по приоритету.
-        if !disconnected {
+        // Забираем всю текущую пачку, чтобы приоритет применялся до запуска.
+        if !request_closed && !response_closed {
             loop {
                 match request_rx.try_recv() {
                     Ok(request) => pending_requests.push(request),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        disconnected = true;
+                        request_closed = true;
                         break;
                     }
                 }
@@ -1302,11 +1298,36 @@ fn ocr_worker_loop(
 
         pending_requests.sort_by_key(ocr_request_priority);
 
-        // Запускаем доступные слоты. Дедлайн начинается при фактическом
-        // старте worker-потока, а не при постановке запроса в mpsc-очередь.
-        while !pending_requests.is_empty() && jobs.len() < OCR_POOL_LIMIT {
+        // Ограничиваем ожидающую очередь. После сортировки в конец попадают
+        // наименее приоритетные задачи, поэтому сначала отбрасываются Test.
+        while pending_requests.len() > OCR_PENDING_LIMIT && !response_closed {
+            let Some(request) = pending_requests.pop() else {
+                break;
+            };
+            let meta = ocr_request_meta(&request);
+            let response = ocr_error_response(
+                &meta,
+                "очередь OCR переполнена — запрос отклонён",
+                0,
+            );
+            if response_tx.send(response).is_err() {
+                response_closed = true;
+            }
+        }
+
+        // Приоритетная задача может занять четвёртый слот; Killer/Test вместе
+        // могут занимать не более трёх. Дедлайн запускается только при старте.
+        while !response_closed && !pending_requests.is_empty() && jobs.len() < OCR_POOL_LIMIT {
             let request = pending_requests.remove(0);
             let meta = ocr_request_meta(&request);
+            let is_resurrection = matches!(&request, OcrRequest::Resurrection { .. });
+            let noncritical_live = jobs.iter().filter(|job| !job.is_resurrection).count();
+
+            if !is_resurrection && noncritical_live >= OCR_POOL_LIMIT.saturating_sub(1) {
+                pending_requests.insert(0, request);
+                break;
+            }
+
             let process = process.clone();
             let (done_tx, done_rx) = mpsc::channel();
             let spawned = std::thread::Builder::new()
@@ -1322,6 +1343,7 @@ fn ocr_worker_loop(
                     join,
                     deadline: Instant::now() + timeout,
                     response_sent: false,
+                    is_resurrection,
                 }),
                 Err(error) => {
                     let response = ocr_error_response(
@@ -1330,62 +1352,41 @@ fn ocr_worker_loop(
                         0,
                     );
                     if response_tx.send(response).is_err() {
-                        disconnected = true;
-                        break;
+                        response_closed = true;
                     }
                 }
             }
         }
 
-        // Если очередь накопилась, но все слоты заняты, отклоняем оставшиеся
-        // запросы сразу. У них не начинается таймер ожидания в очереди.
-        while !pending_requests.is_empty() {
-            let request = pending_requests.remove(0);
-            let meta = ocr_request_meta(&request);
-            let response = ocr_error_response(
-                &meta,
-                &format!(
-                    "пул OCR занят ({}/{}) — запрос отклонён без ожидания очереди",
-                    jobs.len(),
-                    OCR_POOL_LIMIT
-                ),
-                0,
-            );
-            if response_tx.send(response).is_err() {
-                disconnected = true;
-                break;
-            }
+        // Если потребитель ответов ушёл, ожидающие задачи уже некому доставлять.
+        // Если закрыт только sender запросов, ранее принятые задачи дорабатываем.
+        if response_closed {
+            pending_requests.clear();
         }
 
-        if disconnected && jobs.is_empty() {
+        if (request_closed || response_closed) && jobs.is_empty() && pending_requests.is_empty() {
             break;
         }
 
-        // Короткое ожидание нового входящего сообщения; за это время следующий
-        // проход цикла проверит результаты и дедлайны всех активных запросов.
-        if !disconnected {
+        if !request_closed && !response_closed {
             match request_rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(request) => pending_requests.push(request),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
+                Err(mpsc::RecvTimeoutError::Disconnected) => request_closed = true,
             }
         } else {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
-
 fn resurrection_ocr_worker(
     request_rx: mpsc::Receiver<OcrRequest>,
     response_tx: mpsc::Sender<OcrResponse>,
 ) {
-    // WinRT OCR выполняется в дочернем процессе PowerShell с жёстким дедлайном
-    // (`run_process_with_stdin`), а не в потоках монитора: поток запроса
-    // гарантированно завершается (дочерний процесс убивается по таймауту).
-    // Зависший запрос не блокирует воркер: после OCR_REQUEST_TIMEOUT поток
-    // запроса бросается, а цикл продолжает работу. Живые потоки ограничены
-    // пулом (OCR_POOL_LIMIT): при заполненном пуле новые запросы отклоняются
-    // с ошибкой без спавна потока — ресурсы не накапливаются.
+    // WinRT OCR выполняется в дочернем PowerShell с жёстким дедлайном.
+    // Воркера не блокирует один запрос: результаты и дедлайны отслеживаются
+    // независимо. Активный пул и ожидающая очередь ограничены; Resurrection
+    // имеет приоритет и резервный слот, а старые ответы после таймаута отбрасываются.
     ocr_worker_loop(request_rx, response_tx, OCR_REQUEST_TIMEOUT, process_ocr_request);
 }
 
@@ -3609,64 +3610,73 @@ mod tests {
     }
 
     #[test]
-    fn ocr_pool_limit_rejects_requests_when_full_of_hung() {
+    fn ocr_pool_reserves_a_slot_for_resurrection() {
         let (req_tx, req_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            // Все запросы «висят» (спят дольше таймаута) — пул заполняется.
-            ocr_worker_loop(req_rx, resp_tx, Duration::from_millis(100), |request| {
-                std::thread::sleep(Duration::from_millis(500));
-                ocr_error_response(&ocr_request_meta(&request), "поздний ответ", 0)
+            // Три non-critical задачи занимают доступные им слоты, а четвёртый
+            // остаётся зарезервированным под проверку смерти.
+            ocr_worker_loop(req_rx, resp_tx, Duration::from_secs(3), move |request| {
+                let kind = match &request {
+                    OcrRequest::Resurrection { .. } => "resurrection",
+                    OcrRequest::Killer { .. } => "killer",
+                    OcrRequest::Test { .. } => "test",
+                };
+                let _ = started_tx.send(kind);
+                std::thread::sleep(Duration::from_millis(700));
+                ocr_error_response(&ocr_request_meta(&request), "synthetic completion", 0)
             });
         });
 
-        // Заполняем пул: каждый зависший запрос отдаёт ошибку «завис» по таймауту.
-        for i in 0..OCR_POOL_LIMIT {
-            req_tx
-                .send(OcrRequest::Resurrection {
-                    hwnd: 100 + i,
-                    bgra: vec![0u8; 16],
-                    w: 2,
-                    h: 2,
-                    lang: "auto".into(),
-                })
-                .unwrap();
-            match resp_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("ошибка таймаута должна прийти")
-            {
-                OcrResponse::Resurrection { error, .. } => {
-                    let err = error.expect("ошибка должна быть");
-                    assert!(err.contains("завис"), "сообщение таймаута: {err}");
-                }
-                _ => panic!("ожидалась ошибка таймаута Resurrection"),
-            }
+        for i in 0..3 {
+            req_tx.send(OcrRequest::Test {
+                bgra: vec![0; 16], w: 2, h: 2, lang: format!("test-{i}"),
+            }).unwrap();
+        }
+        // Дожидаемся фактического старта всех трёх фоновых задач.
+        for _ in 0..3 {
+            assert_eq!(
+                started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                "test"
+            );
         }
 
-        // Пул полон: следующий запрос отклоняется СРАЗУ, без спавна потока.
-        req_tx
-            .send(OcrRequest::Killer {
-                hwnd: 200,
-                request_id: 9,
-                bgra: vec![0u8; 16],
-                w: 2,
-                h: 2,
-                lang: "auto".into(),
-            })
-            .unwrap();
-        match resp_rx
-            .recv_timeout(Duration::from_millis(500))
-            .expect("отклонение должно прийти сразу (пул полон)")
-        {
-            OcrResponse::Killer { reason, .. } => {
-                let reason = reason.expect("причина отклонения должна быть");
-                assert!(reason.contains("пул"), "сообщение отклонения: {reason}");
-            }
-            _ => panic!("ожидалось мгновенное отклонение Killer"),
-        }
+        // Test оказывается в очереди первым, но Resurrection должен стартовать
+        // следующим в зарезервированном четвёртом слоте.
+        req_tx.send(OcrRequest::Test {
+            bgra: vec![0; 16], w: 2, h: 2, lang: "queued-test".into(),
+        }).unwrap();
+        req_tx.send(OcrRequest::Resurrection {
+            hwnd: 77, bgra: vec![0; 16], w: 2, h: 2, lang: "auto".into(),
+        }).unwrap();
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "resurrection"
+        );
 
         drop(req_tx);
+        while resp_rx.recv_timeout(Duration::from_secs(3)).is_ok() {}
         worker.join().expect("поток воркера должен завершиться штатно");
+    }
+
+    #[test]
+    fn ocr_request_priority_orders_resurrection_before_background_work() {
+        let mut requests = vec![
+            OcrRequest::Test {
+                bgra: vec![], w: 0, h: 0, lang: "auto".into(),
+            },
+            OcrRequest::Killer {
+                hwnd: 1, request_id: 1, bgra: vec![], w: 0, h: 0, lang: "auto".into(),
+            },
+            OcrRequest::Resurrection {
+                hwnd: 2, bgra: vec![], w: 0, h: 0, lang: "auto".into(),
+            },
+        ];
+        requests.sort_by_key(ocr_request_priority);
+        assert!(matches!(&requests[0], OcrRequest::Resurrection { .. }));
+        assert!(matches!(&requests[1], OcrRequest::Killer { .. }));
+        assert!(matches!(&requests[2], OcrRequest::Test { .. }));
     }
 
     #[test]
