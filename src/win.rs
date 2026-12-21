@@ -193,6 +193,7 @@ unsafe extern "system" {
     fn CreateMutexW(lpMutexAttributes: *const c_void, bInitialOwner: BOOL, lpName: *const u16) -> HANDLE;
     fn CloseHandle(hObject: HANDLE) -> BOOL;
     fn GetLastError() -> u32;
+    fn SetLastError(dwErrCode: u32);
     fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> BOOL;
     fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: BOOL, dwProcessId: u32) -> HANDLE;
     fn QueryFullProcessImageNameW(
@@ -208,12 +209,18 @@ unsafe extern "system" {
 /// сессии (этот процесс первый); `false` — `GetLastError() ==
 /// ERROR_ALREADY_EXISTS`, копия уже работает. Handle держится до закрытия
 /// guard'ом / выходом процесса (ОС освободит и при падении).
-pub fn create_named_mutex(name: &str) -> (bool, HANDLE) {
+pub fn create_named_mutex(name: &str) -> Result<(bool, HANDLE), u32> {
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
+        // Успешный CreateMutexW не обязан обнулять LastError для нового
+        // объекта, поэтому задаём известное значение до вызова.
+        SetLastError(0);
         let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
-        let created = GetLastError() != ERROR_ALREADY_EXISTS;
-        (created, handle)
+        let error = GetLastError();
+        if handle.is_null() {
+            return Err(error);
+        }
+        Ok((error != ERROR_ALREADY_EXISTS, handle))
     }
 }
 
