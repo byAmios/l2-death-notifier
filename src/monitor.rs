@@ -912,6 +912,11 @@ impl ClientState {
         self.disconnect_merge_pending = true;
     }
 
+    fn mark_live_alert_delivered(&mut self, now: Instant) {
+        self.last_alert_at = Some(now);
+        self.disconnect_merge_pending = false;
+    }
+
     fn rearm_disconnect(&mut self) {
         self.disconnect_seen_streak = 0;
         self.disconnect_armed = true;
@@ -1993,8 +1998,7 @@ impl MonitorEngine {
                         st.next_retry = None;
                         st.last_error = None;
                         st.last_ack_ok = Some(true);
-                        st.last_alert_at = Some(now);
-                        st.disconnect_merge_pending = false;
+                        st.mark_live_alert_delivered(now);
                     } else {
                         st.retry_pending = true;
                         st.last_ack_ok = Some(false);
@@ -3864,14 +3868,15 @@ mod tests {
     fn merged_disconnect_marker_survives_retry_and_clears_after_success() {
         let mut st = ClientState::new();
         st.consume_disconnect_into_death();
-        // Ошибка доставки не должна терять отметку объединённого события.
+
+        // Ошибка доставки оставляет отметку для повторного LiveAlert.
         st.retry_pending = true;
         assert!(st.disconnect_merge_pending);
 
-        // Успешный ACK очищает её (поведение helper проверяется отдельно
-        // через прямое состояние, используемое веткой LiveAlert ACK).
-        st.disconnect_merge_pending = false;
+        // Только успешная доставка основного уведомления очищает отметку.
+        st.mark_live_alert_delivered(Instant::now());
         assert!(!st.disconnect_merge_pending);
+        assert!(st.last_alert_at.is_some());
     }
 
     #[test]
