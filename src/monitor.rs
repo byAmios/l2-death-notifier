@@ -801,6 +801,10 @@ struct ClientState {
     disconnect_next_retry: Option<Instant>,
     disconnect_last_error: Option<String>,
     last_alert_at: Option<Instant>,
+    /// Последняя доставленная тревога была LiveAlert. Следующий отдельный
+    /// Disconnect относится к тому же игровому инциденту и не блокируется
+    /// общим cooldown между тревогами.
+    last_alert_was_live: bool,
     /// Последний известный PID окна: смена PID = персонаж/окно сменились.
     last_pid: u32,
     /// Защёлка тревоги смерти: пока true, повторные уведомления о смерти не
@@ -884,6 +888,7 @@ impl ClientState {
             disconnect_next_retry: None,
             disconnect_last_error: None,
             last_alert_at: None,
+            last_alert_was_live: false,
             last_pid: 0,
             death_latched: false,
             latch_recovery_streak: 0,
@@ -972,6 +977,7 @@ impl ClientState {
             self.disconnect_attempts = 0;
             self.disconnect_next_retry = None;
             self.disconnect_last_error = None;
+            self.last_alert_was_live = false;
 
             self.death_latched = false;
             self.latch_recovery_streak = 0;
@@ -1135,7 +1141,13 @@ impl ClientState {
 
     fn mark_live_alert_delivered(&mut self, now: Instant) {
         self.last_alert_at = Some(now);
+        self.last_alert_was_live = true;
         self.disconnect_merge_pending = false;
+    }
+
+    fn mark_disconnect_delivered(&mut self, now: Instant) {
+        self.last_alert_at = Some(now);
+        self.last_alert_was_live = false;
     }
 
     fn rearm_disconnect(&mut self) {
@@ -1395,6 +1407,16 @@ fn try_queue_killer_ocr(
 /// (прошло меньше `min_sec` секунд с последней отправки).
 fn should_suppress_for_min_interval(interval_suppressed: bool, retry_due: bool) -> bool {
     interval_suppressed && !retry_due
+}
+
+/// Отдельный Disconnect после доставленного LiveAlert — часть того же
+/// игрового инцидента. Не теряем его из-за общего интервала между тревогами.
+fn should_suppress_disconnect_for_min_interval(
+    interval_suppressed: bool,
+    retry_due: bool,
+    last_alert_was_live: bool,
+) -> bool {
+    should_suppress_for_min_interval(interval_suppressed && !last_alert_was_live, retry_due)
 }
 
 fn alert_interval_suppressed(last: Option<Instant>, now: Instant, min_sec: u32) -> bool {
@@ -2596,7 +2618,7 @@ impl MonitorEngine {
                         st.disconnect_attempts = 0;
                         st.disconnect_next_retry = None;
                         st.disconnect_last_error = None;
-                        st.last_alert_at = Some(now);
+                        st.mark_disconnect_delivered(now);
                         eprintln!("[DISCONNECT] delivered (hwnd 0x{:X})", hwnd);
                     } else {
                         let err = res
@@ -3530,6 +3552,10 @@ impl MonitorEngine {
                     now,
                     cfg.min_alert_interval_sec,
                 );
+                let last_alert_was_live = self
+                    .states
+                    .get(&w.hwnd)
+                    .is_some_and(|st| st.last_alert_was_live);
                 let st = self.states.entry(w.hwnd).or_insert_with(ClientState::new);
                 if seen {
                     st.disconnect_missing = 0;
@@ -3574,7 +3600,11 @@ impl MonitorEngine {
                                 cfg.min_alert_interval_sec,
                                 "дисконнект (объединён с тревогой смерти)",
                             );
-                        } else if should_suppress_for_min_interval(!interval_ok, retry_due) {
+                        } else if should_suppress_disconnect_for_min_interval(
+                            !interval_ok,
+                            retry_due,
+                            last_alert_was_live,
+                        ) {
                             suppress_alert(
                                 &mut self.alert_suppressed_note,
                                 st.last_alert_at,
@@ -4948,6 +4978,21 @@ mod tests {
     fn disconnect_delivery_retry_bypasses_minimum_alert_interval() {
         assert!(should_suppress_for_min_interval(true, false));
         assert!(!should_suppress_for_min_interval(true, true));
+    }
+
+    #[test]
+    fn first_disconnect_after_live_alert_bypasses_global_cooldown() {
+        assert!(!should_suppress_disconnect_for_min_interval(true, false, true));
+        assert!(should_suppress_disconnect_for_min_interval(true, false, false));
+        assert!(!should_suppress_disconnect_for_min_interval(true, true, false));
+        assert!(!should_suppress_disconnect_for_min_interval(false, false, false));
+
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.mark_live_alert_delivered(now);
+        assert!(st.last_alert_was_live);
+        st.mark_disconnect_delivered(now + Duration::from_secs(1));
+        assert!(!st.last_alert_was_live);
     }
 
     #[test]
