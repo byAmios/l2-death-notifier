@@ -807,6 +807,55 @@ fn run_ocr_pass(
     run_ocr_script(&script, bmp, lang, deadline)
 }
 
+/// Получает системный каталог Windows через kernel32, а не через
+/// переменные окружения, которые может переопределить родительский процесс.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+}
+
+fn windows_system_directory() -> Result<std::path::PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        let written = unsafe {
+            GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len().min(u32::MAX as usize) as u32)
+        } as usize;
+        if written == 0 {
+            return Err("GetSystemDirectoryW не смог определить системный каталог Windows".into());
+        }
+        if written < buffer.len() {
+            let directory = std::ffi::OsString::from_wide(&buffer[..written]);
+            let path = std::path::PathBuf::from(directory);
+            if !path.is_absolute() {
+                return Err("Windows вернула не абсолютный путь системного каталога".into());
+            }
+            return Ok(path);
+        }
+        // По контракту Win32 при недостаточном буфере возвращается требуемый
+        // размер; добавляем место под завершающий NUL и повторяем вызов.
+        buffer.resize(written.saturating_add(1), 0);
+    }
+}
+
+/// Разрешает только системный Windows PowerShell 5.1 по абсолютному пути.
+/// Не используем короткое имя "powershell": поиск через текущую папку/PATH
+/// допускает запуск постороннего exe вместо системного OCR-хоста.
+fn powershell_executable() -> Result<std::path::PathBuf, String> {
+    let executable = windows_system_directory()?
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if !executable.is_file() {
+        return Err(format!(
+            "системный Windows PowerShell 5.1 не найден: {}",
+            executable.display()
+        ));
+    }
+    Ok(executable)
+}
+
 /// Основной производственный путь: запускает OCR-скрипт PowerShell на готовом
 /// кадре БЕЗ записи на диск: скрипт и BMP уходят в дочерний PowerShell через
 /// stdin (bootstrap-загрузчик — через `-EncodedCommand`). WinRT-операции
@@ -826,7 +875,7 @@ fn run_ocr_script(
     payload.extend_from_slice(&(script.len() as u32).to_le_bytes());
     payload.extend_from_slice(script.as_bytes());
     payload.extend_from_slice(bmp);
-    let mut cmd = std::process::Command::new("powershell");
+    let mut cmd = std::process::Command::new(powershell_executable()?);
     cmd.args([
         "-NoProfile",
         "-ExecutionPolicy",
@@ -2888,6 +2937,28 @@ mod tests {
         assert_eq!(
             encode_bmp(&[], 7, 4).unwrap_err(),
             "кадр чата слишком мал для BMP"
+        );
+    }
+
+    #[test]
+    fn powershell_executable_uses_the_windows_api_system_directory() {
+        let system_dir =
+            windows_system_directory().expect("GetSystemDirectoryW must return a system path");
+        assert!(system_dir.is_absolute());
+        assert!(system_dir.is_dir());
+
+        let path = powershell_executable().expect("system Windows PowerShell 5.1 must exist on CI");
+        assert!(path.is_absolute(), "PowerShell path must be absolute");
+        assert!(
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("powershell.exe")),
+            "expected powershell.exe, got {}",
+            path.display()
+        );
+        assert_eq!(
+            path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()),
+            Some(system_dir.as_path()),
+            "PowerShell must resolve below the actual Windows system directory"
         );
     }
 
