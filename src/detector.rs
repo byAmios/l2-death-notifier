@@ -259,6 +259,24 @@ pub fn detect_hud_all(data: &[u8], width: usize, height: usize, client_w: usize)
     cands
 }
 
+/// Доля синих пикселей внутри конкретной полосы MP-кандидата.
+/// Соседние синие элементы интерфейса в той же строковой группе не должны
+/// искусственно повышать score другого кандидата.
+fn blue_density_for_run(
+    col_counts: &[u32],
+    x0: usize,
+    x1: usize,
+    band_height: usize,
+) -> Option<f32> {
+    if band_height == 0 || x0 > x1 {
+        return None;
+    }
+    let counts = col_counts.get(x0..=x1)?;
+    let blue_pixels: u64 = counts.iter().map(|&count| u64::from(count)).sum();
+    let area = (x1 - x0 + 1).checked_mul(band_height)? as u64;
+    (area > 0).then_some(blue_pixels as f32 / area as f32)
+}
+
 /// Собирает все валидные кандидаты HUD: свой HUD, полоски панели группы,
 /// рамку цели и прочие совпадения по структуре «MP снизу, HP и CP сверху».
 fn detect_candidates(
@@ -284,7 +302,6 @@ fn detect_candidates(
 
         // Считаем синие пиксели по столбцам внутри полосы.
         let mut col_counts = vec![0u32; width];
-        let mut total_blue = 0u32;
         for y in band.start..=band.end {
             let row_start = y * width * 4;
             let row = &data[row_start..row_start + width * 4];
@@ -292,7 +309,6 @@ fn detect_candidates(
                 let i = x * 4;
                 if is_blue(row[i + 2] as i32, row[i + 1] as i32, row[i] as i32) {
                     *count += 1;
-                    total_blue += 1;
                 }
             }
         }
@@ -349,8 +365,8 @@ fn detect_candidates(
             if !(6.0..=36.0).contains(&aspect) {
                 continue;
             }
-            let area = (mp_w * band_h) as f32;
-            let density = total_blue as f32 / area;
+            let density = blue_density_for_run(&col_counts, mp_x0, mp_x1, band_h)
+                .unwrap_or(0.0);
             if density < 0.18 {
                 continue;
             }
@@ -1901,6 +1917,23 @@ mod tests {
             }
         }
         (data, rw, rh)
+    }
+
+    #[test]
+    fn candidate_mp_density_ignores_unrelated_blue_pixels_in_same_band() {
+        let mut col_counts = vec![1u32; 100];
+        col_counts.extend(std::iter::repeat_n(10u32, 150));
+
+        let candidate_density = blue_density_for_run(&col_counts, 0, 99, 10).unwrap();
+        let whole_band_density =
+            col_counts.iter().map(|&count| count as f32).sum::<f32>() / 1000.0;
+
+        assert!((candidate_density - 0.1).abs() < 0.0001);
+        assert!(candidate_density < 0.18);
+        assert!(
+            whole_band_density > 0.18,
+            "unrelated blue UI content would have incorrectly passed the old threshold"
+        );
     }
 
     #[test]
