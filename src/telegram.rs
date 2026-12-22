@@ -381,15 +381,16 @@ fn classify_response_failure(
     }
     // 408/425 могут означать, что запрос был обработан, но ответ потерян
     // или слишком поздно сформирован. Не запускаем фото→текст fallback.
-    if status.is_success()
-        || status.is_server_error()
-        || matches!(status.as_u16(), 408 | 425)
-    {
+    if !status.is_client_error() || matches!(status.as_u16(), 408 | 425) {
+        // Необычный 3xx тоже не доказывает, что API отклонил отправку:
+        // безопаснее повторить запрос позже, чем отправить второе сообщение.
         TgError::Network(format!(
             "Telegram временно недоступен или результат доставки неизвестен (HTTP {}): {description}",
             status.as_u16()
         ))
     } else {
+        // Только явный клиентский отказ API (кроме таймаутов и rate limit)
+        // разрешает sendPhoto → sendMessage fallback.
         TgError::Rejected(format!("Telegram: {description}"))
     }
 }
@@ -631,6 +632,14 @@ mod tests {
                 "token",
             ),
             TgError::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_response_failure(
+                reqwest::StatusCode::TEMPORARY_REDIRECT,
+                "unexpected redirect",
+                "token",
+            ),
+            TgError::Network(_)
         ));
     }
 
