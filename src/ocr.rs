@@ -836,8 +836,8 @@ fn run_ocr_pass(
     run_ocr_script(&script, bmp, lang, deadline)
 }
 
-/// Получает системный каталог Windows через kernel32, а не через
-/// переменные окружения, которые может переопределить родительский процесс.
+// Получает системный каталог Windows через kernel32, а не через
+// переменные окружения, которые может переопределить родительский процесс.
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
@@ -1219,6 +1219,7 @@ mod job_object {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
         fn GetLastError() -> u32;
+        #[cfg(test)]
         fn QueryInformationJobObject(
             job: *mut core::ffi::c_void,
             class: i32,
@@ -1444,6 +1445,7 @@ fn terminate_child_tree(child: &mut std::process::Child, job: &mut Option<job_ob
 
 /// Совместимая обёртка для тестов: основной процесс ограничен timeout,
 /// очистка pipe имеет отдельный небольшой резерв.
+#[cfg(test)]
 fn run_process_with_stdin(
     cmd: std::process::Command,
     stdin_payload: Vec<u8>,
@@ -1474,7 +1476,7 @@ fn run_process_with_stdin_until(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => return Err((format!("запуск процесса OCR: {error}"), 0)),
     };
