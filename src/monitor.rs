@@ -1151,6 +1151,33 @@ fn fire_alert(
     sent
 }
 
+/// Переносит автономное уведомление о дисконнекте в реально отправляемую
+/// тревогу смерти. Вызывается только в момент формирования LiveAlert, когда
+/// смерть уже прошла проверку «Воскрешение» (или включён fail-open).
+fn prepare_disconnect_for_live_alert(st: &mut ClientState, disc_seen_any: bool) -> bool {
+    if disc_seen_any {
+        st.consume_disconnect_into_death();
+    }
+    disc_seen_any || st.disconnect_merge_pending
+}
+
+/// Видимый диалог можно включать в LiveAlert только пока его собственное
+/// уведомление ещё не доставлено и не ожидает ACK. Иначе повторно показанный
+/// диалог добавил бы в более позднюю смерть ложную пометку о новом дисконнекте.
+fn disconnect_unreported(st: &ClientState) -> bool {
+    !st.disconnect_awaiting && (st.disconnect_armed || st.disconnect_retry_pending)
+}
+
+/// OCR снимок смерти может быть поставлен в очередь до того, как детектор
+/// подтвердит появившийся позже диалог переподключения. Накапливаем событие
+/// до ответа OCR, чтобы подтверждённая смерть получила правильную объединённую
+/// подпись; отдельный взвод дисконнекта при этом не снимается.
+fn record_disconnect_while_resurrection_pending(st: &mut ClientState, disconnect_seen: bool) {
+    if st.resurrection_in_flight && disconnect_seen {
+        st.resurrection_disc_seen = true;
+    }
+}
+
 fn fire_death_alert(
     tg_tx: &mpsc::SyncSender<TelegramRequest>,
     ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
@@ -1165,7 +1192,8 @@ fn fire_death_alert(
     chat_id: String,
     now: Instant,
 ) -> bool {
-    let text = merged_death_text(hp, w.pid, disc_seen_any || st.disconnect_merge_pending, None);
+    let include_disconnect = prepare_disconnect_for_live_alert(st, disc_seen_any);
+    let text = merged_death_text(hp, w.pid, include_disconnect, None);
     let photo =
         win::capture_screen_region(w.origin_x, w.origin_y, w.client_w, w.client_h).map(|img| {
             Arc::new(RawFrame {
@@ -3324,7 +3352,6 @@ impl MonitorEngine {
                 );
                 let st = self.states.entry(w.hwnd).or_insert_with(ClientState::new);
                 if seen {
-                    disc_seen.insert(w.hwnd);
                     st.disconnect_missing = 0;
                     let disconnect_confirmed = st.track_disconnect_seen(true);
                     if !disconnect_confirmed && st.disconnect_armed && !st.disconnect_awaiting {
@@ -3332,6 +3359,12 @@ impl MonitorEngine {
                     }
                     let retry_due = st.disconnect_retry_pending
                         && st.disconnect_next_retry.is_none_or(|t| now >= t);
+                    // Включаем в возможное объединение только НОВЫЙ/
+                    // не доставленный дисконнект. Уже отправленный и всё ещё
+                    // видимый диалог не должен повторно маркировать будущую смерть.
+                    if disconnect_confirmed && disconnect_unreported(st) {
+                        disc_seen.insert(w.hwnd);
+                    }
                     if disconnect_confirmed
                         && !st.disconnect_awaiting
                         && (st.disconnect_armed || retry_due)
@@ -3348,11 +3381,12 @@ impl MonitorEngine {
                                     .into(),
                             );
                         } else if death_due {
-                            // Смерть и дисконнект в одном скане: отправляется
-                            // ОДНО объединённое сообщение из тревоги смерти
-                            // (с пометкой о окне переподключения), дисконнект
-                            // не дублируется.
-                            st.consume_disconnect_into_death();
+                            // Не отправляем отдельный дисконнект, пока смерть
+                            // проверяется. Самостоятельный взвод пока сохраняем:
+                            // если OCR отклонит ложную смерть, дисконнект ещё
+                            // сможет отправиться отдельно. Объединение и
+                            // потребление взвода происходят только когда
+                            // LiveAlert действительно сформирован.
                             suppress_alert(
                                 &mut self.alert_suppressed_note,
                                 st.last_alert_at,
@@ -3460,6 +3494,10 @@ impl MonitorEngine {
             // Смена PID окна (персонаж/окно сменились) снимает защёлку смерти.
             st.note_pid(w.pid);
             st.track_hp(hp);
+            record_disconnect_while_resurrection_pending(
+                st,
+                disc_seen.contains(&w.hwnd),
+            );
             // Если смерть уже отправлена, но постановка дополнительного OCR
             // не удалась (очередь/захват/таймаут), пробуем отдельно от защёлки
             // смерти: это не создаёт повторную тревогу о смерти в Telegram.
@@ -4330,6 +4368,88 @@ mod tests {
             !death_due_now(&states, hwnd_b),
             "окно B не должно объединяться"
         );
+    }
+
+    #[test]
+    fn only_unreported_disconnects_can_be_merged_into_live_alerts() {
+        let mut st = ClientState::new();
+        assert!(disconnect_unreported(&st), "fresh trigger is unreported");
+
+        st.disconnect_armed = false;
+        st.disconnect_awaiting = true;
+        assert!(
+            !disconnect_unreported(&st),
+            "an independently queued disconnect must not be merged again"
+        );
+
+        st.disconnect_awaiting = false;
+        assert!(
+            !disconnect_unreported(&st),
+            "a delivered/disarmed disconnect must not be labelled as new"
+        );
+
+        st.disconnect_retry_pending = true;
+        assert!(
+            disconnect_unreported(&st),
+            "a failed, not-yet-due disconnect retry may be subsumed by LiveAlert"
+        );
+    }
+
+    #[test]
+    fn disconnect_seen_after_resurrection_ocr_was_queued_is_preserved() {
+        let mut st = ClientState::new();
+        st.resurrection_in_flight = true;
+        st.resurrection_disc_seen = false;
+
+        record_disconnect_while_resurrection_pending(&mut st, true);
+        assert!(st.resurrection_disc_seen);
+        assert!(st.resurrection_in_flight);
+        assert!(st.disconnect_armed, "standalone trigger remains armed until LiveAlert");
+
+        // Отсутствие диалога в последующих сканах не стирает факт события,
+        // уже замеченного во время ожидания OCR.
+        record_disconnect_while_resurrection_pending(&mut st, false);
+        assert!(st.resurrection_disc_seen);
+    }
+
+    #[test]
+    fn disconnect_seen_without_resurrection_request_is_not_latched_for_death() {
+        let mut st = ClientState::new();
+        record_disconnect_while_resurrection_pending(&mut st, true);
+        assert!(!st.resurrection_disc_seen);
+        assert!(!st.disconnect_merge_pending);
+    }
+
+    #[test]
+    fn disconnect_is_consumed_only_when_live_alert_is_prepared() {
+        let mut st = ClientState::new();
+        st.disconnect_armed = true;
+        st.disconnect_seen_streak = CONFIRM_SCANS;
+
+        // Пока смерть только проверяется OCR, отдельное состояние не теряется.
+        assert!(!st.disconnect_merge_pending);
+        assert!(st.disconnect_armed);
+
+        // Как только подтверждённая смерть формирует LiveAlert, событие
+        // объединяется, а самостоятельная отправка отключается.
+        assert!(prepare_disconnect_for_live_alert(&mut st, true));
+        assert!(st.disconnect_merge_pending);
+        assert!(!st.disconnect_armed);
+
+        // Если очередь не приняла запрос, повтор LiveAlert всё ещё несёт
+        // маркер даже когда окно дисконнекта уже исчезло.
+        assert!(prepare_disconnect_for_live_alert(&mut st, false));
+    }
+
+    #[test]
+    fn false_death_without_disconnect_merge_keeps_standalone_trigger_armed() {
+        let mut st = ClientState::new();
+        st.disconnect_armed = true;
+
+        // Обычная проверка OCR/ожидание смерти не формирует LiveAlert.
+        assert!(!prepare_disconnect_for_live_alert(&mut st, false));
+        assert!(st.disconnect_armed);
+        assert!(!st.disconnect_merge_pending);
     }
 
     #[test]
