@@ -5,7 +5,11 @@
 //! удаляется только по действию пользователя (галочка в окне программы).
 //! Другие ключи и значения реестра не затрагиваются.
 
-#![allow(non_snake_case, clippy::missing_safety_doc, clippy::upper_case_acronyms)]
+#![allow(
+    non_snake_case,
+    clippy::missing_safety_doc,
+    clippy::upper_case_acronyms
+)]
 
 use std::ffi::c_void;
 use std::path::Path;
