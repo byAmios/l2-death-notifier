@@ -5002,7 +5002,8 @@ mod tests {
         let mut st = ClientState::new();
         st.mark_live_alert_delivered(now);
         assert!(st.last_alert_was_live);
-        st.mark_disconnect_delivered(now + Duration::from_secs(1));
+        let later = now + Duration::from_secs(1);
+        st.mark_disconnect_delivered(later);
         assert!(!st.last_alert_was_live);
     }
 
