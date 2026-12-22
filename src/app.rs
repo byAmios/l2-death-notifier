@@ -19,8 +19,8 @@ use eframe::egui::{
 use crate::autostart;
 use crate::config::{self, HudRegion, ScanRegion, StartupConfig};
 use crate::monitor::{
-    MonitorConfig, MonitorStatus, Severity, TestDeathEvent, TestDeathNotice,
-    TestDisconnectEvent, UiEvent, HP_ALERT_PERCENT,
+    MonitorConfig, MonitorStatus, Severity, TestDeathEvent, TestDeathNotice, TestDisconnectEvent,
+    UiEvent, HP_ALERT_PERCENT,
 };
 use crate::telegram::{self, TelegramRequest, TelegramResult, TgKind};
 use crate::tray::{self, TrayHandle};
@@ -96,7 +96,9 @@ fn select_editor_window<'a>(
     windows: &'a [win::L2Window],
     preferred_title: Option<&str>,
 ) -> Option<&'a win::L2Window> {
-    let preferred_title = preferred_title.map(str::trim).filter(|title| !title.is_empty());
+    let preferred_title = preferred_title
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
     match preferred_title {
         Some(title) => windows
             .iter()
@@ -112,9 +114,7 @@ fn capture_l2_window(
 ) -> Result<(win::CapturedImage, String), String> {
     let windows = win::find_l2_windows();
     if windows.is_empty() {
-        return Err(
-            "Окно Lineage II не найдено — запустите игру и попробуйте снова.".to_string()
-        );
+        return Err("Окно Lineage II не найдено — запустите игру и попробуйте снова.".to_string());
     }
     let Some(w) = select_editor_window(&windows, preferred_title.as_deref()) else {
         return Err(format!(
@@ -127,9 +127,7 @@ fn capture_l2_window(
     // остаются в monitor и этим изменением не затрагиваются.
     match win::capture_screen_region(w.origin_x, w.origin_y, w.client_w, w.client_h) {
         Some(img) => Ok((img, w.title.clone())),
-        None => Err(
-            "Не удалось снять окно игры (окно вне экрана или GDI недоступен).".to_string()
-        ),
+        None => Err("Не удалось снять окно игры (окно вне экрана или GDI недоступен).".to_string()),
     }
 }
 
@@ -345,11 +343,22 @@ impl L2NotifierApp {
                     // Успех — когда монитор прислал кадр области (preview Some).
                     self.ocr_test_error = preview.is_none();
                     let mut display = text;
-                    if millis > 0 || !langs.is_empty() || !frame.is_empty() || !backend.is_empty()
-                    {
-                        let backend_part = if backend.is_empty() { "—".to_string() } else { backend };
-                        let lang_part = if langs.is_empty() { "—".to_string() } else { langs };
-                        let frame_part = if frame.is_empty() { "—".to_string() } else { frame };
+                    if millis > 0 || !langs.is_empty() || !frame.is_empty() || !backend.is_empty() {
+                        let backend_part = if backend.is_empty() {
+                            "—".to_string()
+                        } else {
+                            backend
+                        };
+                        let lang_part = if langs.is_empty() {
+                            "—".to_string()
+                        } else {
+                            langs
+                        };
+                        let frame_part = if frame.is_empty() {
+                            "—".to_string()
+                        } else {
+                            frame
+                        };
                         display = format!(
                             "Бэкенд: {backend_part} • Язык: {lang_part} • Кадр: {frame_part} px • Время: {millis} мс\n{display}"
                         );
@@ -372,8 +381,9 @@ impl L2NotifierApp {
                 self.test_outcome = Some(TestOutcome {
                     ok: false,
                     title: test_title(kind).to_string(),
-                    text: "Превышено время ожидания ответа Telegram. Проверьте интернет и повторите."
-                        .into(),
+                    text:
+                        "Превышено время ожидания ответа Telegram. Проверьте интернет и повторите."
+                            .into(),
                     hms: win::local_time_hms(),
                 });
             }
@@ -401,9 +411,15 @@ impl L2NotifierApp {
             }
             Ok(Err(err)) => {
                 if chat {
-                    self.ocr_feedback = Some(SaveOutcome { ok: false, text: err });
+                    self.ocr_feedback = Some(SaveOutcome {
+                        ok: false,
+                        text: err,
+                    });
                 } else {
-                    self.region_feedback = Some(SaveOutcome { ok: false, text: err });
+                    self.region_feedback = Some(SaveOutcome {
+                        ok: false,
+                        text: err,
+                    });
                 }
             }
             Err(mpsc::TryRecvError::Empty) => {
@@ -479,7 +495,8 @@ impl L2NotifierApp {
                 } else {
                     format!(
                         "Не удалось отправить имя убийцы: {}",
-                        res.error.unwrap_or_else(|| "неизвестная ошибка Telegram".into())
+                        res.error
+                            .unwrap_or_else(|| "неизвестная ошибка Telegram".into())
                     )
                 };
                 self.ocr_feedback = Some(SaveOutcome { ok: res.ok, text });
@@ -593,7 +610,10 @@ impl L2NotifierApp {
                 }
             }
             Err(err) => {
-                self.save_feedback = Some(SaveOutcome { ok: false, text: err });
+                self.save_feedback = Some(SaveOutcome {
+                    ok: false,
+                    text: err,
+                });
             }
         }
     }
@@ -610,7 +630,10 @@ impl L2NotifierApp {
         // Всегда сверяемся с реестром: там могло остаться старое значение.
         self.autostart = autostart::is_enabled();
         if let Err(err) = result {
-            self.save_feedback = Some(SaveOutcome { ok: false, text: err });
+            self.save_feedback = Some(SaveOutcome {
+                ok: false,
+                text: err,
+            });
             return;
         }
         if self.autostart == target {
@@ -626,8 +649,7 @@ impl L2NotifierApp {
         } else {
             self.save_feedback = Some(SaveOutcome {
                 ok: false,
-                text: "Не удалось подтвердить изменение автозапуска в реестре Windows."
-                    .to_string(),
+                text: "Не удалось подтвердить изменение автозапуска в реестре Windows.".to_string(),
             });
         }
     }
@@ -761,8 +783,7 @@ impl L2NotifierApp {
         // Превью: максимум 560×420 px, без увеличения мелких окон.
         let scale = (560.0 / cw.max(1) as f32)
             .min(420.0 / ch.max(1) as f32)
-            .min(1.0)
-            .max(0.05);
+            .clamp(0.05, 1.0);
         self.chat_region_editor = Some(RegionEditor {
             tex,
             cw,
@@ -838,7 +859,10 @@ impl L2NotifierApp {
                 self.config_source = Some(path.clone());
                 self.region_feedback = Some(SaveOutcome {
                     ok: true,
-                    text: format!("Область сброшена до авто-поиска (записано в {})", path.display()),
+                    text: format!(
+                        "Область сброшена до авто-поиска (записано в {})",
+                        path.display()
+                    ),
                 });
             }
             Err(e) => {
@@ -932,7 +956,10 @@ impl L2NotifierApp {
             Ok(path) => {
                 self.config_source = Some(path.clone());
                 let text = if target {
-                    format!("OCR включён: убийца будет определяться по области чата (записано в {})", path.display())
+                    format!(
+                        "OCR включён: убийца будет определяться по области чата (записано в {})",
+                        path.display()
+                    )
                 } else {
                     "OCR выключен: уведомления о смерти приходят без строки «Убийца».".to_string()
                 };
@@ -1324,11 +1351,7 @@ impl L2NotifierApp {
         let mut do_apply = false;
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("ВЫБОР ОБЛАСТИ HP")
-                    .size(11.0)
-                    .color(MUTED),
-            );
+            ui.label(RichText::new("ВЫБОР ОБЛАСТИ HP").size(11.0).color(MUTED));
             ui.add_space(3.0);
             ui.add(
                 egui::Label::new(
@@ -1374,10 +1397,7 @@ impl L2NotifierApp {
         if cancel {
             self.region_editor = None;
         } else if do_apply {
-            let candidate = self
-                .region_editor
-                .as_ref()
-                .and_then(editor_candidate);
+            let candidate = self.region_editor.as_ref().and_then(editor_candidate);
             match candidate {
                 Some((region, rect)) => {
                     // Миниатюра вырезанного фрагмента (≤100×100 px) — из
@@ -1466,10 +1486,7 @@ impl L2NotifierApp {
         if cancel {
             self.chat_region_editor = None;
         } else if do_apply {
-            let candidate = self
-                .chat_region_editor
-                .as_ref()
-                .and_then(editor_candidate);
+            let candidate = self.chat_region_editor.as_ref().and_then(editor_candidate);
             match candidate {
                 Some((region, rect)) => {
                     let thumb = self
@@ -1536,7 +1553,8 @@ impl L2NotifierApp {
                         text: if self.test_bypass_cooldown {
                             "Тестовое событие отправлено в монитор (кулдаун обходится). Ожидаем скриншот и доставку…".into()
                         } else {
-                            "Тестовое событие отправлено в монитор. Ожидаем скриншот и доставку…".into()
+                            "Тестовое событие отправлено в монитор. Ожидаем скриншот и доставку…"
+                                .into()
                         },
                         hms: win::local_time_hms(),
                     });
@@ -1568,7 +1586,8 @@ impl L2NotifierApp {
                         text: if self.test_bypass_cooldown {
                             "Тестовое событие отправлено в монитор (кулдаун обходится). Ожидаем скриншот и доставку…".into()
                         } else {
-                            "Тестовое событие отправлено в монитор. Ожидаем скриншот и доставку…".into()
+                            "Тестовое событие отправлено в монитор. Ожидаем скриншот и доставку…"
+                                .into()
                         },
                         hms: win::local_time_hms(),
                     });
@@ -1636,7 +1655,11 @@ impl L2NotifierApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (text, fg, bg) = match self.status.severity {
                     Severity::Ok => ("РАБОТАЕТ", GREEN, Color32::from_rgb(20, 44, 36)),
-                    Severity::Info => ("ЗАПУСК", Color32::from_rgb(120, 176, 240), Color32::from_rgb(22, 36, 56)),
+                    Severity::Info => (
+                        "ЗАПУСК",
+                        Color32::from_rgb(120, 176, 240),
+                        Color32::from_rgb(22, 36, 56),
+                    ),
                     Severity::Warn => ("ВНИМАНИЕ", AMBER, Color32::from_rgb(52, 42, 20)),
                     Severity::Danger => ("ТРЕВОГА", ALERT_PINK, Color32::from_rgb(64, 26, 48)),
                 };
@@ -1687,22 +1710,13 @@ impl L2NotifierApp {
                 ui.label(RichText::new(&self.status.headline).size(16.5).color(TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !self.status.updated.is_empty() {
-                        ui.label(
-                            RichText::new(&self.status.updated)
-                                .size(12.0)
-                                .color(DIM),
-                        );
+                        ui.label(RichText::new(&self.status.updated).size(12.0).color(DIM));
                     }
                 });
             });
             ui.add_space(4.0);
             ui.add(
-                egui::Label::new(
-                    RichText::new(&self.status.detail)
-                        .size(12.5)
-                        .color(MUTED),
-                )
-                .wrap(),
+                egui::Label::new(RichText::new(&self.status.detail).size(12.5).color(MUTED)).wrap(),
             );
         });
     }
@@ -2250,16 +2264,12 @@ impl eframe::App for L2NotifierApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(BG)
-                    .inner_margin(Margin {
-                        left: 20,
-                        right: 20,
-                        top: 12,
-                        bottom: 10,
-                    }),
-            )
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin {
+                left: 20,
+                right: 20,
+                top: 12,
+                bottom: 10,
+            }))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -2306,17 +2316,14 @@ impl eframe::App for L2NotifierApp {
                         });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add(egui::Button::new(RichText::new("Понятно").size(12.5)))
-                                    .clicked()
-                                {
-                                    understood = true;
-                                }
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(egui::Button::new(RichText::new("Понятно").size(12.5)))
+                                .clicked()
+                            {
+                                understood = true;
+                            }
+                        });
                     });
                 });
             self.show_help = open && !understood;
@@ -2348,10 +2355,7 @@ impl L2NotifierApp {
         ui.add_space(8.0);
 
         let mono = |ui: &mut egui::Ui, text: &str| {
-            ui.add(
-                egui::Label::new(RichText::new(text).monospace().color(GOLD))
-                    .selectable(true),
-            );
+            ui.add(egui::Label::new(RichText::new(text).monospace().color(GOLD)).selectable(true));
         };
 
         ui.label(
@@ -2372,7 +2376,10 @@ impl L2NotifierApp {
             mono(ui, "/newbot");
             ui.label(RichText::new(".").color(TEXT));
         });
-        ui.label(RichText::new("Придумайте имя бота и username (должен заканчиваться на bot).").color(TEXT));
+        ui.label(
+            RichText::new("Придумайте имя бота и username (должен заканчиваться на bot).")
+                .color(TEXT),
+        );
         ui.label(RichText::new("BotFather пришлёт токен вида:").color(TEXT));
         mono(ui, "123456789:AAH...");
         ui.label(
@@ -2389,7 +2396,9 @@ impl L2NotifierApp {
         );
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Напишите своему новому боту любое сообщение (например ").color(TEXT));
+            ui.label(
+                RichText::new("Напишите своему новому боту любое сообщение (например ").color(TEXT),
+            );
             mono(ui, "/start");
             ui.label(RichText::new(") — без этого бот не сможет вам писать.").color(TEXT));
         });
@@ -2424,22 +2433,17 @@ impl L2NotifierApp {
         ui.label(RichText::new("Нажмите «Сохранить», затем «Проверить Telegram».").color(TEXT));
         ui.label(RichText::new("В Telegram должно прийти тестовое сообщение.").color(TEXT));
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Если не пришло — проверьте, что вы написали боту ").color(TEXT));
+            ui.label(
+                RichText::new("Если не пришло — проверьте, что вы написали боту ").color(TEXT),
+            );
             mono(ui, "/start");
             ui.label(RichText::new(", токен и Chat ID скопированы без пробелов.").color(TEXT));
         });
         ui.add_space(8.0);
 
-        ui.label(
-            RichText::new("Важно:")
-                .size(13.0)
-                .strong()
-                .color(AMBER),
-        );
+        ui.label(RichText::new("Важно:").size(13.0).strong().color(AMBER));
         ui.add_space(2.0);
-        ui.label(
-            RichText::new("Никому не передавайте токен бота — это ключ доступа.").color(TEXT),
-        );
+        ui.label(RichText::new("Никому не передавайте токен бота — это ключ доступа.").color(TEXT));
         ui.label(
             RichText::new("Если бот не пишет в группу/канал — дайте ему права администратора.")
                 .color(TEXT),
@@ -2475,8 +2479,9 @@ fn crop_thumb(src: &win::CapturedImage, rect: (i32, i32, i32, i32)) -> Option<Re
     let ch = (y1 - y0).max(1) as usize;
     // Масштаб до ≤100×100 без увеличения.
     let max_side = 100usize;
-    let scale =
-        (max_side as f64 / cw as f64).min(max_side as f64 / ch as f64).min(1.0);
+    let scale = (max_side as f64 / cw as f64)
+        .min(max_side as f64 / ch as f64)
+        .min(1.0);
     let tw = ((cw as f64 * scale).round() as usize).max(1);
     let th = ((ch as f64 * scale).round() as usize).max(1);
     let mut out = vec![0u8; tw * th * 4];
@@ -2492,7 +2497,11 @@ fn crop_thumb(src: &win::CapturedImage, rect: (i32, i32, i32, i32)) -> Option<Re
             }
         }
     }
-    Some(RegionThumb { bgra: out, w: tw, h: th })
+    Some(RegionThumb {
+        bgra: out,
+        w: tw,
+        h: th,
+    })
 }
 
 /// Создаёт текстуру миниатюры области (BGRA → Color32) под указанным id
@@ -2516,7 +2525,7 @@ fn load_ocr_preview_texture(
     h: usize,
 ) -> egui::TextureHandle {
     let mut pixels: Vec<Color32> = Vec::with_capacity(w * h);
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0.iter() {
         pixels.push(Color32::from_rgba_unmultiplied(px[2], px[1], px[0], 255));
     }
     let color = egui::ColorImage::new([w, h], pixels);
@@ -2527,10 +2536,7 @@ fn load_ocr_preview_texture(
 fn to_client(ed: &RegionEditor, p: egui::Vec2) -> (i32, i32) {
     let cx = (p.x / ed.scale).round() as i32;
     let cy = (p.y / ed.scale).round() as i32;
-    (
-        cx.clamp(0, ed.cw as i32),
-        cy.clamp(0, ed.ch as i32),
-    )
+    (cx.clamp(0, ed.cw as i32), cy.clamp(0, ed.ch as i32))
 }
 
 /// Холст редактора области: скриншот окна + выделение прямоугольника.
@@ -2589,15 +2595,7 @@ fn editor_candidate(ed: &RegionEditor) -> Option<(ScanRegion, (i32, i32, i32, i3
         None
     } else {
         Some((
-            ScanRegion::from_px(
-                ed.cw as i32,
-                ed.ch as i32,
-                rx,
-                ry,
-                rw,
-                rh,
-                &ed.window_title,
-            ),
+            ScanRegion::from_px(ed.cw as i32, ed.ch as i32, rx, ry, rw, rh, &ed.window_title),
             (rx, ry, rw, rh),
         ))
     }
@@ -2768,10 +2766,7 @@ fn notice_block(ui: &mut egui::Ui, ok: bool, title: &str, text: &str) {
                 );
                 ui.vertical(|ui| {
                     ui.label(RichText::new(title).size(12.5).color(TEXT));
-                    ui.add(
-                        egui::Label::new(RichText::new(text).size(12.0).color(fg))
-                            .wrap(),
-                    );
+                    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(fg)).wrap());
                 });
             });
         });
@@ -2830,11 +2825,23 @@ fn configure_style(ctx: &egui::Context) {
         style.spacing.scroll.floating_width = 4.0;
 
         style.text_styles = [
-            (TextStyle::Heading, FontId::new(24.0, FontFamily::Proportional)),
+            (
+                TextStyle::Heading,
+                FontId::new(24.0, FontFamily::Proportional),
+            ),
             (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
-            (TextStyle::Button, FontId::new(15.0, FontFamily::Proportional)),
-            (TextStyle::Small, FontId::new(12.0, FontFamily::Proportional)),
-            (TextStyle::Monospace, FontId::new(13.5, FontFamily::Monospace)),
+            (
+                TextStyle::Button,
+                FontId::new(15.0, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Small,
+                FontId::new(12.0, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Monospace,
+                FontId::new(13.5, FontFamily::Monospace),
+            ),
         ]
         .into();
     });
@@ -2892,7 +2899,6 @@ fn install_fonts(ctx: &egui::Context) {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2917,10 +2923,15 @@ mod tests {
             select_editor_window(&windows, Some("lineage ii - client b")).map(|w| w.hwnd),
             Some(2)
         );
-        assert_eq!(select_editor_window(&windows, None).map(|w| w.hwnd), Some(1));
-        assert_eq!(select_editor_window(&windows, Some(" ")).map(|w| w.hwnd), Some(1));
+        assert_eq!(
+            select_editor_window(&windows, None).map(|w| w.hwnd),
+            Some(1)
+        );
+        assert_eq!(
+            select_editor_window(&windows, Some(" ")).map(|w| w.hwnd),
+            Some(1)
+        );
         assert!(select_editor_window(&windows, Some("Missing client")).is_none());
         assert!(select_editor_window(&[], None).is_none());
-
     }
 }
