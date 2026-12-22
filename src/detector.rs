@@ -1095,7 +1095,7 @@ fn corner_dist(d: &HudDetection) -> f32 {
 /// участника группы могла попасть в custom-детектор: он допускал отсутствие
 /// соседних CP/MP и достраивал их прямоугольники условно.
 fn pick_own_hud(cands: &[HudDetection], client_w: usize) -> Option<HudDetection> {
-    let min_player_bar_width = ((client_w.saturating_mul(5) + 99) / 100).max(24) as i32;
+    let min_player_bar_width = client_w.div_ceil(20).max(24) as i32;
     let mut best: Option<(f32, f32, HudDetection)> = None;
     for d in cands.iter().filter(|d| d.bar_width >= min_player_bar_width) {
         let dist = corner_dist(d);
