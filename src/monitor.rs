@@ -995,6 +995,9 @@ impl ClientState {
         self.killer_ocr_started = false;
         self.killer_ocr_started_at = None;
         self.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        true
+    }
+
     /// Принимает подтверждение доставки сообщения с именем убийцы.
     /// Устаревший ACK не меняет текущее состояние; ошибка планирует retry
     /// того же текста, а не новый OCR.
