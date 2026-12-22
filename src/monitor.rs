@@ -242,6 +242,14 @@ fn is_black_frame(img: &win::CapturedImage) -> bool {
     (sum as f32 / n as f32) < 3.0 && (max - min) <= 8
 }
 
+/// Состояние дисконнекта можно обновлять только по достоверному кадру.
+/// Если окно перекрыто, захват не удался или GDI вернул чёрный кадр,
+/// отсутствие диалога неизвестно — нельзя сбрасывать streak и перевзводить
+/// уже отправленную тревогу.
+fn disconnect_capture_is_observable(img: Option<&win::CapturedImage>) -> bool {
+    img.is_some_and(|frame| !is_black_frame(frame))
+}
+
 /// Снимок состояния одного отслеживаемого клиента L2 для компактного списка в UI.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClientStatus {
@@ -479,6 +487,53 @@ fn hud_check_points(hp: &BarRect, mp: &BarRect, client_w: i32, client_h: i32) ->
         points.push(clamp_point(rect.x1.saturating_sub(2), y));
     }
     points
+}
+
+/// Контрольные точки прямоугольника дисконнекта в координатах клиента:
+/// центр и четыре угла с внутренним отступом 2 px. Проверка только центра
+/// недостаточна: кусок постороннего окна у края кропа может попасть в кадр
+/// и создать ложный диалог переподключения.
+fn disconnect_rect_visibility_points(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Vec<(i32, i32)> {
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let right = x.saturating_add(width.saturating_sub(1));
+    let bottom = y.saturating_add(height.saturating_sub(1));
+    let inset_x = 2.min(width.saturating_sub(1) / 2);
+    let inset_y = 2.min(height.saturating_sub(1) / 2);
+    let left_inner = x.saturating_add(inset_x);
+    let right_inner = right.saturating_sub(inset_x);
+    let top_inner = y.saturating_add(inset_y);
+    let bottom_inner = bottom.saturating_sub(inset_y);
+    vec![
+        (
+            x.saturating_add(width / 2),
+            y.saturating_add(height / 2),
+        ),
+        (left_inner, top_inner),
+        (right_inner, top_inner),
+        (left_inner, bottom_inner),
+        (right_inner, bottom_inner),
+    ]
+}
+
+/// Не отдаём детектору дисконнекта кроп, частично перекрытый чужим окном.
+/// Пять точек должны принадлежать тому же корневому HWND Lineage II.
+fn disconnect_rect_is_on_top(w: &L2Window, rect: (i32, i32, i32, i32)) -> bool {
+    let points = disconnect_rect_visibility_points(rect.0, rect.1, rect.2, rect.3);
+    !points.is_empty()
+        && points.into_iter().all(|(x, y)| {
+            win::is_l2_on_top_at(
+                w.hwnd,
+                w.origin_x.saturating_add(x),
+                w.origin_y.saturating_add(y),
+            )
+        })
 }
 
 /// Центральный кроп клиентской области для детектора дисконнекта: 60% ширины
@@ -1551,11 +1606,37 @@ fn resurrection_ocr_worker(
 }
 
 /// Захватывает центральную область окна для последующего распознавания в OCR-воркере.
-fn capture_resurrection_frame(w: &L2Window) -> Result<(Vec<u8>, usize, usize), String> {
-    let (cx, cy, cw, ch) = resolve_disconnect_rect(w.client_w, w.client_h)?;
-    let img = win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch)
-        .ok_or_else(|| "захват центральной области клиента не удался".to_string())?;
-    Ok((img.bgra, img.width, img.height))
+fn capture_resurrection_frame(
+    w: &L2Window,
+) -> Result<Option<(Vec<u8>, usize, usize)>, String> {
+    let rect = resolve_disconnect_rect(w.client_w, w.client_h)?;
+    if !disconnect_rect_is_on_top(w, rect) {
+        // Это не ошибка OCR: чужое окно закрывает игру, поэтому результат
+        // проверки неизвестен и fail-open не должен срабатывать.
+        return Ok(None);
+    }
+    let img = win::capture_screen_region(
+        w.origin_x + rect.0,
+        w.origin_y + rect.1,
+        rect.2,
+        rect.3,
+    )
+    .ok_or_else(|| "захват центральной области клиента не удался".to_string())?;
+    if is_black_frame(&img) {
+        // Exclusive fullscreen / чёрный GDI-кадр также означает, что OCR
+        // не сможет надёжно проверить окно воскрешения.
+        return Ok(None);
+    }
+    Ok(Some((img.bgra, img.width, img.height)))
+}
+
+/// Нет достоверного кадра для проверки воскрешения: удерживаем тревогу и
+/// сбрасываем серию ошибок OCR. Перекрытие/чёрный кадр не расходуют fail-open.
+fn hold_resurrection_for_unobservable_capture(st: &mut ClientState, now: Instant) {
+    st.resurrection_fail_streak = 0;
+    st.resurrection_fail_open = false;
+    st.death_hold = true;
+    st.resurrection_check_at = Some(now + RESURRECTION_RECHECK);
 }
 
 /// Подпись тревоги смерти: когда в том же скане видно окно «Переподключение»,
@@ -2914,38 +2995,39 @@ impl MonitorEngine {
                     // пропускаем, состояние окна не трогаем.
                     Err(_) => continue,
                 };
-                // Диалог рисуется самой игрой в центре клиента: если это окно
-                // не верхнее в этой точке (игра свёрнута или перекрыта),
-                // захват пропускаем — чужие пиксели детектору не отдаём.
-                let on_top_center = win::is_l2_on_top_at(
-                    w.hwnd,
-                    w.origin_x + cox + ccw / 2,
-                    w.origin_y + coy + cch / 2,
-                );
-                let img = if on_top_center {
+                // Проверяем центр и углы центрального кропа: если чужое
+                // окно перекрывает хотя бы контрольную точку, не передаём
+                // смешанный кадр пиксельному детектору дисконнекта.
+                let img = if disconnect_rect_is_on_top(w, (cox, coy, ccw, cch)) {
                     win::capture_screen_region(w.origin_x + cox, w.origin_y + coy, ccw, cch)
                 } else {
                     None
                 };
                 // Чёрный кадр (exclusive fullscreen): предупреждаем один раз
-                // при появлении состояния; при возврате к обычному кадру
-                // обычный статус следующего тика снимет предупреждение.
+                // при появлении состояния. Перекрытие/ошибка захвата и чёрный
+                // кадр НЕ означают, что диалог исчез — пропускаем обновление
+                // disconnect state, чтобы не перевзводить уже отправленную тревогу.
                 if let Some(i) = &img {
-                    let black = is_black_frame(i);
-                    if black && !self.black_frame_warned {
-                        self.black_frame_warned = true;
-                        let mut status = MonitorStatus::default();
-                        status.severity = Severity::Warn;
-                        status.headline = "Чёрный кадр захвата".to_string();
-                        status.detail = "Захват окна L2 возвращает чёрный кадр. Переключите игру в оконный или безрамочный режим, иначе детектор дисконнекта/смерти не работает.".to_string();
-                        let _ = self.ui_tx.send(UiEvent::Monitor(status));
-                    } else if !black {
+                    if is_black_frame(i) {
+                        if !self.black_frame_warned {
+                            self.black_frame_warned = true;
+                            let mut status = MonitorStatus::default();
+                            status.severity = Severity::Warn;
+                            status.headline = "Чёрный кадр захвата".to_string();
+                            status.detail = "Захват окна L2 возвращает чёрный кадр. Переключите игру в оконный или безрамочный режим, иначе детектор дисконнекта/смерти не работает.".to_string();
+                            let _ = self.ui_tx.send(UiEvent::Monitor(status));
+                        }
+                    } else {
                         self.black_frame_warned = false;
                     }
                 }
-                let seen = img
-                    .as_ref()
-                    .is_some_and(|i| detect_disconnect(&i.bgra, i.width, i.height));
+                if !disconnect_capture_is_observable(img.as_ref()) {
+                    // Не трогаем disconnect_missing / streak: фактическое
+                    // наличие диалога в этот скан неизвестно.
+                    continue;
+                }
+                let img = img.expect("observable capture was checked above");
+                let seen = detect_disconnect(&img.bgra, img.width, img.height);
                 // Решения о подавлении принимаются ДО взятия мутабельного
                 // доступа к состоянию (иначе конфликтовать borrow'ы).
                 let death_due = death_due_now(&self.states, w.hwnd);
@@ -3000,7 +3082,7 @@ impl MonitorEngine {
                                 cfg.min_alert_interval_sec,
                                 "дисконнект",
                             );
-                        } else if let Some(img) = img {
+                        } else {
                             let text = telegram::msg_disconnect(&telegram::DisconnectInfo {
                                 window: format!(
                                     "Окно: {}×{} px, PID {}",
@@ -3148,7 +3230,7 @@ impl MonitorEngine {
                             st.resurrection_check_at = Some(now + RESURRECTION_RECHECK);
                             st.resurrection_disc_seen = disc_seen.contains(&w.hwnd);
                             match capture_resurrection_frame(w) {
-                                Ok((bgra, width, height)) => {
+                                Ok(Some((bgra, width, height))) => {
                                     let request_id = next_resurrection_ocr_request_id();
                                     let request = OcrRequest::Resurrection {
                                         hwnd: w.hwnd,
@@ -3179,6 +3261,12 @@ impl MonitorEngine {
                                         st.resurrection_started_at = Some(now);
                                         st.resurrection_request_id = Some(request_id);
                                     }
+                                }
+                                Ok(None) => {
+                                    hold_resurrection_for_unobservable_capture(st, now);
+                                    eprintln!(
+                                        "[RESURRECTION] центральная область перекрыта или кадр недоступен для OCR — удерживаю тревогу, повтор через 1 с"
+                                    );
                                 }
                                 Err(e) => {
                                     send_alert =
@@ -3608,6 +3696,48 @@ mod tests {
             hud_check_points(&hp, &mp, 100, 80),
             vec![(30, 22), (32, 42), (12, 22), (48, 22), (14, 42), (50, 42)]
         );
+    }
+
+    #[test]
+    fn unobservable_disconnect_capture_does_not_count_as_dialog_absence() {
+        assert!(!disconnect_capture_is_observable(None));
+
+        let black = win::CapturedImage {
+            width: 8,
+            height: 8,
+            bgra: vec![0; 8 * 8 * 4],
+        };
+        assert!(!disconnect_capture_is_observable(Some(&black)));
+
+        let visible = win::CapturedImage {
+            width: 8,
+            height: 8,
+            bgra: vec![255; 8 * 8 * 4],
+        };
+        assert!(disconnect_capture_is_observable(Some(&visible)));
+    }
+
+    #[test]
+    fn disconnect_visibility_points_stay_inside_the_capture_rect() {
+        for (x, y, width, height) in [(0, 0, 200, 120), (384, 216, 1152, 594), (10, 20, 1, 1)] {
+            let points = disconnect_rect_visibility_points(x, y, width, height);
+            assert_eq!(points.len(), 5);
+            assert!(points.iter().all(|(px, py)| {
+                *px >= x
+                    && *px < x + width
+                    && *py >= y
+                    && *py < y + height
+            }));
+        }
+        assert!(disconnect_rect_visibility_points(0, 0, 0, 120).is_empty());
+        assert!(disconnect_rect_visibility_points(0, 0, 200, -1).is_empty());
+    }
+
+    #[test]
+    fn disconnect_visibility_inset_does_not_collapse_small_valid_rectangles() {
+        let points = disconnect_rect_visibility_points(10, 20, 2, 2);
+        assert_eq!(points.len(), 5);
+        assert!(points.iter().all(|(x, y)| (10..12).contains(x) && (20..22).contains(y)));
     }
 
     #[test]
@@ -4417,6 +4547,33 @@ mod tests {
             st.resurrection_fail_streak, 0,
             "смена PID сбрасывает счётчик ошибок OCR"
         );
+    }
+
+    #[test]
+    fn unobservable_resurrection_capture_holds_alert_without_spending_error_budget() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.resurrection_fail_streak = RESURRECTION_FAIL_OPEN - 1;
+        st.resurrection_fail_open = false;
+
+        hold_resurrection_for_unobservable_capture(&mut st, now);
+
+        assert!(st.death_hold);
+        assert_eq!(st.resurrection_fail_streak, 0);
+        assert!(!st.resurrection_fail_open);
+        assert_eq!(st.resurrection_check_at, Some(now + RESURRECTION_RECHECK));
+
+        // Следующая настоящая ошибка начинает новую серию и сама по себе
+        // не вызывает fail-open.
+        assert!(!apply_resurrection_result(
+            &mut st,
+            Err(()),
+            Some("synthetic OCR error"),
+            0.0,
+            now + RESURRECTION_RECHECK,
+        ));
+        assert_eq!(st.resurrection_fail_streak, 1);
+        assert!(st.death_hold);
     }
 
     #[test]
