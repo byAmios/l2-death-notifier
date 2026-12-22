@@ -44,14 +44,27 @@ impl ScanRegion {
         h: i32,
         window_title: &str,
     ) -> ScanRegion {
-        let cw = client_w.max(1) as f64;
-        let ch = client_h.max(1) as f64;
+        let client_w = client_w.max(1);
+        let client_h = client_h.max(1);
+        let left = x.clamp(0, client_w);
+        let top = y.clamp(0, client_h);
+        // Обрезаем ПРЯМОУГОЛЬНИК по всем четырём сторонам. Простое
+        // ограничение начала координат теряет корректное пересечение,
+        // когда исходная область начинается левее/выше окна клиента.
+        let right = x.saturating_add(w).clamp(0, client_w);
+        let bottom = y.saturating_add(h).clamp(0, client_h);
+        let cw = client_w as f64;
+        let ch = client_h as f64;
+        let rel_x = left as f64 / cw;
+        let rel_y = top as f64 / ch;
+        let rel_w = (right - left).max(0) as f64 / cw;
+        let rel_h = (bottom - top).max(0) as f64 / ch;
         ScanRegion {
             window_title: window_title.to_string(),
-            rel_x: (x as f64 / cw).clamp(0.0, 1.0),
-            rel_y: (y as f64 / ch).clamp(0.0, 1.0),
-            rel_w: (w as f64 / cw).clamp(0.0, 1.0),
-            rel_h: (h as f64 / ch).clamp(0.0, 1.0),
+            rel_x,
+            rel_y,
+            rel_w,
+            rel_h,
         }
     }
 
@@ -75,6 +88,8 @@ impl ScanRegion {
             && ok(self.rel_h)
             && self.rel_w > 0.0
             && self.rel_h > 0.0
+            && self.rel_x + self.rel_w <= 1.0 + 1e-9
+            && self.rel_y + self.rel_h <= 1.0 + 1e-9
     }
 }
 
@@ -943,6 +958,60 @@ mod tests {
         // считается пустым.
         assert!(read_config(&path).is_none());
         cleanup(&path);
+    }
+
+    #[test]
+    fn scan_region_from_px_clips_negative_origin_to_actual_intersection() {
+        let region = ScanRegion::from_px(
+            640,
+            480,
+            -10,
+            -5,
+            100,
+            50,
+            "Lineage II",
+        );
+        assert!(region.fractions_valid());
+        assert_eq!(region.to_px(640, 480), (0, 0, 90, 45));
+    }
+
+    #[test]
+    fn scan_region_rejects_bounds_past_right_and_bottom_edges() {
+        let outside_right = ScanRegion {
+            window_title: String::new(),
+            rel_x: 0.8,
+            rel_y: 0.1,
+            rel_w: 0.3,
+            rel_h: 0.2,
+        };
+        let outside_bottom = ScanRegion {
+            window_title: String::new(),
+            rel_x: 0.1,
+            rel_y: 0.8,
+            rel_w: 0.2,
+            rel_h: 0.3,
+        };
+        assert!(!outside_right.fractions_valid());
+        assert!(!outside_bottom.fractions_valid());
+    }
+
+    #[test]
+    fn scan_region_from_px_clips_size_to_client_bounds() {
+        let region = ScanRegion::from_px(
+            640,
+            480,
+            600,
+            450,
+            100,
+            100,
+            "Lineage II",
+        );
+        assert!(region.fractions_valid());
+        let (x, y, w, h) = region.to_px(640, 480);
+        assert!(x >= 0 && y >= 0);
+        assert!(x + w <= 640, "right edge must stay within client");
+        assert!(y + h <= 480, "bottom edge must stay within client");
+        assert_eq!((x, y, w, h), (600, 450, 40, 30));
     }
 
     #[test]
