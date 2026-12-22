@@ -539,7 +539,6 @@ mod tests {
     }
 
     #[test]
-    fn request_expiry_is_checked_at_the_deadline() {
     fn queued_request_expiry_is_checked_at_the_deadline() {
         let created = Instant::now();
         let deadline = created + Duration::from_secs(120);
