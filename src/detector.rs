@@ -2342,6 +2342,40 @@ mod tests {
         );
     }
 
+    /// Реалистичный случай панели группы: только компактная HP-полоса,
+    /// без CP и MP. Custom-детектор может распознать её как локальный кандидат,
+    /// но выбор собственного HUD обязан её отфильтровать по ширине.
+    #[test]
+    fn single_compact_party_hp_bar_is_not_accepted_as_player_hud() {
+        let (cw, ch) = (3811usize, 2037usize);
+        let rw = cw * 60 / 100;
+        let rh = ch * 50 / 100;
+        let mut data = dark_background(rw, rh);
+
+        // Нейтральный фон не проходит is_track за пределами полоски.
+        for px in data.chunks_exact_mut(4) {
+            px[0] = 90;
+            px[1] = 90;
+            px[2] = 90;
+            px[3] = 255;
+        }
+
+        // Одна HP-полоса участника группы: 134 px шириной, 8 px высотой,
+        // заполнение 40%, тёмный track справа.
+        fill_rect(&mut data, rw, rh, 8, 8, 141, 15, 43, 24, 21);
+        fill_rect(&mut data, rw, rh, 8, 8, 61, 15, 118, 22, 13);
+
+        let cands = detect_hud_all(&data, rw, rh, cw);
+        assert!(
+            cands.iter().any(|d| d.bar_width < 191),
+            "ожидался компактный кандидат от одиночной HP-полоски группы"
+        );
+        assert!(
+            detect_hud(&data, rw, rh, cw).is_none(),
+            "одна компактная HP-полоса не должна приниматься за HUD игрока"
+        );
+    }
+
     /// HP = 0: красной заливки нет и якоря на красный отрезок тоже нет —
     /// срабатывает якорь «CP сверху — тёмный track — MP снизу».
     #[test]
