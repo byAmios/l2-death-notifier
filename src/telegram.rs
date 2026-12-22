@@ -119,6 +119,9 @@ pub fn spawn_telegram_worker(
             let client = reqwest::blocking::Client::builder()
                 .connect_timeout(Duration::from_secs(8))
                 .timeout(Duration::from_secs(35))
+                // Bot token находится в URL-пути. Не следуем редиректам,
+                // иначе сторонний адрес мог бы получить токен в новом запросе.
+                .redirect(reqwest::redirect::Policy::none())
                 .user_agent("L2DeathNotifier/1.0 (Rust)")
                 .build();
             let client = match client {
