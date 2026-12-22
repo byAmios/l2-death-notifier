@@ -94,7 +94,7 @@ fn retry_delay(retry_after: Option<u64>, attempts: u32) -> Duration {
 const TEST_DISCONNECT_COOLDOWN: Duration = Duration::from_secs(60);
 
 fn test_retry_expired(created: Instant, now: Instant) -> bool {
-    now.duration_since(created) > TEST_RETRY_TTL
+    now.duration_since(created) >= TEST_RETRY_TTL
 }
 
 /// Останавливает повторы теста смерти по TTL от момента нажатия кнопки,
@@ -860,7 +860,7 @@ struct KillerFollowUpPending {
 }
 
 fn killer_followup_expired(pending: &KillerFollowUpPending, now: Instant) -> bool {
-    now.saturating_duration_since(pending.created) > KILLER_FOLLOWUP_TTL
+    now.saturating_duration_since(pending.created) >= KILLER_FOLLOWUP_TTL
 }
 
 impl ClientState {
@@ -4179,7 +4179,7 @@ mod tests {
             created,
             created + TEST_RETRY_TTL - Duration::from_secs(1)
         ));
-        assert!(!test_retry_expired(created, created + TEST_RETRY_TTL));
+        assert!(test_retry_expired(created, created + TEST_RETRY_TTL));
         assert!(test_retry_expired(
             created,
             created + TEST_RETRY_TTL + Duration::from_nanos(1)
@@ -4199,14 +4199,14 @@ mod tests {
         assert!(!expire_test_death_retry(
             &mut st,
             created,
-            created + TEST_RETRY_TTL
+            created + TEST_RETRY_TTL - Duration::from_nanos(1)
         ));
         assert!(st.retry_pending);
 
         assert!(expire_test_death_retry(
             &mut st,
             created,
-            created + TEST_RETRY_TTL + Duration::from_nanos(1)
+            created + TEST_RETRY_TTL
         ));
         assert!(!st.retry_pending);
         assert!(!st.awaiting_ack);
@@ -4233,14 +4233,14 @@ mod tests {
         assert!(!expire_test_disconnect_retry(
             &mut st,
             created,
-            created + TEST_RETRY_TTL
+            created + TEST_RETRY_TTL - Duration::from_nanos(1)
         ));
         assert!(st.disconnect_retry_pending);
 
         assert!(expire_test_disconnect_retry(
             &mut st,
             created,
-            created + TEST_RETRY_TTL + Duration::from_nanos(1)
+            created + TEST_RETRY_TTL
         ));
         assert!(!st.disconnect_retry_pending);
         assert!(st.disconnect_next_retry.is_none());
@@ -4618,6 +4618,10 @@ mod tests {
         };
         assert_eq!(pending.attempts, 0, "queue full is not a network send");
         assert!(!killer_followup_expired(
+            &pending,
+            created + KILLER_FOLLOWUP_TTL - Duration::from_nanos(1)
+        ));
+        assert!(killer_followup_expired(
             &pending,
             created + KILLER_FOLLOWUP_TTL
         ));
