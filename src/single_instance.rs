@@ -63,20 +63,26 @@ mod tests {
     fn guard_first_acquire_created_second_sees_already_running() {
         // Отдельное имя теста: боевой мьютекс не трогаем.
         let name = "Local\\L2DeathNotifier_SingleInstance_UnitTest";
-        let guard = match SingleInstanceGuard::acquire(name).expect("CreateMutexW должен создать тестовый мьютекс") {
+        let guard = match SingleInstanceGuard::acquire(name)
+            .expect("CreateMutexW должен создать тестовый мьютекс")
+        {
             SingleInstance::Created(g) => g,
             SingleInstance::AlreadyRunning => {
                 panic!("первый guard должен создаваться успешно");
             }
         };
         // Второй guard в том же процессе/потоке видит ERROR_ALREADY_EXISTS.
-        match SingleInstanceGuard::acquire(name).expect("второе открытие тестового мьютекса должно работать") {
+        match SingleInstanceGuard::acquire(name)
+            .expect("второе открытие тестового мьютекса должно работать")
+        {
             SingleInstance::AlreadyRunning => {}
             SingleInstance::Created(_) => panic!("второй guard должен видеть копию"),
         }
         // После освобождения первого guard'а мьютекс снова свободен.
         drop(guard);
-        match SingleInstanceGuard::acquire(name).expect("повторное создание тестового мьютекса должно работать") {
+        match SingleInstanceGuard::acquire(name)
+            .expect("повторное создание тестового мьютекса должно работать")
+        {
             SingleInstance::Created(_g2) => {}
             SingleInstance::AlreadyRunning => {
                 panic!("после drop guard'а мьютекс должен быть свободен");

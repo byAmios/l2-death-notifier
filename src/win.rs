@@ -1,7 +1,11 @@
 //! Минимальные привязки к Win32: поиск окна Lineage II, захват области экрана
 //! в оперативную память и локальное время. Никаких файлов на диск не пишется.
 
-#![allow(non_snake_case, clippy::missing_safety_doc)]
+#![allow(
+    non_snake_case,
+    clippy::missing_safety_doc,
+    clippy::upper_case_acronyms
+)]
 
 use std::ffi::c_void;
 
@@ -154,9 +158,7 @@ fn com_init_succeeded(hr: i32) -> bool {
 /// `com_uninit`, даже если apartment уже был инициализирован ранее.
 /// Апартмент UI-потока не является гарантией для рабочих потоков.
 pub fn com_init_mta() -> bool {
-    com_init_succeeded(unsafe {
-        CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED)
-    })
+    com_init_succeeded(unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) })
 }
 
 /// Балансирует один успешный вызов `CoInitializeEx` (включая S_FALSE).
@@ -179,7 +181,9 @@ impl ComGuard {
     /// `None` возвращается только при HRESULT-ошибке.
     pub fn new_mta() -> Option<ComGuard> {
         if com_init_mta() {
-            Some(ComGuard { owns_apartment: true })
+            Some(ComGuard {
+                owns_apartment: true,
+            })
         } else {
             None
         }
@@ -197,11 +201,16 @@ impl Drop for ComGuard {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
-    fn CreateMutexW(lpMutexAttributes: *const c_void, bInitialOwner: BOOL, lpName: *const u16) -> HANDLE;
+    fn CreateMutexW(
+        lpMutexAttributes: *const c_void,
+        bInitialOwner: BOOL,
+        lpName: *const u16,
+    ) -> HANDLE;
     fn CloseHandle(hObject: HANDLE) -> BOOL;
     fn GetLastError() -> u32;
     fn SetLastError(dwErrCode: u32);
-    fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> BOOL;
+    fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32)
+        -> BOOL;
     fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: BOOL, dwProcessId: u32) -> HANDLE;
     fn QueryFullProcessImageNameW(
         hProcess: HANDLE,
@@ -284,13 +293,23 @@ pub fn activate_window_by_title(title: &str) -> bool {
 /// MOVEFILE_REPLACE_EXISTING — атомарная замена существующего config.json.
 /// Используется атомарной записью настроек.
 pub fn move_file_exw_replace(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
-    let wf: Vec<u16> = from.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-    let wt: Vec<u16> = to.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let wf: Vec<u16> = from
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let wt: Vec<u16> = to
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let ok = unsafe { MoveFileExW(wf.as_ptr(), wt.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
     if ok != 0 {
         Ok(())
     } else {
-        Err(format!("MoveFileExW: код ошибки {}", unsafe { GetLastError() }))
+        Err(format!("MoveFileExW: код ошибки {}", unsafe {
+            GetLastError()
+        }))
     }
 }
 
@@ -337,7 +356,7 @@ fn process_image_name(pid: u32) -> Option<String> {
     }
 
     let path = String::from_utf16_lossy(&path[..size as usize]);
-    path.rsplit(|c| c == '\\' || c == '/')
+    path.rsplit(['\\', '/'])
         .next()
         .map(str::to_lowercase)
         .filter(|name| !name.is_empty())
@@ -422,7 +441,10 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
 pub fn find_l2_windows() -> Vec<L2Window> {
     let mut out: Vec<L2Window> = Vec::new();
     unsafe {
-        let _ = EnumWindows(Some(enum_windows_proc), &mut out as *mut Vec<L2Window> as LPARAM);
+        let _ = EnumWindows(
+            Some(enum_windows_proc),
+            &mut out as *mut Vec<L2Window> as LPARAM,
+        );
     }
     out.sort_by_key(|w| (w.origin_x, w.origin_y, w.hwnd));
     out
@@ -561,7 +583,14 @@ pub fn capture_screen_region(x: i32, y: i32, width: i32, height: i32) -> Option<
         };
 
         let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let bmp = CreateDIBSection(
+            screen_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
         if bmp.is_null() || bits.is_null() {
             // Защита и от частично успешного ответа: если bitmap handle уже
             // создан, но bits не получен, освобождаем сам bitmap до выхода.
@@ -582,7 +611,17 @@ pub fn capture_screen_region(x: i32, y: i32, width: i32, height: i32) -> Option<
             ReleaseDC(std::ptr::null_mut(), screen_dc);
             return None;
         }
-        let mut ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY | CAPTUREBLT);
+        let mut ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width,
+            height,
+            screen_dc,
+            x,
+            y,
+            SRCCOPY | CAPTUREBLT,
+        );
         if ok == 0 {
             ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY);
         }
@@ -623,7 +662,10 @@ mod tests {
     #[test]
     fn com_init_s_false_is_success_and_requires_balanced_uninit() {
         assert!(com_init_succeeded(0), "S_OK должен считаться успехом");
-        assert!(com_init_succeeded(1), "S_FALSE тоже увеличивает COM init count");
+        assert!(
+            com_init_succeeded(1),
+            "S_FALSE тоже увеличивает COM init count"
+        );
         assert!(
             !com_init_succeeded(0x8001_0106u32 as i32),
             "RPC_E_CHANGED_MODE — ошибка, CoUninitialize для этого вызова не требуется"

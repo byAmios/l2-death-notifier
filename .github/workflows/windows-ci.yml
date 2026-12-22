@@ -1,9 +1,12 @@
 name: Windows Rust CI
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
+    tags:
+      - "v*"
   pull_request:
     branches:
       - main
@@ -11,13 +14,10 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
-
 jobs:
   windows:
     runs-on: windows-latest
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -25,14 +25,69 @@ jobs:
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Validate release tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $manifest = Get-Content Cargo.toml -Raw
+          $versionMatch = [regex]::Match($manifest, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $versionMatch.Success) {
+            throw "Could not read package version from Cargo.toml"
+          }
+          $expectedTag = "v$($versionMatch.Groups[1].Value)"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "Release tag $env:GITHUB_REF_NAME does not match Cargo.toml version $expectedTag"
+          }
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
       - name: Cargo check
         run: cargo check --locked
 
       - name: Cargo tests (sequential, WinRT OCR is resource-intensive)
-        run: cargo test --locked -- --test-threads=1
+        run: cargo test --locked --all-targets -- --test-threads=1
 
       - name: Clippy
-        run: cargo clippy --locked --all-targets
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Release build
         run: cargo build --locked --release
+
+      - name: Prepare distributable EXE
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item .\target\release\l2-death-notifier.exe .\dist\L2DeathNotifier.exe -Force
+
+      - name: Upload Windows EXE
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: L2DeathNotifier-${{ github.ref_name }}
+          path: dist/L2DeathNotifier.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows EXE
+        uses: actions/download-artifact@v4
+        with:
+          name: L2DeathNotifier-${{ github.ref_name }}
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          make_latest: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: dist/L2DeathNotifier.exe

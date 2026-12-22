@@ -125,10 +125,7 @@ fn expire_test_death_retry(st: &mut ClientState, created: Instant, now: Instant)
 /// Останавливает повторы теста дисконнекта по TTL от момента нажатия кнопки,
 /// независимо от будущего Retry-After. Реальные тревоги дисконнекта не затрагиваются.
 fn expire_test_disconnect_retry(st: &mut ClientState, created: Instant, now: Instant) -> bool {
-    if !st.disconnect_retry_pending
-        || st.disconnect_awaiting
-        || !test_retry_expired(created, now)
-    {
+    if !st.disconnect_retry_pending || st.disconnect_awaiting || !test_retry_expired(created, now) {
         return false;
     }
     st.disconnect_retry_pending = false;
@@ -169,9 +166,7 @@ const DISCONNECT_REARM_SCANS: u32 = 2;
 const DISCONNECT_SCAN_INTERVAL: Duration = Duration::from_millis(1000);
 
 fn should_scan_disconnect_now(last_scan: Option<Instant>, now: Instant) -> bool {
-    last_scan.is_none_or(|last| {
-        now.saturating_duration_since(last) >= DISCONNECT_SCAN_INTERVAL
-    })
+    last_scan.is_none_or(|last| now.saturating_duration_since(last) >= DISCONNECT_SCAN_INTERVAL)
 }
 
 /// Интервал перепроверки окна «Воскрешение», пока тревога о смерти ждёт
@@ -545,12 +540,8 @@ fn resolve_scan_rect(
             } else {
                 // Полностью внешняя/повреждённая область не должна создать
                 // кроп вне окна: возвращаем стандартную область автопоиска.
-                let cw = (client_w * CAPTURE_W_PERCENT / 100)
-                    .max(120)
-                    .min(client_w);
-                let ch = (client_h * CAPTURE_H_PERCENT / 100)
-                    .max(60)
-                    .min(client_h);
+                let cw = (client_w * CAPTURE_W_PERCENT / 100).max(120).min(client_w);
+                let ch = (client_h * CAPTURE_H_PERCENT / 100).max(60).min(client_h);
                 (0, 0, cw, ch)
             }
         }
@@ -589,12 +580,7 @@ fn hud_check_points(hp: &BarRect, mp: &BarRect, client_w: i32, client_h: i32) ->
 /// центр и четыре угла с внутренним отступом 2 px. Проверка только центра
 /// недостаточна: кусок постороннего окна у края кропа может попасть в кадр
 /// и создать ложный диалог переподключения.
-fn disconnect_rect_visibility_points(
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-) -> Vec<(i32, i32)> {
+fn disconnect_rect_visibility_points(x: i32, y: i32, width: i32, height: i32) -> Vec<(i32, i32)> {
     if width <= 0 || height <= 0 {
         return Vec::new();
     }
@@ -607,10 +593,7 @@ fn disconnect_rect_visibility_points(
     let top_inner = y.saturating_add(inset_y);
     let bottom_inner = bottom.saturating_sub(inset_y);
     vec![
-        (
-            x.saturating_add(width / 2),
-            y.saturating_add(height / 2),
-        ),
+        (x.saturating_add(width / 2), y.saturating_add(height / 2)),
         (left_inner, top_inner),
         (right_inner, top_inner),
         (left_inner, bottom_inner),
@@ -674,15 +657,11 @@ fn resolve_chat_rect(w: &L2Window, region: &ScanRegion) -> Option<(i32, i32, i32
 /// Выбирает клиент, к которому привязана сохранённая область чата.
 /// Пустой заголовок означает любой клиент; иначе нужно точное совпадение
 /// без учёта регистра. Это важно при нескольких одновременно запущенных L2.
-fn select_chat_window<'a>(
-    windows: &'a [L2Window],
-    region: &ScanRegion,
-) -> Option<&'a L2Window> {
+fn select_chat_window<'a>(windows: &'a [L2Window], region: &ScanRegion) -> Option<&'a L2Window> {
     windows
         .iter()
         .find(|window| region_title_matches(&region.window_title, &window.title))
 }
-
 
 /// Снимает область HUD окна L2 и ищет в ней полоски. Только чтение экрана.
 ///
@@ -1125,8 +1104,7 @@ impl ClientState {
         if ok || expired || !retryable || attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
             self.killer_followup_pending = None;
         } else {
-            pending.next_retry =
-                Some(now + retry_delay(retry_after, u32::from(attempts)));
+            pending.next_retry = Some(now + retry_delay(retry_after, u32::from(attempts)));
         }
         true
     }
@@ -1182,6 +1160,7 @@ impl ClientState {
 /// Боевой пайплайн «выстрела» — используется и реальной тревогой (scan_once),
 /// и тестовой «смертью» (run_test_death): ставит запрос в очередь Telegram,
 /// снимает взвод и ждёт ответа; при недоступности очереди — повтор с бэкоффом.
+#[allow(clippy::too_many_arguments)] // Аргументы отражают отдельные поля запроса и переходы состояния доставки.
 fn fire_alert(
     tg_tx: &mpsc::SyncSender<TelegramRequest>,
     st: &mut ClientState,
@@ -1262,8 +1241,7 @@ fn retain_unreported_disconnects(
     states: &HashMap<usize, ClientState>,
 ) {
     seen.retain(|hwnd| {
-        current_hwnds.contains(hwnd)
-            && states.get(hwnd).is_some_and(disconnect_unreported)
+        current_hwnds.contains(hwnd) && states.get(hwnd).is_some_and(disconnect_unreported)
     });
 }
 
@@ -1277,6 +1255,7 @@ fn record_disconnect_while_resurrection_pending(st: &mut ClientState, disconnect
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Функция связывает каналы, состояние клиента, OCR-настройки и событие смерти.
 fn fire_death_alert(
     tg_tx: &mpsc::SyncSender<TelegramRequest>,
     ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
@@ -1326,7 +1305,9 @@ fn killer_ocr_attempt_due(st: &ClientState, now: Instant) -> bool {
     !st.killer_ocr_started
         && st.killer_ocr_pending.is_none()
         && st.killer_ocr_attempts < KILLER_OCR_MAX_ATTEMPTS
-        && st.killer_ocr_retry_at.is_none_or(|retry_at| now >= retry_at)
+        && st
+            .killer_ocr_retry_at
+            .is_none_or(|retry_at| now >= retry_at)
 }
 
 fn schedule_killer_ocr_retry(st: &mut ClientState, now: Instant) {
@@ -1391,7 +1372,10 @@ fn try_queue_killer_ocr(
         Ok(()) => {
             st.killer_ocr_started = true;
             st.killer_ocr_attempts = st.killer_ocr_attempts.saturating_add(1);
-            st.killer_ocr_pending = Some(KillerOcrPending { request_id, pid: w.pid });
+            st.killer_ocr_pending = Some(KillerOcrPending {
+                request_id,
+                pid: w.pid,
+            });
             st.killer_ocr_started_at = Some(now);
             st.killer_ocr_retry_at = None;
         }
@@ -1454,10 +1438,7 @@ fn death_latch_allows_attempt(death_latched: bool, retry_due: bool) -> bool {
     !death_latched || retry_due
 }
 
-fn resurrection_response_matches(
-    st: &ClientState,
-    request_id: u64,
-) -> bool {
+fn resurrection_response_matches(st: &ClientState, request_id: u64) -> bool {
     st.resurrection_in_flight && st.resurrection_request_id == Some(request_id)
 }
 
@@ -1579,7 +1560,9 @@ enum OcrReqMeta {
 
 fn ocr_request_meta(req: &OcrRequest) -> OcrReqMeta {
     match req {
-        OcrRequest::Resurrection { hwnd, request_id, .. } => OcrReqMeta::Resurrection {
+        OcrRequest::Resurrection {
+            hwnd, request_id, ..
+        } => OcrReqMeta::Resurrection {
             hwnd: *hwnd,
             request_id: *request_id,
         },
@@ -1781,11 +1764,8 @@ fn ocr_worker_loop(
                 break;
             };
             let meta = ocr_request_meta(&request);
-            let response = ocr_error_response(
-                &meta,
-                "очередь OCR переполнена — запрос отклонён",
-                0,
-            );
+            let response =
+                ocr_error_response(&meta, "очередь OCR переполнена — запрос отклонён", 0);
             if response_tx.send(response).is_err() {
                 response_closed = true;
             }
@@ -1863,26 +1843,24 @@ fn resurrection_ocr_worker(
     // Воркера не блокирует один запрос: результаты и дедлайны отслеживаются
     // независимо. Активный пул и ожидающая очередь ограничены; Resurrection
     // имеет приоритет и резервный слот, а старые ответы после таймаута отбрасываются.
-    ocr_worker_loop(request_rx, response_tx, OCR_REQUEST_TIMEOUT, process_ocr_request);
+    ocr_worker_loop(
+        request_rx,
+        response_tx,
+        OCR_REQUEST_TIMEOUT,
+        process_ocr_request,
+    );
 }
 
 /// Захватывает центральную область окна для последующего распознавания в OCR-воркере.
-fn capture_resurrection_frame(
-    w: &L2Window,
-) -> Result<Option<(Vec<u8>, usize, usize)>, String> {
+fn capture_resurrection_frame(w: &L2Window) -> Result<Option<(Vec<u8>, usize, usize)>, String> {
     let rect = resolve_disconnect_rect(w.client_w, w.client_h)?;
     if !disconnect_rect_is_on_top(w, rect) {
         // Это не ошибка OCR: чужое окно закрывает игру, поэтому результат
         // проверки неизвестен и fail-open не должен срабатывать.
         return Ok(None);
     }
-    let img = win::capture_screen_region(
-        w.origin_x + rect.0,
-        w.origin_y + rect.1,
-        rect.2,
-        rect.3,
-    )
-    .ok_or_else(|| "захват центральной области клиента не удался".to_string())?;
+    let img = win::capture_screen_region(w.origin_x + rect.0, w.origin_y + rect.1, rect.2, rect.3)
+        .ok_or_else(|| "захват центральной области клиента не удался".to_string())?;
     if is_black_frame(&img) {
         // Exclusive fullscreen / чёрный GDI-кадр также означает, что OCR
         // не сможет надёжно проверить окно воскрешения.
@@ -1920,6 +1898,7 @@ fn reject_test(ui_tx: &mpsc::Sender<UiEvent>, text: &str) {
 /// Боевой пайплайн «выстрела» дисконнекта — зеркало `fire_alert`, но пишет
 /// только disconnect-поля состояния (тревога смерти не затрагивается).
 /// `kind` — `Disconnect` (реальная тревога) или `TestDisconnect` (тест).
+#[allow(clippy::too_many_arguments)] // Аргументы соответствуют payload и отдельному состоянию тревоги дисконнекта.
 fn fire_disconnect(
     tg_tx: &mpsc::SyncSender<TelegramRequest>,
     st: &mut ClientState,
@@ -2049,10 +2028,7 @@ fn client_statuses(
 /// После успешного сохранения новых Telegram-реквизитов повторяет
 /// терминально отклонённые LiveAlert/Disconnect. Временные ошибки уже имеют
 /// собственный backoff и здесь не затрагиваются.
-fn requeue_terminal_telegram_failures(
-    states: &mut HashMap<usize, ClientState>,
-    now: Instant,
-) {
+fn requeue_terminal_telegram_failures(states: &mut HashMap<usize, ClientState>, now: Instant) {
     for st in states.values_mut() {
         if st.last_ack_ok == Some(false) && !st.retry_pending && !st.awaiting_ack {
             st.retry_pending = true;
@@ -2130,6 +2106,8 @@ fn spawn_ocr_worker(
 }
 
 /// Запускает фоновый поток мониторинга. Поток живёт до установки `stop` в true.
+/// Каналы и сигналы имеют независимые жизненные циклы и передаются отдельно.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_monitor(
     shared: Arc<Mutex<MonitorConfig>>,
     tg_tx: mpsc::SyncSender<TelegramRequest>,
@@ -2386,13 +2364,7 @@ impl MonitorEngine {
     /// Отправляет уже распознанный текст убийцы. В отличие от OCR-повтора,
     /// сетевой retry повторно использует тот же текст и не зависит от того,
     /// осталась ли строка в чате игры.
-    fn try_send_killer_followup(
-        &mut self,
-        hwnd: usize,
-        now: Instant,
-        token: &str,
-        chat_id: &str,
-    ) {
+    fn try_send_killer_followup(&mut self, hwnd: usize, now: Instant, token: &str, chat_id: &str) {
         let expired = self
             .states
             .get(&hwnd)
@@ -2703,25 +2675,19 @@ impl MonitorEngine {
     /// (тот же бэкофф 3×attempts, максимум 15 с, что у реальных тревог):
     /// повтор прогоняет весь конвейер заново, со свежим скриншотом.
     fn poll_test_event(&mut self, now: Instant) {
-        let expired = self
-            .last_test_event
-            .as_ref()
-            .is_some_and(|event| {
-                self.test_state
-                    .as_mut()
-                    .is_some_and(|st| expire_test_death_retry(st, event.created, now))
-            });
+        let expired = self.last_test_event.as_ref().is_some_and(|event| {
+            self.test_state
+                .as_mut()
+                .is_some_and(|st| expire_test_death_retry(st, event.created, now))
+        });
         if expired {
             let message = "Тест не доставлен: истёк лимит повторов (2 мин)";
             eprintln!("[TEST] {message}");
             reject_test(&self.ui_tx, message);
         } else {
-            let retry_due = self
-                .test_state
-                .as_ref()
-                .is_some_and(|st| {
-                    st.retry_pending && !st.awaiting_ack && st.next_retry.is_none_or(|t| now >= t)
-                });
+            let retry_due = self.test_state.as_ref().is_some_and(|st| {
+                st.retry_pending && !st.awaiting_ack && st.next_retry.is_none_or(|t| now >= t)
+            });
             if retry_due {
                 if let Some(event) = self.last_test_event.clone() {
                     self.run_test_death(event, now, true);
@@ -2738,28 +2704,21 @@ impl MonitorEngine {
     /// неудачную доставку (тот же бэкофф, что у смерти): повтор прогоняет
     /// конвейер заново со свежим скриншотом.
     fn poll_test_disc_event(&mut self, now: Instant) {
-        let expired = self
-            .last_test_disc_event
-            .as_ref()
-            .is_some_and(|event| {
-                self.test_disc_state.as_mut().is_some_and(|st| {
-                    expire_test_disconnect_retry(st, event.created, now)
-                })
-            });
+        let expired = self.last_test_disc_event.as_ref().is_some_and(|event| {
+            self.test_disc_state
+                .as_mut()
+                .is_some_and(|st| expire_test_disconnect_retry(st, event.created, now))
+        });
         if expired {
-            let message =
-                "Тест дисконнекта не доставлен: истёк лимит повторов (2 мин)";
+            let message = "Тест дисконнекта не доставлен: истёк лимит повторов (2 мин)";
             eprintln!("[TEST] {message}");
             reject_test_discord(&self.ui_tx, message);
         } else {
-            let retry_due = self
-                .test_disc_state
-                .as_ref()
-                .is_some_and(|st| {
-                    st.disconnect_retry_pending
-                        && !st.disconnect_awaiting
-                        && st.disconnect_next_retry.is_none_or(|t| now >= t)
-                });
+            let retry_due = self.test_disc_state.as_ref().is_some_and(|st| {
+                st.disconnect_retry_pending
+                    && !st.disconnect_awaiting
+                    && st.disconnect_next_retry.is_none_or(|t| now >= t)
+            });
             if retry_due {
                 if let Some(event) = self.last_test_disc_event.clone() {
                     self.run_test_disconnect(event, now, true);
@@ -2880,11 +2839,7 @@ impl MonitorEngine {
 
     /// Завершение «Теста OCR»: форматирует ответ OCR-воркера, пишет
     /// диагностику (бэкенд + время) в лог и отправляет результат в UI.
-    fn finish_test_ocr(
-        &mut self,
-        result: Result<crate::ocr::OcrOutcome, String>,
-        millis: u128,
-    ) {
+    fn finish_test_ocr(&mut self, result: Result<crate::ocr::OcrOutcome, String>, millis: u128) {
         match result {
             Ok(crate::ocr::OcrOutcome {
                 text,
@@ -3488,8 +3443,8 @@ impl MonitorEngine {
 
         let mut detected: Vec<(L2Window, HudDetection)> = Vec::new();
         let enable_disc = cfg.enable_disconnect_detection;
-        let disconnect_scan_due = enable_disc
-            && should_scan_disconnect_now(self.last_disconnect_scan, now);
+        let disconnect_scan_due =
+            enable_disc && should_scan_disconnect_now(self.last_disconnect_scan, now);
         if disconnect_scan_due {
             self.last_disconnect_scan = Some(now);
         }
@@ -3506,8 +3461,7 @@ impl MonitorEngine {
         } else {
             HashSet::new()
         };
-        let mut disconnect_confirming =
-            enable_disc && self.last_disconnect_confirming;
+        let mut disconnect_confirming = enable_disc && self.last_disconnect_confirming;
         if disconnect_scan_due {
             disc_seen.clear();
             disconnect_confirming = false;
@@ -3549,10 +3503,12 @@ impl MonitorEngine {
                     if is_black_frame(i) {
                         if !self.black_frame_warned {
                             self.black_frame_warned = true;
-                            let mut status = MonitorStatus::default();
-                            status.severity = Severity::Warn;
-                            status.headline = "Чёрный кадр захвата".to_string();
-                            status.detail = "Захват окна L2 возвращает чёрный кадр. Переключите игру в оконный или безрамочный режим, иначе детектор дисконнекта/смерти не работает.".to_string();
+                            let status = MonitorStatus {
+                                severity: Severity::Warn,
+                                headline: "Чёрный кадр захвата".to_string(),
+                                detail: "Захват окна L2 возвращает чёрный кадр. Переключите игру в оконный или безрамочный режим, иначе детектор дисконнекта/смерти не работает.".to_string(),
+                                ..MonitorStatus::default()
+                            };
                             let _ = self.ui_tx.send(UiEvent::Monitor(status));
                         }
                     } else {
@@ -3677,8 +3633,7 @@ impl MonitorEngine {
         } else if enable_disc {
             // На промежуточном HP-тике используем только ещё не доставленный
             // дисконнект и окна, существующие в текущем перечислении HWND.
-            let current_hwnds: HashSet<usize> =
-                windows.iter().map(|window| window.hwnd).collect();
+            let current_hwnds: HashSet<usize> = windows.iter().map(|window| window.hwnd).collect();
             retain_unreported_disconnects(&mut disc_seen, &current_hwnds, &self.states);
         }
 
@@ -3728,10 +3683,7 @@ impl MonitorEngine {
             // Смена PID окна (персонаж/окно сменились) снимает защёлку смерти.
             st.note_pid(w.pid);
             st.track_hp(hp);
-            record_disconnect_while_resurrection_pending(
-                st,
-                disc_seen.contains(&w.hwnd),
-            );
+            record_disconnect_while_resurrection_pending(st, disc_seen.contains(&w.hwnd));
             // Если смерть уже отправлена, но постановка дополнительного OCR
             // не удалась (очередь/захват/таймаут), пробуем отдельно от защёлки
             // смерти: это не создаёт повторную тревогу о смерти в Telegram.
@@ -3891,7 +3843,7 @@ impl MonitorEngine {
             status.headline = "Окно Переподключение обнаружено, подтверждение…".into();
         }
         if let Some(note) = &self.alert_suppressed_note {
-            status.detail.push_str("\n");
+            status.detail.push('\n');
             status.detail.push_str(note);
         }
         let _ = self.ui_tx.send(UiEvent::Monitor(status));
@@ -4049,7 +4001,9 @@ impl MonitorEngine {
         let state = if hp < HP_ALERT_PERCENT {
             match st {
                 Some(s) if s.awaiting_ack => MonitorState::SendingAlert,
-                Some(s) if s.retry_pending || s.last_ack_ok == Some(false) => MonitorState::AlertSendFailed,
+                Some(s) if s.retry_pending || s.last_ack_ok == Some(false) => {
+                    MonitorState::AlertSendFailed
+                }
                 Some(s) if !s.armed => {
                     if s.last_ack_ok == Some(true) {
                         MonitorState::AlertSent
@@ -4111,7 +4065,10 @@ mod tests {
         let state = states.get(&0x1234).unwrap();
         assert!(state.retry_pending);
         assert_eq!(state.next_retry, Some(now));
-        assert!(state.death_latched, "the retry is allowed through the explicit retry_due path");
+        assert!(
+            state.death_latched,
+            "the retry is allowed through the explicit retry_due path"
+        );
         assert_eq!(state.last_ack_ok, None);
         assert_eq!(state.last_error, None);
         assert!(state.disconnect_retry_pending);
@@ -4213,9 +4170,24 @@ mod tests {
             hp_percent: hp,
             bar_width: 100,
             bar_height: 10,
-            hp_rect: BarRect { x0: 0, y0: 0, x1: 0, y1: 0 },
-            cp_rect: BarRect { x0: 0, y0: 0, x1: 0, y1: 0 },
-            mp_rect: BarRect { x0: 0, y0: 0, x1: 0, y1: 0 },
+            hp_rect: BarRect {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            },
+            cp_rect: BarRect {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            },
+            mp_rect: BarRect {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            },
             score: 1.0,
         };
         let w1 = win(0x10, 1001, "L2 One");
@@ -4248,18 +4220,37 @@ mod tests {
 
     #[test]
     fn state_should_retain_obeys_window_ack_and_retry_limits() {
-        assert!(state_should_retain(true, PRUNE_SCANS * 20, false, false, false, false, false));
-        assert!(state_should_retain(false, PRUNE_SCANS - 1, false, false, false, false, false));
-        assert!(state_should_retain(false, PRUNE_SCANS * 20, false, false, true, false, false));
         assert!(state_should_retain(
-            false,
+            true,
             PRUNE_SCANS * 20,
             false,
             false,
             false,
             false,
-            true
-        ), "pending KillerFollowUp must keep its ACK/retry state alive");
+            false
+        ));
+        assert!(state_should_retain(
+            false,
+            PRUNE_SCANS - 1,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(state_should_retain(
+            false,
+            PRUNE_SCANS * 20,
+            false,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(
+            state_should_retain(false, PRUNE_SCANS * 20, false, false, false, false, true),
+            "pending KillerFollowUp must keep its ACK/retry state alive"
+        );
         assert!(state_should_retain(
             false,
             ACK_RETAIN_SCANS - 1,
@@ -4278,24 +4269,30 @@ mod tests {
             false,
             false
         ));
-        assert!(state_should_retain(
-            false,
-            RETRY_RETAIN_SCANS - 1,
-            false,
-            true,
-            false,
-            false,
-            false
-        ), "pending LiveAlert retry must survive a temporary window loss");
-        assert!(state_should_retain(
-            false,
-            RETRY_RETAIN_SCANS - 1,
-            false,
-            false,
-            false,
-            true,
-            false
-        ), "pending Disconnect retry must survive a temporary window loss");
+        assert!(
+            state_should_retain(
+                false,
+                RETRY_RETAIN_SCANS - 1,
+                false,
+                true,
+                false,
+                false,
+                false
+            ),
+            "pending LiveAlert retry must survive a temporary window loss"
+        );
+        assert!(
+            state_should_retain(
+                false,
+                RETRY_RETAIN_SCANS - 1,
+                false,
+                false,
+                false,
+                true,
+                false
+            ),
+            "pending Disconnect retry must survive a temporary window loss"
+        );
         assert!(!state_should_retain(
             false,
             RETRY_RETAIN_SCANS,
@@ -4333,10 +4330,7 @@ mod tests {
             w: 100,
             h: 50,
         };
-        assert_eq!(
-            resolve_scan_rect(&w, None, Some(legacy)),
-            (0, 0, 90, 45)
-        );
+        assert_eq!(resolve_scan_rect(&w, None, Some(legacy)), (0, 0, 90, 45));
     }
 
     #[test]
@@ -4359,8 +4353,8 @@ mod tests {
         let fallback = (
             0,
             0,
-            (640 * CAPTURE_W_PERCENT / 100).max(120).min(640),
-            (480 * CAPTURE_H_PERCENT / 100).max(60).min(480),
+            (640 * CAPTURE_W_PERCENT / 100).clamp(120, 640),
+            (480 * CAPTURE_H_PERCENT / 100).clamp(60, 480),
         );
         assert_eq!(resolve_scan_rect(&w, None, Some(legacy)), fallback);
     }
@@ -4422,13 +4416,19 @@ mod tests {
             rel_h: 0.2,
         };
 
-        assert_eq!(select_chat_window(&windows, &region).map(|w| w.hwnd), Some(2));
+        assert_eq!(
+            select_chat_window(&windows, &region).map(|w| w.hwnd),
+            Some(2)
+        );
 
         let any_window = ScanRegion {
             window_title: String::new(),
             ..region.clone()
         };
-        assert_eq!(select_chat_window(&windows, &any_window).map(|w| w.hwnd), Some(1));
+        assert_eq!(
+            select_chat_window(&windows, &any_window).map(|w| w.hwnd),
+            Some(1)
+        );
 
         let missing = ScanRegion {
             window_title: "Other game".into(),
@@ -4436,7 +4436,6 @@ mod tests {
         };
         assert!(select_chat_window(&windows, &missing).is_none());
     }
-
 
     #[test]
     fn retry_delay_honors_rate_limit_and_keeps_regular_backoff() {
@@ -4498,12 +4497,9 @@ mod tests {
         for (x, y, width, height) in [(0, 0, 200, 120), (384, 216, 1152, 594), (10, 20, 1, 1)] {
             let points = disconnect_rect_visibility_points(x, y, width, height);
             assert_eq!(points.len(), 5);
-            assert!(points.iter().all(|(px, py)| {
-                *px >= x
-                    && *px < x + width
-                    && *py >= y
-                    && *py < y + height
-            }));
+            assert!(points
+                .iter()
+                .all(|(px, py)| { *px >= x && *px < x + width && *py >= y && *py < y + height }));
         }
         assert!(disconnect_rect_visibility_points(0, 0, 0, 120).is_empty());
         assert!(disconnect_rect_visibility_points(0, 0, 200, -1).is_empty());
@@ -4513,7 +4509,9 @@ mod tests {
     fn disconnect_visibility_inset_does_not_collapse_small_valid_rectangles() {
         let points = disconnect_rect_visibility_points(10, 20, 2, 2);
         assert_eq!(points.len(), 5);
-        assert!(points.iter().all(|(x, y)| (10..12).contains(x) && (20..22).contains(y)));
+        assert!(points
+            .iter()
+            .all(|(x, y)| (10..12).contains(x) && (20..22).contains(y)));
     }
 
     #[test]
@@ -4748,7 +4746,10 @@ mod tests {
         assert!(st.armed, "новый PID должен получить взвод смерти");
         assert!(!st.awaiting_ack && st.alert_request_id.is_none());
         assert!(!st.retry_pending && st.attempts == 0 && st.next_retry.is_none());
-        assert!(st.last_alert_at.is_none(), "cooldown старого PID не переносится");
+        assert!(
+            st.last_alert_at.is_none(),
+            "cooldown старого PID не переносится"
+        );
         assert!(st.disconnect_armed);
         assert!(!st.disconnect_awaiting && st.disconnect_request_id.is_none());
         assert!(!st.disconnect_retry_pending && st.disconnect_next_retry.is_none());
@@ -4763,7 +4764,10 @@ mod tests {
         let mut st = ClientState::new();
         st.last_pid = 100;
         st.killer_ocr_started = true;
-        st.killer_ocr_pending = Some(KillerOcrPending { request_id: 7, pid: 100 });
+        st.killer_ocr_pending = Some(KillerOcrPending {
+            request_id: 7,
+            pid: 100,
+        });
         st.killer_ocr_started_at = Some(now);
         st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
         st.killer_ocr_attempts = KILLER_OCR_MAX_ATTEMPTS;
@@ -4863,7 +4867,10 @@ mod tests {
         record_disconnect_while_resurrection_pending(&mut st, true);
         assert!(st.resurrection_disc_seen);
         assert!(st.resurrection_in_flight);
-        assert!(st.disconnect_armed, "standalone trigger remains armed until LiveAlert");
+        assert!(
+            st.disconnect_armed,
+            "standalone trigger remains armed until LiveAlert"
+        );
 
         // Отсутствие диалога в последующих сканах не стирает факт события,
         // уже замеченного во время ожидания OCR.
@@ -5081,13 +5088,7 @@ mod tests {
         // Успешная доставка очищает pending; поздние повторы уже не проходят.
         st.killer_followup_pending.as_mut().unwrap().request_id = Some(42);
         st.killer_followup_pending.as_mut().unwrap().attempts = 2;
-        assert!(st.apply_killer_followup_ack(
-            42,
-            true,
-            false,
-            None,
-            now + Duration::from_secs(30)
-        ));
+        assert!(st.apply_killer_followup_ack(42, true, false, None, now + Duration::from_secs(30)));
         assert!(st.killer_followup_pending.is_none());
         assert!(!st.apply_killer_followup_ack(42, true, false, None, now));
     }
@@ -5164,31 +5165,20 @@ mod tests {
             st.killer_ocr_retry_at,
             Some(now + KILLER_OCR_RETRY_INTERVAL)
         );
-        assert!(killer_ocr_attempt_due(
-            &st,
-            now + KILLER_OCR_RETRY_INTERVAL
-        ));
+        assert!(killer_ocr_attempt_due(&st, now + KILLER_OCR_RETRY_INTERVAL));
 
         // Живое окно с тем же PID не отменяет результат; другой PID будет
         // очищен обычным note_pid() в следующем scan_once().
         let mut visible = ClientState::new();
         visible.last_pid = 6088;
         visible.killer_ocr_started = true;
-        assert!(!visible.release_killer_ocr_after_missing_window(
-            6088,
-            Some(6088),
-            now
-        ));
+        assert!(!visible.release_killer_ocr_after_missing_window(6088, Some(6088), now));
         assert!(visible.killer_ocr_started);
 
         let mut replaced = ClientState::new();
         replaced.last_pid = 9001;
         replaced.killer_ocr_started = true;
-        assert!(!replaced.release_killer_ocr_after_missing_window(
-            6088,
-            None,
-            now
-        ));
+        assert!(!replaced.release_killer_ocr_after_missing_window(6088, None, now));
         assert!(replaced.killer_ocr_started);
     }
 
@@ -5231,7 +5221,10 @@ mod tests {
 
         // «Зависший» OCR: превышен фактический таймаут Killer.
         st.killer_ocr_started = true;
-        st.killer_ocr_pending = Some(KillerOcrPending { request_id: 7, pid: 6088 });
+        st.killer_ocr_pending = Some(KillerOcrPending {
+            request_id: 7,
+            pid: 6088,
+        });
         st.killer_ocr_started_at = Some(started);
         assert!(
             st.expire_killer_ocr_timeout(started + KILLER_OCR_TIMEOUT + Duration::from_secs(1)),
@@ -5248,19 +5241,23 @@ mod tests {
         // Свежий запрос (меньше таймаута) не трогается; ровно KILLER_OCR_TIMEOUT —
         // это ещё не «больше таймаута».
         st.killer_ocr_started = true;
-        st.killer_ocr_pending = Some(KillerOcrPending { request_id: 8, pid: 6088 });
+        st.killer_ocr_pending = Some(KillerOcrPending {
+            request_id: 8,
+            pid: 6088,
+        });
         st.killer_ocr_started_at = Some(started);
         assert!(!st.expire_killer_ocr_timeout(started + Duration::from_secs(4)));
         assert!(!st.expire_killer_ocr_timeout(started + KILLER_OCR_TIMEOUT));
         assert!(st.killer_ocr_pending.is_some(), "свежий запрос не сброшен");
-        assert!(st.expire_killer_ocr_timeout(
-            started + KILLER_OCR_TIMEOUT + Duration::from_secs(1)
-        ));
+        assert!(st.expire_killer_ocr_timeout(started + KILLER_OCR_TIMEOUT + Duration::from_secs(1)));
         assert!(st.killer_ocr_pending.is_none());
 
         // Без времени старта сравнивать не с чем — таймаут не срабатывает.
         let mut st2 = ClientState::new();
-        st2.killer_ocr_pending = Some(KillerOcrPending { request_id: 9, pid: 6089 });
+        st2.killer_ocr_pending = Some(KillerOcrPending {
+            request_id: 9,
+            pid: 6089,
+        });
         assert!(!st2.expire_killer_ocr_timeout(started + Duration::from_secs(100)));
 
         // Без отложенного запроса таймаут не срабатывает.
@@ -5281,7 +5278,10 @@ mod tests {
             if attempt + 1 < KILLER_OCR_MAX_ATTEMPTS {
                 assert!(killer_ocr_attempt_due(&st, now + KILLER_OCR_RETRY_INTERVAL));
             } else {
-                assert!(!killer_ocr_attempt_due(&st, now + KILLER_OCR_RETRY_INTERVAL));
+                assert!(!killer_ocr_attempt_due(
+                    &st,
+                    now + KILLER_OCR_RETRY_INTERVAL
+                ));
             }
         }
         assert_eq!(st.killer_ocr_attempts, KILLER_OCR_MAX_ATTEMPTS);
@@ -5305,10 +5305,7 @@ mod tests {
             &st,
             now + KILLER_OCR_RETRY_INTERVAL - Duration::from_millis(1)
         ));
-        assert!(killer_ocr_attempt_due(
-            &st,
-            now + KILLER_OCR_RETRY_INTERVAL
-        ));
+        assert!(killer_ocr_attempt_due(&st, now + KILLER_OCR_RETRY_INTERVAL));
 
         // После последней разрешённой попытки повтор уже не планируется.
         st.killer_ocr_started = true;
@@ -5319,10 +5316,7 @@ mod tests {
         ));
         assert!(st.killer_ocr_started);
         assert!(st.killer_ocr_retry_at.is_none());
-        assert!(!killer_ocr_attempt_due(
-            &st,
-            now + Duration::from_secs(10)
-        ));
+        assert!(!killer_ocr_attempt_due(&st, now + Duration::from_secs(10)));
     }
 
     #[test]
@@ -5352,7 +5346,10 @@ mod tests {
             .join()
             .expect("OCR dispatcher should exit without panicking");
         assert!(
-            matches!(response_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            matches!(
+                response_rx.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ),
             "response channel should close after the worker exits"
         );
     }
@@ -5364,18 +5361,25 @@ mod tests {
         let worker = std::thread::spawn(move || {
             // Resurrection-запросы «висят» (спят дольше таймаута),
             // остальные обрабатываются сразу.
-            ocr_worker_loop(req_rx, resp_tx, Duration::from_millis(100), |request| match request {
-                OcrRequest::Resurrection { hwnd, request_id, .. } => {
-                    std::thread::sleep(Duration::from_millis(500));
-                    OcrResponse::Resurrection {
-                        hwnd,
-                        request_id,
-                        confirmed: true,
-                        error: None,
+            ocr_worker_loop(
+                req_rx,
+                resp_tx,
+                Duration::from_millis(100),
+                |request| match request {
+                    OcrRequest::Resurrection {
+                        hwnd, request_id, ..
+                    } => {
+                        std::thread::sleep(Duration::from_millis(500));
+                        OcrResponse::Resurrection {
+                            hwnd,
+                            request_id,
+                            confirmed: true,
+                            error: None,
+                        }
                     }
-                }
-                other => process_ocr_request(other),
-            });
+                    other => process_ocr_request(other),
+                },
+            );
         });
 
         // Зависший запрос: воркер не ждёт дольше 100 мс и отдаёт ответ с ошибкой.
@@ -5419,7 +5423,10 @@ mod tests {
                 lang: "auto".into(),
             })
             .unwrap();
-        match resp_rx.recv_timeout(Duration::from_secs(2)).expect("воркер должен продолжить обработку") {
+        match resp_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("воркер должен продолжить обработку")
+        {
             OcrResponse::Killer {
                 hwnd,
                 request_id,
@@ -5429,13 +5436,18 @@ mod tests {
                 assert_eq!(hwnd, 8);
                 assert_eq!(request_id, 42);
                 assert!(name.is_none());
-                assert!(reason.is_some(), "крошечный кадр — причина, почему убийца не найден");
+                assert!(
+                    reason.is_some(),
+                    "крошечный кадр — причина, почему убийца не найден"
+                );
             }
             _ => panic!("ожидался ответ Killer"),
         }
 
         drop(req_tx);
-        worker.join().expect("поток воркера должен завершиться штатно");
+        worker
+            .join()
+            .expect("поток воркера должен завершиться штатно");
     }
 
     #[test]
@@ -5459,9 +5471,14 @@ mod tests {
         });
 
         for i in 0..3 {
-            req_tx.send(OcrRequest::Test {
-                bgra: vec![0; 16], w: 2, h: 2, lang: format!("test-{i}"),
-            }).unwrap();
+            req_tx
+                .send(OcrRequest::Test {
+                    bgra: vec![0; 16],
+                    w: 2,
+                    h: 2,
+                    lang: format!("test-{i}"),
+                })
+                .unwrap();
         }
         // Дожидаемся фактического старта всех трёх фоновых задач.
         for _ in 0..3 {
@@ -5473,12 +5490,24 @@ mod tests {
 
         // Test оказывается в очереди первым, но Resurrection должен стартовать
         // следующим в зарезервированном четвёртом слоте.
-        req_tx.send(OcrRequest::Test {
-            bgra: vec![0; 16], w: 2, h: 2, lang: "queued-test".into(),
-        }).unwrap();
-        req_tx.send(OcrRequest::Resurrection {
-            hwnd: 77, request_id: 770, bgra: vec![0; 16], w: 2, h: 2, lang: "auto".into(),
-        }).unwrap();
+        req_tx
+            .send(OcrRequest::Test {
+                bgra: vec![0; 16],
+                w: 2,
+                h: 2,
+                lang: "queued-test".into(),
+            })
+            .unwrap();
+        req_tx
+            .send(OcrRequest::Resurrection {
+                hwnd: 77,
+                request_id: 770,
+                bgra: vec![0; 16],
+                w: 2,
+                h: 2,
+                lang: "auto".into(),
+            })
+            .unwrap();
         assert_eq!(
             started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             "resurrection"
@@ -5486,20 +5515,35 @@ mod tests {
 
         drop(req_tx);
         while resp_rx.recv_timeout(Duration::from_secs(3)).is_ok() {}
-        worker.join().expect("поток воркера должен завершиться штатно");
+        worker
+            .join()
+            .expect("поток воркера должен завершиться штатно");
     }
 
     #[test]
     fn ocr_request_priority_orders_resurrection_before_background_work() {
-        let mut requests = vec![
+        let mut requests = [
             OcrRequest::Test {
-                bgra: vec![], w: 0, h: 0, lang: "auto".into(),
+                bgra: vec![],
+                w: 0,
+                h: 0,
+                lang: "auto".into(),
             },
             OcrRequest::Killer {
-                hwnd: 1, request_id: 1, bgra: vec![], w: 0, h: 0, lang: "auto".into(),
+                hwnd: 1,
+                request_id: 1,
+                bgra: vec![],
+                w: 0,
+                h: 0,
+                lang: "auto".into(),
             },
             OcrRequest::Resurrection {
-                hwnd: 2, request_id: 22, bgra: vec![], w: 0, h: 0, lang: "auto".into(),
+                hwnd: 2,
+                request_id: 22,
+                bgra: vec![],
+                w: 0,
+                h: 0,
+                lang: "auto".into(),
             },
         ];
         requests.sort_by_key(ocr_request_priority);
