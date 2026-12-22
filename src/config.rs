@@ -1063,7 +1063,7 @@ mod tests {
         assert_eq!(cfg.ocr_language, "Авто");
 
         // Запись языка не трогает остальные ключи.
-        save_ocr_language("Русский", Some(&path.to_string_lossy())).unwrap();
+        save_ocr_language("Русский", path.to_str()).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["OcrLanguage"], "Русский");
