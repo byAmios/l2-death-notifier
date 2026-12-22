@@ -162,20 +162,28 @@ fn killer_response_matches(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResurrectionAction {
+    /// OCR распознал окно воскрешения — смерть подтверждена.
     Confirmed,
+    /// OCR успешно завершился, но окна воскрешения нет. Это НЕ ошибка:
+    /// продолжаем удержание и перепроверяем, не увеличивая fail-streak.
+    NotConfirmed,
+    /// Само распознавание завершилось ошибкой; после пяти таких ошибок
+    /// срабатывает fail-open, чтобы не потерять реальную смерть.
     Hold(u32),
     FailOpen,
 }
 
 fn resurrection_response_action(result: Result<bool, ()>, fail_streak: u32) -> ResurrectionAction {
-    if result == Ok(true) {
-        ResurrectionAction::Confirmed
-    } else {
-        let next_streak = fail_streak.saturating_add(1);
-        if next_streak >= RESURRECTION_FAIL_OPEN {
-            ResurrectionAction::FailOpen
-        } else {
-            ResurrectionAction::Hold(next_streak)
+    match result {
+        Ok(true) => ResurrectionAction::Confirmed,
+        Ok(false) => ResurrectionAction::NotConfirmed,
+        Err(()) => {
+            let next_streak = fail_streak.saturating_add(1);
+            if next_streak >= RESURRECTION_FAIL_OPEN {
+                ResurrectionAction::FailOpen
+            } else {
+                ResurrectionAction::Hold(next_streak)
+            }
         }
     }
 }
@@ -1417,14 +1425,27 @@ fn apply_resurrection_result(
             st.death_hold = false;
             true
         }
+        ResurrectionAction::NotConfirmed => {
+            // Отсутствие окна — корректный отрицательный результат OCR, а не
+            // сбой распознавания. Не увеличиваем fail-streak: иначе нормальная
+            // серия «окна нет» через пять секунд превратилась бы в ложную смерть.
+            st.resurrection_fail_streak = 0;
+            st.resurrection_fail_open = false;
+            st.death_hold = true;
+            st.resurrection_check_at = Some(now + RESURRECTION_RECHECK);
+            eprintln!(
+                "[RESURRECTION] HP {:.1}%, OCR выполнен, окно «Воскрешение» не найдено — тревога удерживается, повтор через 1 с",
+                hp
+            );
+            false
+        }
         ResurrectionAction::Hold(fail_streak) => {
             st.resurrection_fail_streak = fail_streak;
             st.resurrection_fail_open = false;
             st.death_hold = true;
             st.resurrection_check_at = Some(now + RESURRECTION_RECHECK);
             eprintln!(
-                "[RESURRECTION] HP {:.1}%, но окно «Воскрешение» не подтверждено — тревога отложена, перепроверка через 1 с",
-                hp
+                "[RESURRECTION] ошибка OCR ({fail_streak}/{RESURRECTION_FAIL_OPEN}); тревога удерживается, повтор через 1 с"
             );
             false
         }
@@ -1432,7 +1453,7 @@ fn apply_resurrection_result(
             st.death_hold = false;
             st.resurrection_fail_streak = 0;
             st.resurrection_fail_open = true;
-            eprintln!("[RESURRECTION] окно Воскрешение не подтверждено (OCR недоступен), отправляю без подтверждения");
+            eprintln!("[RESURRECTION] OCR не удалось выполнить {RESURRECTION_FAIL_OPEN} раз подряд; отправляю тревогу без подтверждения");
             true
         }
     }
@@ -5263,13 +5284,77 @@ mod tests {
             ResurrectionAction::Confirmed
         );
         assert_eq!(
-            resurrection_response_action(Ok(false), 0),
+            resurrection_response_action(Ok(false), 4),
+            ResurrectionAction::NotConfirmed,
+            "успешный OCR без окна не должен расходовать лимит ошибок"
+        );
+        assert_eq!(
+            resurrection_response_action(Err(()), 0),
             ResurrectionAction::Hold(1)
         );
         assert_eq!(
             resurrection_response_action(Err(()), RESURRECTION_FAIL_OPEN - 1),
             ResurrectionAction::FailOpen
         );
+    }
+
+    #[test]
+    fn repeated_successful_ocr_without_resurrection_window_never_fails_open() {
+        let start = Instant::now();
+        let mut st = ClientState::new();
+
+        for attempt in 0..(RESURRECTION_FAIL_OPEN * 3) {
+            let now = start + Duration::from_secs(u64::from(attempt));
+            assert!(
+                !apply_resurrection_result(&mut st, Ok(false), None, 0.0, now),
+                "absence of the dialog must keep the alert on hold"
+            );
+            assert!(st.death_hold);
+            assert_eq!(st.resurrection_fail_streak, 0);
+            assert!(!st.resurrection_fail_open);
+            assert_eq!(st.resurrection_check_at, Some(now + RESURRECTION_RECHECK));
+        }
+    }
+
+    #[test]
+    fn only_consecutive_ocr_errors_trigger_resurrection_fail_open() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+
+        for error_count in 1..RESURRECTION_FAIL_OPEN {
+            assert!(!apply_resurrection_result(
+                &mut st,
+                Err(()),
+                Some("synthetic OCR error"),
+                0.0,
+                now + Duration::from_secs(u64::from(error_count)),
+            ));
+            assert_eq!(st.resurrection_fail_streak, error_count);
+        }
+
+        // Один успешный отрицательный ответ сбрасывает серию ошибок.
+        assert!(!apply_resurrection_result(
+            &mut st,
+            Ok(false),
+            None,
+            0.0,
+            now + Duration::from_secs(10),
+        ));
+        assert_eq!(st.resurrection_fail_streak, 0);
+
+        // Только новая серия из ПЯТИ реальных ошибок может активировать fail-open.
+        for error_count in 1..=RESURRECTION_FAIL_OPEN {
+            let should_send = apply_resurrection_result(
+                &mut st,
+                Err(()),
+                Some("synthetic OCR error"),
+                0.0,
+                now + Duration::from_secs(10 + u64::from(error_count)),
+            );
+            assert_eq!(should_send, error_count == RESURRECTION_FAIL_OPEN);
+        }
+        assert!(st.resurrection_fail_open);
+        assert!(!st.death_hold);
     }
 
     #[test]
