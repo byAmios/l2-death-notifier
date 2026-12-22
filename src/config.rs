@@ -395,6 +395,7 @@ where
     };
     let fallback = app_data_config_path().ok();
     update_config_with_fallback(&path, fallback.as_deref(), update)
+        .map_err(|error| format!("Не удалось сохранить {}: {error}", path.display()))
 }
 
 fn update_config_with_fallback<F>(
