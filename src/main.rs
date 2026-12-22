@@ -104,10 +104,7 @@ fn main() {
                 Err(err) => {
                     eprintln!("Не удалось запустить поток telegram-worker: {err}");
                     let boxed: Box<dyn std::error::Error + Send + Sync> =
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            format!("поток telegram-worker: {err}"),
-                        ));
+                        Box::new(std::io::Error::other(format!("поток telegram-worker: {err}")));
                     return Err(boxed);
                 }
             };
@@ -126,10 +123,7 @@ fn main() {
                 Err(err) => {
                     eprintln!("Не удалось запустить поток l2-monitor: {err}");
                     let boxed: Box<dyn std::error::Error + Send + Sync> =
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            format!("поток l2-monitor: {err}"),
-                        ));
+                        Box::new(std::io::Error::other(format!("поток l2-monitor: {err}")));
                     return Err(boxed);
                 }
             };
