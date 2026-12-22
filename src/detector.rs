@@ -44,6 +44,15 @@ pub struct HudDetection {
     pub score: f32,
 }
 
+/// Проверяет, что BGRA-буфер содержит хотя бы один полный кадр
+/// заданного размера. checked_mul не даёт переполнить длину на некорректном вводе.
+fn has_valid_bgra_len(data: &[u8], width: usize, height: usize) -> bool {
+    width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .is_some_and(|required| data.len() >= required)
+}
+
 #[derive(Clone, Copy)]
 struct Group {
     start: usize,
@@ -215,7 +224,7 @@ fn row_counters(data: &[u8], width: usize, height: usize) -> RowCounters {
 /// углу экрана: это свой HUD игрока. Полоски панели группы и рамки цели лежат
 /// дальше от угла, поэтому не могут подменить свой HUD, когда игрок в группе.
 pub fn detect_hud(data: &[u8], width: usize, height: usize, client_w: usize) -> Option<HudDetection> {
-    if width < 120 || height < 60 || client_w < 320 || data.len() < width * height * 4 {
+    if width < 120 || height < 60 || client_w < 320 || !has_valid_bgra_len(data, width, height) {
         return None;
     }
     // Построчные счётчики считаем один раз на кадр для всех детекторов.
@@ -234,7 +243,7 @@ pub fn detect_hud(data: &[u8], width: usize, height: usize, client_w: usize) -> 
 /// Все подходящие кандидаты HUD, отсортированные по близости к левому
 /// верхнему углу (ближайшие первыми). Для диагностики и тестов на скриншотах.
 pub fn detect_hud_all(data: &[u8], width: usize, height: usize, client_w: usize) -> Vec<HudDetection> {
-    if width < 120 || height < 60 || client_w < 320 || data.len() < width * height * 4 {
+    if width < 120 || height < 60 || client_w < 320 || !has_valid_bgra_len(data, width, height) {
         return Vec::new();
     }
     let counters = row_counters(data, width, height);
@@ -1490,7 +1499,7 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
         text_ok: false,
         detected: false,
     };
-    if width < 160 || height < 80 || data.len() < width * height * 4 {
+    if width < 160 || height < 80 || !has_valid_bgra_len(data, width, height) {
         return rep;
     }
     let gates = DisconnectGates::for_crop(height);
@@ -1644,7 +1653,7 @@ pub fn simulate_disconnect_dialog(
     width: usize,
     height: usize,
 ) -> Result<(), String> {
-    if width < 200 || height < 120 || data.len() < width * height * 4 {
+    if width < 200 || height < 120 || !has_valid_bgra_len(data, width, height) {
         return Err("кадр центра клиента слишком мал для имитации окна переподключения".into());
     }
     let mut put = |x: usize, y: usize, r: i32, g: i32, b: i32| {
@@ -1948,6 +1957,15 @@ mod tests {
             detect_disconnect(&data, w, h),
             "детектор должен распознать имитацию окна переподключения"
         );
+    }
+
+    #[test]
+    fn malformed_bgra_dimensions_are_rejected_without_panics() {
+        assert!(detect_hud(&[], usize::MAX, usize::MAX, usize::MAX).is_none());
+        assert!(detect_hud_all(&[], usize::MAX, usize::MAX, usize::MAX).is_empty());
+        assert!(!analyze_disconnect(&[], usize::MAX, usize::MAX).detected);
+        let mut tiny = vec![0u8; 4];
+        assert!(simulate_disconnect_dialog(&mut tiny, usize::MAX, usize::MAX).is_err());
     }
 
     #[test]
