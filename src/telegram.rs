@@ -594,8 +594,8 @@ pub fn msg_test_disconnect_caption(info: &TestDisconnectInfo) -> String {
 mod tests {
     use super::{
         classify_response_failure, encode_frame_jpeg, parse_retry_after, request_is_expired,
-        try_enqueue, RawFrame, TgError, TelegramQueueError, TelegramRequest, TgKind,
-        DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC,
+        response_error_status, try_enqueue, RawFrame, TgError, TelegramQueueError,
+        TelegramRequest, TgKind, DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC,
     };
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
