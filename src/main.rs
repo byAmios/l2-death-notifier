@@ -30,7 +30,9 @@ fn main() {
     // config.json. Guard держит handle мьютекса до конца жизни процесса:
     // биндинг ОБЯЗАН жить на уровне тела main, а не арма match (иначе
     // Drop закрывает handle сразу после match и мьютекс освобождается).
-    let _single_instance = match single_instance::SingleInstanceGuard::acquire(single_instance::MUTEX_NAME) {
+    let _single_instance = match single_instance::SingleInstanceGuard::acquire(
+        single_instance::MUTEX_NAME,
+    ) {
         Ok(single_instance::SingleInstance::Created(guard)) => Some(guard),
         Ok(single_instance::SingleInstance::AlreadyRunning) => {
             eprintln!("Обнаружен уже запущенный экземпляр — активирую окно и выхожу");
@@ -94,23 +96,19 @@ fn main() {
         options,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
-            let _telegram = match telegram::spawn_telegram_worker(
-                tg_rx,
-                ui_tx.clone(),
-                ack_tx,
-                ctx.clone(),
-            ) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    eprintln!("Не удалось запустить поток telegram-worker: {err}");
-                    let boxed: Box<dyn std::error::Error + Send + Sync> =
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            format!("поток telegram-worker: {err}"),
-                        ));
-                    return Err(boxed);
-                }
-            };
+            let _telegram =
+                match telegram::spawn_telegram_worker(tg_rx, ui_tx.clone(), ack_tx, ctx.clone()) {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        eprintln!("Не удалось запустить поток telegram-worker: {err}");
+                        let boxed: Box<dyn std::error::Error + Send + Sync> =
+                            Box::new(std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                format!("поток telegram-worker: {err}"),
+                            ));
+                        return Err(boxed);
+                    }
+                };
             let _monitor = match monitor::spawn_monitor(
                 shared.clone(),
                 tg_tx,
@@ -230,7 +228,12 @@ fn run_check() -> i32 {
                 );
                 println!(
                     "  Полосы на снимке: CP y={}..{}, HP y={}..{}, MP y={}..{}",
-                    d.cp_rect.y0, d.cp_rect.y1, d.hp_rect.y0, d.hp_rect.y1, d.mp_rect.y0, d.mp_rect.y1
+                    d.cp_rect.y0,
+                    d.cp_rect.y1,
+                    d.hp_rect.y0,
+                    d.hp_rect.y1,
+                    d.mp_rect.y0,
+                    d.mp_rect.y1
                 );
                 if scan.on_top {
                     any_visible_hud = true;
