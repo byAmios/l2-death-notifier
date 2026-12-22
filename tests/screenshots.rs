@@ -29,10 +29,13 @@ fn load_region(path: &str, target_w: Option<u32>) -> Option<(Vec<u8>, usize, usi
 
 #[test]
 fn real_alive_screenshot() {
-    let Ok(path) = std::env::var("L2_ALIVE_PNG") else { return };
+    let Ok(path) = std::env::var("L2_ALIVE_PNG") else {
+        return;
+    };
     for &scale in &[None, Some(2560u32), Some(1920), Some(1600), Some(1280)] {
         let (data, rw, rh, cw) = load_region(&path, scale).unwrap();
-        let det = detect_hud(&data, rw, rh, cw).unwrap_or_else(|| panic!("alive: HUD not found at width {cw}"));
+        let det = detect_hud(&data, rw, rh, cw)
+            .unwrap_or_else(|| panic!("alive: HUD not found at width {cw}"));
         assert!(
             det.hp_percent > 90.0,
             "alive at width {cw}: expected full HP, got {:.1}% (bar {}x{}, score {:.2})",
@@ -50,10 +53,13 @@ fn real_alive_screenshot() {
 
 #[test]
 fn real_dead_screenshot() {
-    let Ok(path) = std::env::var("L2_DEAD_PNG") else { return };
+    let Ok(path) = std::env::var("L2_DEAD_PNG") else {
+        return;
+    };
     for &scale in &[None, Some(2560u32), Some(1920), Some(1600), Some(1280)] {
         let (data, rw, rh, cw) = load_region(&path, scale).unwrap();
-        let det = detect_hud(&data, rw, rh, cw).unwrap_or_else(|| panic!("dead: HUD not found at width {cw}"));
+        let det = detect_hud(&data, rw, rh, cw)
+            .unwrap_or_else(|| panic!("dead: HUD not found at width {cw}"));
         assert!(
             det.hp_percent < 1.0,
             "dead at width {cw}: expected 0% HP, got {:.1}% (bar {}x{}, score {:.2})",
