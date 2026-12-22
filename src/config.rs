@@ -154,13 +154,37 @@ pub fn load_startup_config() -> StartupConfig {
             candidates.push(p);
         }
     }
+    // Сначала выбираем конфиг с распознанными данными/настройками.
+    // Пустые/default-only и неизвестные legacy-конфиги сохраняем как fallback:
+    // они не перекрывают второй config.json с рабочими настройками, но
+    // остаются источником для сохранения, если являются единственным файлом.
+    let mut fallback_config = None;
     for path in candidates {
         if let Some(mut cfg) = read_config(&path) {
             cfg.source = Some(path);
-            return cfg;
+            if has_recognized_config_data(&cfg) {
+                return cfg;
+            }
+            if fallback_config.is_none() {
+                fallback_config = Some(cfg);
+            }
         }
     }
-    StartupConfig::default()
+    fallback_config.unwrap_or_default()
+}
+
+/// Есть ли в файле распознанные пользовательские данные, которые нужно
+/// предпочесть пустому/default-only или содержащему только legacy-поля конфигу.
+fn has_recognized_config_data(cfg: &StartupConfig) -> bool {
+    !cfg.token.is_empty()
+        || !cfg.chat_id.is_empty()
+        || cfg.scan_region.is_some()
+        || cfg.hp_region.is_some()
+        || cfg.chat_region.is_some()
+        || !cfg.enable_disconnect_detection
+        || cfg.min_alert_interval_sec != 300
+        || cfg.enable_killer_ocr
+        || cfg.ocr_language != "Авто"
 }
 
 /// Сохраняет токен и Chat ID в config.json.
@@ -660,6 +684,13 @@ fn parse_chat_region(value: &serde_json::Value) -> Option<ScanRegion> {
 fn read_config(path: &Path) -> Option<StartupConfig> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    // Загружаем любой корректный JSON-объект, даже если в нём пока нет
+    // известных приложению ключей. Это сохраняет путь к исходному файлу:
+    // последующие записи смогут сохранить неизвестные/legacy-поля, а не
+    // создать новый config.json поверх существующего.
+    if !value.is_object() {
+        return None;
+    }
 
     let token = value
         .get("BotToken")
@@ -702,14 +733,7 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
 
     let token = if token.starts_with("PUT_") { String::new() } else { token };
     let chat_id = if chat_id.starts_with("PUT_") { String::new() } else { chat_id };
-    if token.is_empty()
-        && chat_id.is_empty()
-        && scan_region.is_none()
-        && chat_region.is_none()
-        && hp_region.is_none()
-    {
-        return None;
-    }
+
     Some(StartupConfig {
         token,
         chat_id,
@@ -743,6 +767,42 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn unknown_only_config_is_fallback_but_not_preferred_over_known_settings() {
+        let unknown = StartupConfig {
+            source: Some(PathBuf::from("legacy.json")),
+            ..StartupConfig::default()
+        };
+        assert!(
+            !has_recognized_config_data(&unknown),
+            "unknown-only config should remain a fallback"
+        );
+
+        let with_token = StartupConfig {
+            token: "123:ABC".into(),
+            ..StartupConfig::default()
+        };
+        assert!(has_recognized_config_data(&with_token));
+
+        let with_custom_preference = StartupConfig {
+            enable_killer_ocr: true,
+            ..StartupConfig::default()
+        };
+        assert!(has_recognized_config_data(&with_custom_preference));
+
+        let with_region = StartupConfig {
+            scan_region: Some(ScanRegion {
+                window_title: String::new(),
+                rel_x: 0.1,
+                rel_y: 0.1,
+                rel_w: 0.2,
+                rel_h: 0.2,
+            }),
+            ..StartupConfig::default()
+        };
+        assert!(has_recognized_config_data(&with_region));
     }
 
     #[test]
@@ -947,16 +1007,59 @@ mod tests {
     }
 
     #[test]
-    fn invalid_scan_region_fractions_are_rejected() {
+    fn invalid_scan_region_fractions_are_rejected_without_discarding_config() {
         let path = temp_config("scan-invalid");
         std::fs::write(
             &path,
-            r#"{"scan_region":{"WindowTitle":"x","RelX":0.5,"RelY":0.5,"RelW":0,"RelH":0.2}}"#,
+            r#"{ "BotToken":"1:A", "ChatId":"2", "scan_region":{"WindowTitle":"x","RelX":0.5,"RelY":0.5,"RelW":0,"RelH":0.2} }"#,
         )
         .unwrap();
-        // Некорректные доли: область не загружается, файл без учётных данных
-        // считается пустым.
-        assert!(read_config(&path).is_none());
+        // Некорректная область игнорируется, но сам корректный JSON-объект
+        // остаётся загруженным, чтобы последующие записи не потеряли его ключи.
+        let cfg = read_config(&path).expect("credentials keep config valid");
+        assert_eq!(cfg.token, "1:A");
+        assert!(cfg.scan_region.is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn empty_and_unknown_config_objects_are_loaded_and_preserved() {
+        let path = temp_config("unknown-only");
+        std::fs::write(
+            &path,
+            r#"{ "LegacySection": { "KeepThis": true }, "UnknownOption": 17 }"#,
+        )
+        .unwrap();
+
+        let cfg = read_config(&path).expect("valid config object must keep its source");
+        assert!(cfg.token.is_empty());
+        assert!(cfg.chat_id.is_empty());
+        assert!(cfg.scan_region.is_none());
+
+        // Обновление известных полей не должно удалять неизвестные/legacy-поля.
+        write_config(&path, "123:ABC", "456").unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["LegacySection"]["KeepThis"], true);
+        assert_eq!(value["UnknownOption"], 17);
+
+        std::fs::write(&path, "{}").unwrap();
+        let empty = read_config(&path).expect("empty object must retain its source path");
+        assert!(
+            !has_recognized_config_data(&empty),
+            "empty config must be only a fallback, not shadow populated config"
+        );
+
+        std::fs::write(
+            &path,
+            r#"{ "EnableDisconnectDetection": true, "MinAlertIntervalSec": 300, "EnableKillerOcr": false, "OcrLanguage": "Авто" }"#,
+        )
+        .unwrap();
+        let defaults = read_config(&path).expect("default-only object must retain its source path");
+        assert!(
+            !has_recognized_config_data(&defaults),
+            "known default values must not outrank a populated config"
+        );
         cleanup(&path);
     }
 
@@ -1088,6 +1191,29 @@ mod tests {
         std::fs::write(&path, r#"{"OcrLanguage":"","BotToken":"1:A"}"#).unwrap();
         let cfg = read_config(&path).unwrap();
         assert_eq!(cfg.ocr_language, "Авто");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn settings_only_config_is_loaded_without_credentials_or_regions() {
+        let path = temp_config("settings-only");
+        std::fs::write(
+            &path,
+            r#"{ "EnableDisconnectDetection": false, "MinAlertIntervalSec": 45, "EnableKillerOcr": true, "OcrLanguage": "Русский" }"#,
+        )
+        .unwrap();
+
+        let cfg = read_config(&path).expect("meaningful settings must keep the config");
+        assert!(cfg.token.is_empty());
+        assert!(cfg.chat_id.is_empty());
+        assert!(!cfg.enable_disconnect_detection);
+        assert_eq!(cfg.min_alert_interval_sec, 45);
+        assert!(cfg.enable_killer_ocr);
+        assert_eq!(cfg.ocr_language, "Русский");
+        assert!(cfg.scan_region.is_none());
+        assert!(cfg.chat_region.is_none());
+        assert!(cfg.hp_region.is_none());
+
         cleanup(&path);
     }
 
