@@ -142,34 +142,41 @@ unsafe extern "system" {
 /// COINIT_MULTITHREADED: многопоточная apartment COM (для рабочих потоков).
 const COINIT_MULTITHREADED: u32 = 0;
 
-/// Инициализирует COM (MTA) в текущем потоке; true — успех (S_OK).
-/// Апартмент потока интерфейса НЕ можно использовать как гарантию: рабочий
-/// поток, вызывающий OCR, обязан инициализировать COM сам — только так
-/// WinRT-движок в дочернем процессе не получит сюрпризов при создании.
-pub fn com_init_mta() -> bool {
-    unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) == 0 }
+/// HRESULT-ы COM с неотрицательным значением означают успешную
+/// инициализацию: как S_OK (0), так и S_FALSE (1). Оба вызова нужно
+/// балансировать отдельным CoUninitialize.
+fn com_init_succeeded(hr: i32) -> bool {
+    hr >= 0
 }
 
-/// Деинициализирует COM в текущем потоке — только после успешной
-/// `com_init_mta` (иначе счётчик apartment уйдёт в минус).
+/// Инициализирует COM (MTA) в текущем потоке; true — успешный S_OK или
+/// S_FALSE. При true вызывающий код обязан ровно один раз вызвать
+/// `com_uninit`, даже если apartment уже был инициализирован ранее.
+/// Апартмент UI-потока не является гарантией для рабочих потоков.
+pub fn com_init_mta() -> bool {
+    com_init_succeeded(unsafe {
+        CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED)
+    })
+}
+
+/// Балансирует один успешный вызов `CoInitializeEx` (включая S_FALSE).
 pub fn com_uninit() {
     unsafe { CoUninitialize() };
 }
 
-/// RAII-guard COM: снимает apartment (`CoUninitialize`) при выходе из scope —
-/// даже при раннем `return` или panic. Создаётся ТОЛЬКО после успешной
-/// `com_init_mta` (S_OK): если COM в потоке уже был инициализирован ранее
-/// (S_FALSE), guard не владеет apartment'ом и при drop НЕ вызывает
-/// `CoUninitialize` (иначе счётчик ушёл бы в минус). Не полагается на то, что
-/// COM уже инициализирован в UI-потоке — рабочий поток инициализирует сам.
+/// RAII-guard COM: балансирует собственный успешный вызов
+/// `CoInitializeEx` при выходе из scope — даже при раннем `return` или panic.
+/// Успешный S_FALSE тоже увеличивает счётчик инициализации и требует
+/// `CoUninitialize`; отрицательные HRESULT (например, RPC_E_CHANGED_MODE)
+/// не создают обязательства вызова.
 pub struct ComGuard {
     owns_apartment: bool,
 }
 
 impl ComGuard {
-    /// Инициализирует COM (MTA) в текущем потоке и возвращает guard.
-    /// `Some` — guard владеет apartment'ом (снимет при drop); `None` — COM в
-    /// потоке уже был инициализирован (drop ничего не делает).
+    /// Инициализирует COM (MTA) и возвращает guard, который балансирует
+    /// этот конкретный вызов CoInitializeEx как для S_OK, так и для S_FALSE.
+    /// `None` возвращается только при HRESULT-ошибке.
     pub fn new_mta() -> Option<ComGuard> {
         if com_init_mta() {
             Some(ComGuard { owns_apartment: true })
@@ -583,7 +590,17 @@ pub fn local_time_hms() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_game_process_name;
+    use super::{com_init_succeeded, is_game_process_name};
+
+    #[test]
+    fn com_init_s_false_is_success_and_requires_balanced_uninit() {
+        assert!(com_init_succeeded(0), "S_OK должен считаться успехом");
+        assert!(com_init_succeeded(1), "S_FALSE тоже увеличивает COM init count");
+        assert!(
+            !com_init_succeeded(0x8001_0106u32 as i32),
+            "RPC_E_CHANGED_MODE — ошибка, CoUninitialize для этого вызова не требуется"
+        );
+    }
 
     #[test]
     fn game_process_name_matches_lineage_clients_only() {
