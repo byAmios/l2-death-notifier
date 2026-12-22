@@ -2986,6 +2986,9 @@ mod tests {
         assert!(encode_bmp(&[0; 4], 8, 8).is_err());
         assert!(recognize_text(&[], usize::MAX, usize::MAX, "auto").is_err());
         assert!(recognize_text(&[0; 4], 8, 8, "auto").is_err());
+    }
+
+    #[test]
     fn powershell_executable_uses_the_windows_api_system_directory() {
         let system_dir =
             windows_system_directory().expect("GetSystemDirectoryW must return a system path");
