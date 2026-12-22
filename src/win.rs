@@ -1,7 +1,11 @@
 //! Минимальные привязки к Win32: поиск окна Lineage II, захват области экрана
 //! в оперативную память и локальное время. Никаких файлов на диск не пишется.
 
-#![allow(non_snake_case, clippy::missing_safety_doc, clippy::upper_case_acronyms)]
+#![allow(
+    non_snake_case,
+    clippy::missing_safety_doc,
+    clippy::upper_case_acronyms
+)]
 
 use std::ffi::c_void;
 
