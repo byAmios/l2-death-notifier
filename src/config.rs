@@ -139,7 +139,7 @@ impl Default for StartupConfig {
     }
 }
 
-/// Ищет config.json рядом с exe, затем в текущей рабочей папке.
+/// Ищет config.json рядом с exe, в рабочей папке и в APPDATA.
 /// Файл только читается: значения попадают в память и предзаполняют поля.
 pub fn load_startup_config() -> StartupConfig {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -152,6 +152,11 @@ pub fn load_startup_config() -> StartupConfig {
         let p = cwd.join("config.json");
         if !candidates.iter().any(|c| c == &p) {
             candidates.push(p);
+        }
+    }
+    if let Ok(path) = app_data_config_path() {
+        if !candidates.iter().any(|candidate| candidate == &path) {
+            candidates.push(path);
         }
     }
     // Сначала выбираем конфиг с распознанными данными/настройками.
@@ -188,183 +193,260 @@ fn has_recognized_config_data(cfg: &StartupConfig) -> bool {
 }
 
 /// Сохраняет токен и Chat ID в config.json.
-///
-/// Если настройки уже были прочитаны из существующего файла (`current_source`),
-/// обновляется именно он (остальные ключи файла сохраняются без изменений).
-/// Иначе создаётся (или обновляется) `config.json` рядом с exe.
-///
-/// Возвращает путь к сохранённому файлу или текст ошибки без секретов.
 pub fn save_settings(
     token: &str,
     chat_id: &str,
     current_source: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let path = match current_source {
-        Some(p) => p.to_path_buf(),
-        None => default_config_path()?,
-    };
-    write_config(&path, token.trim(), chat_id.trim())
-        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
-    Ok(path)
+    update_config(current_source, |root| {
+        root.insert(
+            "BotToken".to_string(),
+            serde_json::Value::String(token.trim().to_string()),
+        );
+        root.insert(
+            "ChatId".to_string(),
+            serde_json::Value::String(chat_id.trim().to_string()),
+        );
+        Ok(())
+    })
 }
 
-/// Сохраняет Telegram credentials и интервал уведомлений одной атомарной
-/// заменой config.json. UI не должен оставлять частично обновлённые настройки,
-/// если второй отдельный write завершился бы ошибкой.
+/// Сохраняет Telegram credentials и интервал уведомлений одной атомарной заменой.
 pub fn save_settings_with_interval(
     token: &str,
     chat_id: &str,
     sec: u32,
     current_source: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let path = match current_source {
-        Some(p) => p.to_path_buf(),
-        None => default_config_path()?,
-    };
-    write_settings_with_interval(&path, token.trim(), chat_id.trim(), Some(sec))
-        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
-    Ok(path)
+    update_config(current_source, |root| {
+        root.insert(
+            "BotToken".to_string(),
+            serde_json::Value::String(token.trim().to_string()),
+        );
+        root.insert(
+            "ChatId".to_string(),
+            serde_json::Value::String(chat_id.trim().to_string()),
+        );
+        root.insert(
+            "MinAlertIntervalSec".to_string(),
+            serde_json::Value::from(sec),
+        );
+        Ok(())
+    })
 }
 
-/// Сохраняет минимальный интервал между тревогами (сек) в config.json, ключ
-/// `"MinAlertIntervalSec"`, не трогая остальные ключи (BotToken, ChatId и прочее).
+/// Сохраняет минимальный интервал между тревогами, не трогая остальные ключи.
 pub fn save_min_alert_interval(
     sec: u32,
     current_source: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let path = match current_source {
-        Some(p) => p.to_path_buf(),
-        None => default_config_path()?,
-    };
-    write_min_alert_interval(&path, sec)
-        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
-    Ok(path)
+    update_config(current_source, |root| {
+        root.insert(
+            "MinAlertIntervalSec".to_string(),
+            serde_json::Value::from(sec),
+        );
+        Ok(())
+    })
 }
 
-/// Записывает/обновляет ключ `MinAlertIntervalSec` в JSON-объекте, сохраняя
-/// остальные ключи (запись атомарная, как и у прочих сохранений).
-fn write_min_alert_interval(path: &Path, sec: u32) -> Result<(), String> {
-    let mut root = if path.exists() {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
-        match value {
-            serde_json::Value::Object(map) => map,
-            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
-        }
-    } else {
-        serde_json::Map::new()
-    };
-    root.insert(
-        "MinAlertIntervalSec".to_string(),
-        serde_json::Value::from(sec),
-    );
-    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
-    text.push('\n');
-    write_json_atomic(path, &text)?;
-    Ok(())
+/// Сохраняет флаг детектора окна «Переподключение».
+pub fn save_enable_disconnect_detection(
+    enabled: bool,
+    current_source: Option<&Path>,
+) -> Result<PathBuf, String> {
+    update_config(current_source, |root| {
+        root.insert(
+            "EnableDisconnectDetection".to_string(),
+            serde_json::Value::from(enabled),
+        );
+        Ok(())
+    })
 }
 
-/// Записывает/убирает ключ `EnableKillerOcr` в JSON-объект, сохраняя
-/// остальные ключи (запись атомарная, как и у прочих сохранений).
-fn write_enable_killer_ocr(path: &Path, enabled: bool) -> Result<(), String> {
-    let mut root = if path.exists() {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
-        match value {
-            serde_json::Value::Object(map) => map,
-            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
-        }
-    } else {
-        serde_json::Map::new()
-    };
-    root.insert(
-        "EnableKillerOcr".to_string(),
-        serde_json::Value::from(enabled),
-    );
-    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
-    text.push('\n');
-    write_json_atomic(path, &text)?;
-    Ok(())
-}
-
-/// Сохраняет (или убирает, если `region == None`) ручную область сканирования HP
-/// в config.json, не трогая остальные ключи (BotToken, ChatId и прочее).
+/// Сохраняет (или убирает) устаревшую область HP, сохраняя остальные ключи.
 pub fn save_hp_region(
     region: Option<&HudRegion>,
     current_source: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let path = match current_source {
-        Some(p) => p.to_path_buf(),
-        None => default_config_path()?,
-    };
-    write_hp_region(&path, region)
-        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
-    Ok(path)
+    update_config(current_source, |root| {
+        match region {
+            Some(r) => {
+                let mut m = serde_json::Map::new();
+                m.insert("X".to_string(), serde_json::Value::from(r.x));
+                m.insert("Y".to_string(), serde_json::Value::from(r.y));
+                m.insert("W".to_string(), serde_json::Value::from(r.w));
+                m.insert("H".to_string(), serde_json::Value::from(r.h));
+                root.insert("HpRegion".to_string(), serde_json::Value::Object(m));
+            }
+            None => {
+                root.remove("HpRegion");
+            }
+        }
+        Ok(())
+    })
 }
 
-/// Сохраняет (или убирает, если `region == None`) ручную область сканирования
-/// в ключ `"scan_region"` config.json, не трогая остальные ключи. При записи
-/// устаревший ключ `"HpRegion"` автоматически удаляется (миграция).
+/// Сохраняет новую область сканирования HP и удаляет устаревший ключ HpRegion.
 pub fn save_scan_region(
     region: Option<&ScanRegion>,
     current_source: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let path = match current_source {
-        Some(p) => p.to_path_buf(),
-        None => default_config_path()?,
-    };
-    write_scan_region(&path, region)
-        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
-    Ok(path)
+    update_config(current_source, |root| {
+        match region {
+            Some(r) => {
+                let frac = |v: f64| -> serde_json::Value {
+                    serde_json::Number::from_f64(v)
+                        .map(serde_json::Value::Number)
+                        .unwrap_or(serde_json::Value::from(0.0))
+                };
+                let mut m = serde_json::Map::new();
+                m.insert(
+                    "WindowTitle".to_string(),
+                    serde_json::Value::String(r.window_title.clone()),
+                );
+                m.insert("RelX".to_string(), frac(r.rel_x));
+                m.insert("RelY".to_string(), frac(r.rel_y));
+                m.insert("RelW".to_string(), frac(r.rel_w));
+                m.insert("RelH".to_string(), frac(r.rel_h));
+                root.insert("scan_region".to_string(), serde_json::Value::Object(m));
+                root.remove("HpRegion");
+            }
+            None => {
+                root.remove("scan_region");
+                root.remove("HpRegion");
+            }
+        }
+        Ok(())
+    })
 }
 
-/// Сохраняет (или убирает, если `region == None`) область чата для OCR
-/// убийцы в ключ `"ChatRegion"` config.json, не трогая остальные ключи
-/// (BotToken, ChatId, scan_region и прочее).
+/// Сохраняет (или убирает) область чата для OCR убийцы.
 pub fn save_chat_region(
     region: Option<&ScanRegion>,
     source: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let path = match source {
-        Some(p) => PathBuf::from(p),
-        None => default_config_path()?,
-    };
-    write_chat_region(&path, region)
-        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
-    Ok(path)
+    let source_path = source.map(PathBuf::from);
+    update_config(source_path.as_deref(), |root| {
+        match region {
+            Some(r) => {
+                let frac = |v: f64| -> serde_json::Value {
+                    serde_json::Number::from_f64(v)
+                        .map(serde_json::Value::Number)
+                        .unwrap_or(serde_json::Value::from(0.0))
+                };
+                let mut m = serde_json::Map::new();
+                m.insert(
+                    "WindowTitle".to_string(),
+                    serde_json::Value::String(r.window_title.clone()),
+                );
+                m.insert("RelX".to_string(), frac(r.rel_x));
+                m.insert("RelY".to_string(), frac(r.rel_y));
+                m.insert("RelW".to_string(), frac(r.rel_w));
+                m.insert("RelH".to_string(), frac(r.rel_h));
+                root.insert("ChatRegion".to_string(), serde_json::Value::Object(m));
+            }
+            None => {
+                root.remove("ChatRegion");
+            }
+        }
+        Ok(())
+    })
 }
 
-/// Сохраняет (или убирает, если `enabled == false`) флаг определения убийцы
-/// в ключ `"EnableKillerOcr"` config.json, не трогая остальные ключи
-/// (BotToken, ChatId и прочее) — по образцу `save_min_alert_interval`.
+/// Сохраняет флаг OCR убийцы.
 pub fn save_enable_killer_ocr(
     enabled: bool,
     current_source: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let path = match current_source {
-        Some(p) => p.to_path_buf(),
-        None => default_config_path()?,
-    };
-    write_enable_killer_ocr(&path, enabled)
-        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
-    Ok(path)
+    update_config(current_source, |root| {
+        root.insert(
+            "EnableKillerOcr".to_string(),
+            serde_json::Value::from(enabled),
+        );
+        Ok(())
+    })
 }
 
-/// Сохраняет предпочтительный язык OCR убийцы в ключ `"OcrLanguage"`
-/// config.json, не трогая остальные ключи (BotToken, ChatId и прочее) —
-/// по образцу `save_chat_region`.
+/// Сохраняет предпочтительный язык OCR убийцы.
 pub fn save_ocr_language(lang: &str, source: Option<&str>) -> Result<PathBuf, String> {
-    let path = match source {
-        Some(p) => PathBuf::from(p),
-        None => default_config_path()?,
+    let source_path = source.map(PathBuf::from);
+    update_config(source_path.as_deref(), |root| {
+        root.insert(
+            "OcrLanguage".to_string(),
+            serde_json::Value::String(lang.to_string()),
+        );
+        Ok(())
+    })
+}
+
+/// Единая операция обновления config.json: читает существующий объект,
+/// меняет только переданные поля и атомарно записывает итоговый JSON.
+/// При ошибке записи рядом с EXE использует резервный каталог APPDATA.
+fn update_config<F>(
+    current_source: Option<&Path>,
+    update: F,
+) -> Result<PathBuf, String>
+where
+    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
+{
+    let path = match current_source {
+        Some(path) => path.to_path_buf(),
+        None => default_config_path().or_else(|_| app_data_config_path())?,
     };
-    write_ocr_language(&path, lang)
-        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
-    Ok(path)
+    let fallback = app_data_config_path().ok();
+    update_config_with_fallback(&path, fallback.as_deref(), update)
+}
+
+fn update_config_with_fallback<F>(
+    path: &Path,
+    fallback_path: Option<&Path>,
+    update: F,
+) -> Result<PathBuf, String>
+where
+    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
+{
+    let mut root = if path.exists() {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        match value {
+            serde_json::Value::Object(map) => map,
+            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    update(&mut root)?;
+    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
+    text.push('\n');
+
+    match write_json_atomic(path, &text) {
+        Ok(()) => Ok(path.to_path_buf()),
+        Err(primary_error) => {
+            let Some(fallback) = fallback_path.filter(|fallback| *fallback != path) else {
+                return Err(primary_error);
+            };
+            if let Some(parent) = fallback.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Не удалось записать {} ({primary_error}); не удалось создать резервную папку {}: {e}",
+                        path.display(),
+                        parent.display()
+                    )
+                })?;
+            }
+            write_json_atomic(fallback, &text).map_err(|fallback_error| {
+                format!(
+                    "Не удалось записать {} ({primary_error}); резервная запись в {} тоже не удалась: {fallback_error}",
+                    path.display(),
+                    fallback.display()
+                )
+            })?;
+            Ok(fallback.to_path_buf())
+        }
+    }
 }
 
 /// Путь по умолчанию для нового config.json — папка с исполняемым файлом.
@@ -377,12 +459,23 @@ fn default_config_path() -> Result<PathBuf, String> {
     Ok(dir.join("config.json"))
 }
 
+fn app_data_config_path() -> Result<PathBuf, String> {
+    app_data_config_path_from(std::env::var_os("APPDATA"))
+}
+
+fn app_data_config_path_from(app_data: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    let app_data = app_data
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Переменная окружения APPDATA не задана.".to_string())?;
+    Ok(PathBuf::from(app_data)
+        .join("L2DeathNotifier")
+        .join("config.json"))
+}
+
 static NEXT_TEMP_FILE_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// Строит уникальное имя временного файла в той же папке, что и цель.
-/// PID различает параллельные процессы/сеансы Windows, sequence — параллельные
-/// записи внутри одного процесса.
 fn atomic_temp_path(path: &Path, pid: u32, sequence: u64) -> Result<PathBuf, String> {
     let parent = path
         .parent()
@@ -395,11 +488,7 @@ fn atomic_temp_path(path: &Path, pid: u32, sequence: u64) -> Result<PathBuf, Str
 }
 
 /// Атомарная запись JSON: сначала уникальный временный файл в той же папке,
-/// затем замена целевого файла. На Windows замена — `MoveFileExW` с
-/// MOVEFILE_REPLACE_EXISTING (`std::fs::rename` не гарантирует перезапись
-/// существующего файла); на прочих платформах — `std::fs::rename`.
-/// Уникальные имена не позволяют двум процессам затереть промежуточный файл
-/// друг друга; читатели видят либо старый, либо полностью записанный новый JSON.
+/// затем замена целевого файла. На Windows замена выполняется через MoveFileExW.
 fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
     let sequence = NEXT_TEMP_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = atomic_temp_path(path, std::process::id(), sequence)?;
@@ -416,205 +505,6 @@ fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
             Err(format!("ошибка записи: {e}"))
         }
     }
-}
-
-/// Записывает BotToken и ChatId в JSON-объект, сохраняя остальные ключи.
-/// Повреждённый (нечитаемый) существующий файл не перезаписывается.
-fn write_config(path: &Path, token: &str, chat_id: &str) -> Result<(), String> {
-    write_settings_with_interval(path, token, chat_id, None)
-}
-
-fn write_settings_with_interval(
-    path: &Path,
-    token: &str,
-    chat_id: &str,
-    interval_sec: Option<u32>,
-) -> Result<(), String> {
-    let mut root = if path.exists() {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
-        match value {
-            serde_json::Value::Object(map) => map,
-            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
-        }
-    } else {
-        serde_json::Map::new()
-    };
-
-    root.insert(
-        "BotToken".to_string(),
-        serde_json::Value::String(token.to_string()),
-    );
-    root.insert(
-        "ChatId".to_string(),
-        serde_json::Value::String(chat_id.to_string()),
-    );
-    if let Some(sec) = interval_sec {
-        root.insert(
-            "MinAlertIntervalSec".to_string(),
-            serde_json::Value::from(sec),
-        );
-    }
-
-    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
-    text.push('\n');
-    write_json_atomic(path, &text)?;
-    Ok(())
-}
-
-/// Записывает/убирает ключ `HpRegion` в JSON-объект, сохраняя остальные ключи.
-fn write_hp_region(path: &Path, region: Option<&HudRegion>) -> Result<(), String> {
-    let mut root = if path.exists() {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
-        match value {
-            serde_json::Value::Object(map) => map,
-            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
-        }
-    } else {
-        serde_json::Map::new()
-    };
-
-    match region {
-        Some(r) => {
-            let mut m = serde_json::Map::new();
-            m.insert("X".to_string(), serde_json::Value::from(r.x));
-            m.insert("Y".to_string(), serde_json::Value::from(r.y));
-            m.insert("W".to_string(), serde_json::Value::from(r.w));
-            m.insert("H".to_string(), serde_json::Value::from(r.h));
-            root.insert("HpRegion".to_string(), serde_json::Value::Object(m));
-        }
-        None => {
-            root.remove("HpRegion");
-        }
-    }
-
-    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
-    text.push('\n');
-    write_json_atomic(path, &text)?;
-    Ok(())
-}
-
-/// Записывает/убирает ключ `scan_region` (и устаревший `HpRegion`) в
-/// JSON-объект, сохраняя остальные ключи.
-fn write_scan_region(path: &Path, region: Option<&ScanRegion>) -> Result<(), String> {
-    let mut root = if path.exists() {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
-        match value {
-            serde_json::Value::Object(map) => map,
-            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
-        }
-    } else {
-        serde_json::Map::new()
-    };
-
-    match region {
-        Some(r) => {
-            let frac = |v: f64| -> serde_json::Value {
-                serde_json::Number::from_f64(v)
-                    .map(serde_json::Value::Number)
-                    .unwrap_or(serde_json::Value::from(0.0))
-            };
-            let mut m = serde_json::Map::new();
-            m.insert(
-                "WindowTitle".to_string(),
-                serde_json::Value::String(r.window_title.clone()),
-            );
-            m.insert("RelX".to_string(), frac(r.rel_x));
-            m.insert("RelY".to_string(), frac(r.rel_y));
-            m.insert("RelW".to_string(), frac(r.rel_w));
-            m.insert("RelH".to_string(), frac(r.rel_h));
-            root.insert("scan_region".to_string(), serde_json::Value::Object(m));
-            // Миграция: новая область заменяет устаревший ключ.
-            root.remove("HpRegion");
-        }
-        None => {
-            root.remove("scan_region");
-            root.remove("HpRegion");
-        }
-    }
-
-    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
-    text.push('\n');
-    write_json_atomic(path, &text)?;
-    Ok(())
-}
-
-/// Записывает/убирает ключ `ChatRegion` в JSON-объект, сохраняя остальные
-/// ключи. Формат долей — тот же, что у `scan_region` (WindowTitle, RelX/Y/W/H).
-fn write_chat_region(path: &Path, region: Option<&ScanRegion>) -> Result<(), String> {
-    let mut root = if path.exists() {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
-        match value {
-            serde_json::Value::Object(map) => map,
-            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
-        }
-    } else {
-        serde_json::Map::new()
-    };
-
-    match region {
-        Some(r) => {
-            let frac = |v: f64| -> serde_json::Value {
-                serde_json::Number::from_f64(v)
-                    .map(serde_json::Value::Number)
-                    .unwrap_or(serde_json::Value::from(0.0))
-            };
-            let mut m = serde_json::Map::new();
-            m.insert(
-                "WindowTitle".to_string(),
-                serde_json::Value::String(r.window_title.clone()),
-            );
-            m.insert("RelX".to_string(), frac(r.rel_x));
-            m.insert("RelY".to_string(), frac(r.rel_y));
-            m.insert("RelW".to_string(), frac(r.rel_w));
-            m.insert("RelH".to_string(), frac(r.rel_h));
-            root.insert("ChatRegion".to_string(), serde_json::Value::Object(m));
-        }
-        None => {
-            root.remove("ChatRegion");
-        }
-    }
-
-    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
-    text.push('\n');
-    write_json_atomic(path, &text)?;
-    Ok(())
-}
-
-/// Записывает/обновляет ключ `OcrLanguage` в JSON-объект, сохраняя остальные
-/// ключи (запись атомарная, как и у прочих сохранений).
-fn write_ocr_language(path: &Path, lang: &str) -> Result<(), String> {
-    let mut root = if path.exists() {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
-        match value {
-            serde_json::Value::Object(map) => map,
-            _ => return Err("ожидался JSON-объект в корне файла".to_string()),
-        }
-    } else {
-        serde_json::Map::new()
-    };
-    root.insert(
-        "OcrLanguage".to_string(),
-        serde_json::Value::String(lang.to_string()),
-    );
-    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
-    text.push('\n');
-    write_json_atomic(path, &text)?;
-    Ok(())
 }
 
 /// Разбирает ключ `HpRegion` из JSON-значения config.json.
@@ -874,7 +764,7 @@ mod tests {
     fn creates_new_config_file() {
         let path = temp_config("create");
         assert!(!path.exists());
-        write_config(&path, "123456:TEST", "987654321").unwrap();
+        save_settings("123456:TEST", "987654321", Some(&path)).unwrap();
         assert!(path.exists());
         let cfg = read_config(&path).unwrap();
         assert_eq!(cfg.token, "123456:TEST");
@@ -918,7 +808,7 @@ mod tests {
             r#"{"Hud":{"HpLowPercent":15},"BotToken":"old","ChatId":"1","OcrLanguage":"ru","HpRegion":{"X":10,"Y":20,"W":200,"H":40}}"#,
         )
         .unwrap();
-        write_config(&path, "999:NEW", "-100777").unwrap();
+        save_settings("999:NEW", "-100777", Some(&path)).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -941,19 +831,19 @@ mod tests {
     fn writes_and_removes_hp_region() {
         let path = temp_config("region");
         // Без области: файла нет -> создаётся только с HpRegion, учётные данные не теряются.
-        write_hp_region(&path, Some(&HudRegion { x: 5, y: 7, w: 300, h: 50 })).unwrap();
+        save_hp_region(Some(&HudRegion { x: 5, y: 7, w: 300, h: 50 }), Some(&path)).unwrap();
         let cfg = read_config(&path).unwrap();
         assert!(cfg.token.is_empty() && cfg.chat_id.is_empty());
         assert_eq!(cfg.hp_region, Some(HudRegion { x: 5, y: 7, w: 300, h: 50 }));
 
         // Сохранение учётных данных не затирает область.
-        write_config(&path, "42:QQ", "777").unwrap();
+        save_settings("42:QQ", "777", Some(&path)).unwrap();
         let cfg = read_config(&path).unwrap();
         assert_eq!(cfg.token, "42:QQ");
         assert_eq!(cfg.hp_region, Some(HudRegion { x: 5, y: 7, w: 300, h: 50 }));
 
         // Сброс области (None) убирает ключ, но оставляет остальное.
-        write_hp_region(&path, None).unwrap();
+        save_hp_region(None, Some(&path)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(value.get("HpRegion").is_none());
@@ -979,7 +869,7 @@ mod tests {
             rel_w: 0.4,
             rel_h: 0.3,
         };
-        write_scan_region(&path, Some(&region)).unwrap();
+        save_scan_region(Some(&region), Some(&path)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         // Устаревший ключ удалён, учётные данные целы.
@@ -997,7 +887,7 @@ mod tests {
         assert_eq!((x, y, w, h), (96, 22, 768, 324));
 
         // Сброс убирает оба ключа, остальное оставляет.
-        write_scan_region(&path, None).unwrap();
+        save_scan_region(None, Some(&path)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(value.get("scan_region").is_none());
@@ -1037,7 +927,7 @@ mod tests {
         assert!(cfg.scan_region.is_none());
 
         // Обновление известных полей не должно удалять неизвестные/legacy-поля.
-        write_config(&path, "123:ABC", "456").unwrap();
+        save_settings("123:ABC", "456", Some(&path)).unwrap();
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["LegacySection"]["KeepThis"], true);
@@ -1131,7 +1021,7 @@ mod tests {
         assert!(cfg.chat_region.is_none());
 
         // Запись флага и области чата не трогает учётные данные.
-        write_enable_killer_ocr(&path, true).unwrap();
+        save_enable_killer_ocr(true, Some(&path)).unwrap();
         let region = ScanRegion {
             window_title: "Lineage II".into(),
             rel_x: 0.1,
@@ -1139,7 +1029,7 @@ mod tests {
             rel_w: 0.5,
             rel_h: 0.25,
         };
-        write_chat_region(&path, Some(&region)).unwrap();
+        save_chat_region(Some(&region), path.to_str()).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["EnableKillerOcr"], true);
@@ -1153,7 +1043,7 @@ mod tests {
         assert!((cr.rel_h - 0.25).abs() < 1e-9);
 
         // Сброс области (None) убирает ключ, остальное оставляет.
-        write_chat_region(&path, None).unwrap();
+        save_chat_region(None, path.to_str()).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(value.get("ChatRegion").is_none());
@@ -1173,7 +1063,7 @@ mod tests {
         assert_eq!(cfg.ocr_language, "Авто");
 
         // Запись языка не трогает остальные ключи.
-        write_ocr_language(&path, "Русский").unwrap();
+        save_ocr_language("Русский", Some(&path.to_string_lossy())).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["OcrLanguage"], "Русский");
@@ -1192,6 +1082,60 @@ mod tests {
         let cfg = read_config(&path).unwrap();
         assert_eq!(cfg.ocr_language, "Авто");
         cleanup(&path);
+    }
+
+    #[test]
+    fn disconnect_detection_setting_is_saved_and_loaded() {
+        let path = temp_config("disconnect-detection");
+        save_enable_disconnect_detection(false, Some(&path)).unwrap();
+
+        let cfg = read_config(&path).expect("disconnect setting should be readable");
+        assert!(!cfg.enable_disconnect_detection);
+
+        save_enable_disconnect_detection(true, Some(&path)).unwrap();
+        let cfg = read_config(&path).expect("updated disconnect setting should be readable");
+        assert!(cfg.enable_disconnect_detection);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn appdata_config_path_uses_dedicated_application_folder() {
+        let path = app_data_config_path_from(Some(std::ffi::OsString::from(
+            r"C:\Users\Tester\AppData\Roaming",
+        )))
+        .unwrap();
+        assert_eq!(
+            path,
+            PathBuf::from(r"C:\Users\Tester\AppData\Roaming")
+                .join("L2DeathNotifier")
+                .join("config.json")
+        );
+        assert!(app_data_config_path_from(None).is_err());
+    }
+
+    #[test]
+    fn config_update_falls_back_when_primary_directory_is_not_writable() {
+        let blocked_parent = temp_config("blocked-parent");
+        std::fs::write(&blocked_parent, "this is a file, not a directory").unwrap();
+        let primary = blocked_parent.join("config.json");
+        let fallback = temp_config("fallback-target");
+
+        let saved = update_config_with_fallback(&primary, Some(&fallback), |root| {
+            root.insert(
+                "BotToken".to_string(),
+                serde_json::Value::String("fallback-token".to_string()),
+            );
+            Ok(())
+        })
+        .expect("update should use the fallback path");
+
+        assert_eq!(saved, fallback);
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fallback).unwrap()).unwrap();
+        assert_eq!(value["BotToken"], "fallback-token");
+
+        cleanup(&fallback);
+        let _ = std::fs::remove_file(&blocked_parent);
     }
 
     #[test]
@@ -1222,7 +1166,7 @@ mod tests {
         let path = temp_config("broken");
         let original = "{ not valid json";
         std::fs::write(&path, original).unwrap();
-        let err = write_config(&path, "1:ABC", "2").unwrap_err();
+        let err = save_settings("1:ABC", "2", Some(&path)).unwrap_err();
         assert!(!err.contains("1:ABC"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         cleanup(&path);
