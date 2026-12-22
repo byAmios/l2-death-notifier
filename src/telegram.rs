@@ -99,6 +99,9 @@ pub struct TelegramResult {
     pub ok: bool,
     pub error: Option<String>,
     pub retry_after: Option<u64>,
+    /// False for permanent API rejections and expired requests; true only
+    /// when retrying can plausibly succeed without changing request data.
+    pub retryable: bool,
     pub notify_monitor: bool,
     pub client_key: Option<usize>,
 }
@@ -129,6 +132,7 @@ pub fn spawn_telegram_worker(
                             ok: false,
                             error: Some(format!("Не удалось инициализировать сеть: {e}")),
                             retry_after: None,
+                            retryable: false,
                             notify_monitor: req.notify_monitor,
                             client_key: req.client_key,
                         };
@@ -155,11 +159,12 @@ pub fn spawn_telegram_worker(
                 } else {
                     send_request(&client, &req)
                 };
-                let (ok, error, retry_after) = match outcome {
-                    Ok(()) => (true, None, None),
+                let (ok, error, retry_after, retryable) = match outcome {
+                    Ok(()) => (true, None, None, false),
                     Err(error) => {
                         let retry_after = error.retry_after();
-                        (false, Some(error.into_message()), retry_after)
+                        let retryable = error.is_retryable();
+                        (false, Some(error.into_message()), retry_after, retryable)
                     }
                 };
                 let result = TelegramResult {
@@ -168,6 +173,7 @@ pub fn spawn_telegram_worker(
                     ok,
                     error,
                     retry_after,
+                    retryable,
                     notify_monitor: req.notify_monitor,
                     client_key: req.client_key,
                 };
@@ -252,6 +258,10 @@ impl TgError {
             TgError::RateLimited(seconds) => Some(*seconds),
             TgError::Network(_) | TgError::Rejected(_) => None,
         }
+    }
+
+    fn is_retryable(&self) -> bool {
+        matches!(self, TgError::Network(_) | TgError::RateLimited(_))
     }
 }
 
@@ -612,6 +622,13 @@ mod tests {
             try_enqueue(&tx, test_request()),
             Err(TelegramQueueError::Disconnected)
         );
+    }
+
+    #[test]
+    fn telegram_errors_distinguish_permanent_rejections_from_transient_failures() {
+        assert!(TgError::Network("offline".into()).is_retryable());
+        assert!(TgError::RateLimited(30).is_retryable());
+        assert!(!TgError::Rejected("invalid chat id".into()).is_retryable());
     }
 
     #[test]
