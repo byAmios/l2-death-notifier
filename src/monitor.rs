@@ -1157,7 +1157,6 @@ fn fire_alert(
         client_key: Some(client_key),
         photo,
         expires_at,
-        expires_at: None,
     };
     let queue_error = telegram::try_enqueue(tg_tx, req).err();
     let sent = queue_error.is_none();
@@ -1849,7 +1848,6 @@ fn fire_disconnect(
         client_key: Some(client_key),
         photo,
         expires_at,
-        expires_at: None,
     };
     let queue_error = telegram::try_enqueue(tg_tx, req).err();
     let sent = queue_error.is_none();
@@ -2303,7 +2301,6 @@ impl MonitorEngine {
             notify_monitor: true,
             client_key: Some(hwnd),
             photo: None,
-            expires_at: None,
             expires_at: Some(pending.created + KILLER_FOLLOWUP_TTL),
         };
         let enqueue_result = telegram::try_enqueue(&self.tg_tx, request);
