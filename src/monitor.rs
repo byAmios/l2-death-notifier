@@ -1174,6 +1174,7 @@ impl ClientState {
 /// Боевой пайплайн «выстрела» — используется и реальной тревогой (scan_once),
 /// и тестовой «смертью» (run_test_death): ставит запрос в очередь Telegram,
 /// снимает взвод и ждёт ответа; при недоступности очереди — повтор с бэкоффом.
+#[allow(clippy::too_many_arguments)] // Явные аргументы отражают отдельные поля запроса и переходы состояния доставки.
 fn fire_alert(
     tg_tx: &mpsc::SyncSender<TelegramRequest>,
     st: &mut ClientState,
@@ -1256,6 +1257,7 @@ fn record_disconnect_while_resurrection_pending(st: &mut ClientState, disconnect
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Функция связывает независимые каналы, состояние клиента, OCR-настройки и событие смерти.
 fn fire_death_alert(
     tg_tx: &mpsc::SyncSender<TelegramRequest>,
     ocr_request_tx: &mpsc::SyncSender<OcrRequest>,
@@ -1899,6 +1901,7 @@ fn reject_test(ui_tx: &mpsc::Sender<UiEvent>, text: &str) {
 /// Боевой пайплайн «выстрела» дисконнекта — зеркало `fire_alert`, но пишет
 /// только disconnect-поля состояния (тревога смерти не затрагивается).
 /// `kind` — `Disconnect` (реальная тревога) или `TestDisconnect` (тест).
+#[allow(clippy::too_many_arguments)] // Явные аргументы соответствуют payload и отдельному состоянию тревоги дисконнекта.
 fn fire_disconnect(
     tg_tx: &mpsc::SyncSender<TelegramRequest>,
     st: &mut ClientState,
@@ -2103,6 +2106,8 @@ fn spawn_ocr_worker(
 }
 
 /// Запускает фоновый поток мониторинга. Поток живёт до установки `stop` в true.
+/// Каналы и сигналы имеют независимые жизненные циклы и передаются отдельно.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_monitor(
     shared: Arc<Mutex<MonitorConfig>>,
     tg_tx: mpsc::SyncSender<TelegramRequest>,
@@ -3498,10 +3503,12 @@ impl MonitorEngine {
                     if is_black_frame(i) {
                         if !self.black_frame_warned {
                             self.black_frame_warned = true;
-                            let mut status = MonitorStatus::default();
-                            status.severity = Severity::Warn;
-                            status.headline = "Чёрный кадр захвата".to_string();
-                            status.detail = "Захват окна L2 возвращает чёрный кадр. Переключите игру в оконный или безрамочный режим, иначе детектор дисконнекта/смерти не работает.".to_string();
+                            let status = MonitorStatus {
+                                severity: Severity::Warn,
+                                headline: "Чёрный кадр захвата".to_string(),
+                                detail: "Захват окна L2 возвращает чёрный кадр. Переключите игру в оконный или безрамочный режим, иначе детектор дисконнекта/смерти не работает.".to_string(),
+                                ..MonitorStatus::default()
+                            };
                             let _ = self.ui_tx.send(UiEvent::Monitor(status));
                         }
                     } else {
@@ -3830,7 +3837,7 @@ impl MonitorEngine {
             status.headline = "Окно Переподключение обнаружено, подтверждение…".into();
         }
         if let Some(note) = &self.alert_suppressed_note {
-            status.detail.push_str("\n");
+            status.detail.push('\n');
             status.detail.push_str(note);
         }
         let _ = self.ui_tx.send(UiEvent::Monitor(status));
@@ -4298,8 +4305,8 @@ mod tests {
         let fallback = (
             0,
             0,
-            (640 * CAPTURE_W_PERCENT / 100).max(120).min(640),
-            (480 * CAPTURE_H_PERCENT / 100).max(60).min(480),
+            (640 * CAPTURE_W_PERCENT / 100).clamp(120, 640),
+            (480 * CAPTURE_H_PERCENT / 100).clamp(60, 480),
         );
         assert_eq!(resolve_scan_rect(&w, None, Some(legacy)), fallback);
     }
@@ -5396,7 +5403,7 @@ mod tests {
 
     #[test]
     fn ocr_request_priority_orders_resurrection_before_background_work() {
-        let mut requests = vec![
+        let mut requests = [
             OcrRequest::Test {
                 bgra: vec![], w: 0, h: 0, lang: "auto".into(),
             },
