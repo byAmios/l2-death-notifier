@@ -71,6 +71,10 @@ const PRUNE_SCANS: u32 = 12;
 /// ограничен 35-секундным HTTP timeout. 360 сканов по 500 мс дают 180 с
 /// запаса, чтобы не удалить HWND-state до получения позднего ACK.
 const ACK_RETAIN_SCANS: u32 = 360;
+/// Сохраняем назначенные повторы после временного исчезновения окна до часа:
+/// это покрывает длительный Telegram Retry-After, но не оставляет закрытые
+/// клиенты в HashMap навсегда.
+const RETRY_RETAIN_SCANS: u32 = 7_200;
 
 /// Сентинельный «HWND» тестовой смерти: настоящий handle окна никогда не равен 0.
 const TEST_SENTINEL: usize = 0;
@@ -141,7 +145,9 @@ fn state_should_retain(
     window_present: bool,
     missing_streak: u32,
     awaiting_ack: bool,
+    retry_pending: bool,
     disconnect_awaiting: bool,
+    disconnect_retry_pending: bool,
     killer_followup_pending: bool,
 ) -> bool {
     window_present
@@ -149,6 +155,7 @@ fn state_should_retain(
         || disconnect_awaiting
         || killer_followup_pending
         || (awaiting_ack && missing_streak < ACK_RETAIN_SCANS)
+        || ((retry_pending || disconnect_retry_pending) && missing_streak < RETRY_RETAIN_SCANS)
 }
 
 fn region_title_matches(region_title: &str, window_title: &str) -> bool {
@@ -3724,7 +3731,9 @@ impl MonitorEngine {
                 all_hwnds.contains(hwnd),
                 st.missing_streak,
                 st.awaiting_ack,
+                st.retry_pending,
                 st.disconnect_awaiting,
+                st.disconnect_retry_pending,
                 st.killer_followup_pending.is_some(),
             )
         });
@@ -4044,13 +4053,15 @@ mod tests {
     }
 
     #[test]
-    fn state_should_retain_obeys_window_and_ack_limits() {
-        assert!(state_should_retain(true, PRUNE_SCANS * 20, false, false, false));
-        assert!(state_should_retain(false, PRUNE_SCANS - 1, false, false, false));
-        assert!(state_should_retain(false, PRUNE_SCANS * 20, false, true, false));
+    fn state_should_retain_obeys_window_ack_and_retry_limits() {
+        assert!(state_should_retain(true, PRUNE_SCANS * 20, false, false, false, false, false));
+        assert!(state_should_retain(false, PRUNE_SCANS - 1, false, false, false, false, false));
+        assert!(state_should_retain(false, PRUNE_SCANS * 20, false, false, true, false, false));
         assert!(state_should_retain(
             false,
             PRUNE_SCANS * 20,
+            false,
+            false,
             false,
             false,
             true
@@ -4060,6 +4071,8 @@ mod tests {
             ACK_RETAIN_SCANS - 1,
             true,
             false,
+            false,
+            false,
             false
         ));
         assert!(!state_should_retain(
@@ -4067,6 +4080,44 @@ mod tests {
             ACK_RETAIN_SCANS,
             true,
             false,
+            false,
+            false,
+            false
+        ));
+        assert!(state_should_retain(
+            false,
+            RETRY_RETAIN_SCANS - 1,
+            false,
+            true,
+            false,
+            false,
+            false
+        ), "pending LiveAlert retry must survive a temporary window loss");
+        assert!(state_should_retain(
+            false,
+            RETRY_RETAIN_SCANS - 1,
+            false,
+            false,
+            false,
+            true,
+            false
+        ), "pending Disconnect retry must survive a temporary window loss");
+        assert!(!state_should_retain(
+            false,
+            RETRY_RETAIN_SCANS,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!state_should_retain(
+            false,
+            RETRY_RETAIN_SCANS,
+            false,
+            false,
+            false,
+            true,
             false
         ));
     }
