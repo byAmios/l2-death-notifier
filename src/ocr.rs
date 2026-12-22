@@ -849,7 +849,10 @@ fn windows_system_directory() -> Result<std::path::PathBuf, String> {
     let mut buffer = vec![0u16; 260];
     loop {
         let written = unsafe {
-            GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len().min(u32::MAX as usize) as u32)
+            GetSystemDirectoryW(
+                buffer.as_mut_ptr(),
+                buffer.len().min(u32::MAX as usize) as u32,
+            )
         } as usize;
         if written == 0 {
             return Err("GetSystemDirectoryW не смог определить системный каталог Windows".into());
@@ -924,13 +927,9 @@ fn run_ocr_script(
     let Some(process_deadline) = ocr_process_deadline(now, deadline) else {
         return Err("OCR: недостаточно времени до общего дедлайна для запуска прохода".into());
     };
-    let (out, _pid) = run_process_with_stdin_until(
-        cmd,
-        payload,
-        process_deadline,
-        cleanup_deadline,
-    )
-    .map_err(|(err, _)| err)?;
+    let (out, _pid) =
+        run_process_with_stdin_until(cmd, payload, process_deadline, cleanup_deadline)
+            .map_err(|(err, _)| err)?;
     if out.status.success() {
         // Пустой текст — НЕ ошибка движка, а просто пустой результат OCR.
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -1103,9 +1102,8 @@ pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<Ocr
                         // Альтернативный проход использует остаток того же
                         // дедлайна, а не получает новые шесть секунд.
                         if std::time::Instant::now() < deadline {
-                            let pass2 = run_ocr_pass(
-                                &prep2, w, h, pw2, ph2, f2, lang, &bmp2, deadline,
-                            );
+                            let pass2 =
+                                run_ocr_pass(&prep2, w, h, pw2, ph2, f2, lang, &bmp2, deadline);
                             if let Ok(p2) = pass2 {
                                 let s1 = result_score(&best.engines);
                                 let s2 = result_score(&p2.engines);
@@ -1134,10 +1132,7 @@ pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<Ocr
                 .collect::<Vec<_>>()
                 .join("\n");
             let millis = started.elapsed().as_millis();
-            eprintln!(
-                "[OCR] Готово: бэкенд={}, время={} мс",
-                best.backend, millis
-            );
+            eprintln!("[OCR] Готово: бэкенд={}, время={} мс", best.backend, millis);
             Ok(OcrOutcome {
                 text,
                 engines: best.engines,
@@ -1440,10 +1435,7 @@ fn collect_process_output(
     Ok((stdout, stderr))
 }
 
-fn terminate_child_tree(
-    child: &mut std::process::Child,
-    job: &mut Option<job_object::JobGuard>,
-) {
+fn terminate_child_tree(child: &mut std::process::Child, job: &mut Option<job_object::JobGuard>) {
     let _ = child.kill();
     let _ = child.wait();
     // KILL_ON_JOB_CLOSE завершает потомков, которые могли наследовать pipe handles.
@@ -1509,46 +1501,53 @@ fn run_process_with_stdin_until(
         };
 
     let (stdout_tx, stdout_rx) = mpsc::channel();
-    let stdout_reader = match std::thread::Builder::new()
-        .name("ocr-stdout".into())
-        .spawn(move || {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            let result = child_stdout
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-                .map_err(|error| format!("чтение stdout процесса OCR: {error}"));
-            let _ = stdout_tx.send(result);
-        }) {
-        Ok(handle) => handle,
-        Err(error) => {
-            let result = abort_child(child, pid, &format!("не удалось запустить reader stdout: {error}"));
-            drop(job.take());
-            return Err(result);
-        }
-    };
+    let stdout_reader =
+        match std::thread::Builder::new()
+            .name("ocr-stdout".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                let result = child_stdout
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes)
+                    .map_err(|error| format!("чтение stdout процесса OCR: {error}"));
+                let _ = stdout_tx.send(result);
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let result = abort_child(
+                    child,
+                    pid,
+                    &format!("не удалось запустить reader stdout: {error}"),
+                );
+                drop(job.take());
+                return Err(result);
+            }
+        };
 
     let (stderr_tx, stderr_rx) = mpsc::channel();
-    let stderr_reader = match std::thread::Builder::new()
-        .name("ocr-stderr".into())
-        .spawn(move || {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            let result = child_stderr
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-                .map_err(|error| format!("чтение stderr процесса OCR: {error}"));
-            let _ = stderr_tx.send(result);
-        }) {
-        Ok(handle) => handle,
-        Err(error) => {
-            terminate_child_tree(&mut child, &mut job);
-            let drain = std::time::Instant::now() + PROCESS_OUTPUT_DRAIN_TIMEOUT;
-            let _ = stdout_rx.recv_timeout(drain.saturating_duration_since(std::time::Instant::now()));
-            let _ = stdout_reader.join();
-            return Err((format!("не удалось запустить reader stderr: {error}"), pid));
-        }
-    };
+    let stderr_reader =
+        match std::thread::Builder::new()
+            .name("ocr-stderr".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                let result = child_stderr
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes)
+                    .map_err(|error| format!("чтение stderr процесса OCR: {error}"));
+                let _ = stderr_tx.send(result);
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                terminate_child_tree(&mut child, &mut job);
+                let drain = std::time::Instant::now() + PROCESS_OUTPUT_DRAIN_TIMEOUT;
+                let _ = stdout_rx
+                    .recv_timeout(drain.saturating_duration_since(std::time::Instant::now()));
+                let _ = stdout_reader.join();
+                return Err((format!("не удалось запустить reader stderr: {error}"), pid));
+            }
+        };
 
     let (stdin_done_tx, stdin_done_rx) = mpsc::channel();
     let stdin_writer = match std::thread::Builder::new()
@@ -1565,8 +1564,10 @@ fn run_process_with_stdin_until(
         Err(error) => {
             terminate_child_tree(&mut child, &mut job);
             let drain = std::time::Instant::now() + PROCESS_OUTPUT_DRAIN_TIMEOUT;
-            let _ = stdout_rx.recv_timeout(drain.saturating_duration_since(std::time::Instant::now()));
-            let _ = stderr_rx.recv_timeout(drain.saturating_duration_since(std::time::Instant::now()));
+            let _ =
+                stdout_rx.recv_timeout(drain.saturating_duration_since(std::time::Instant::now()));
+            let _ =
+                stderr_rx.recv_timeout(drain.saturating_duration_since(std::time::Instant::now()));
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
             return Err((format!("не удалось запустить writer stdin: {error}"), pid));
@@ -1591,7 +1592,8 @@ fn run_process_with_stdin_until(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                let remaining = process_deadline.saturating_duration_since(std::time::Instant::now());
+                let remaining =
+                    process_deadline.saturating_duration_since(std::time::Instant::now());
                 std::thread::sleep(remaining.min(Duration::from_millis(25)));
             }
             Err(error) => {
@@ -2513,8 +2515,7 @@ mod tests {
     #[test]
     fn killer_banner_offsets_survive_unicode_case_expansion() {
         assert_eq!(
-            super::parse_kill_patterns("İ старое сообщение\nВы погибли от НовыйУбийца")
-                .as_deref(),
+            super::parse_kill_patterns("İ старое сообщение\nВы погибли от НовыйУбийца").as_deref(),
             Some("НовыйУбийца")
         );
     }
@@ -2882,7 +2883,10 @@ mod tests {
         let mk = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
         // auto: ru* → be* → uk* → en* → любой; пустые/пробельные и дубликаты отбрасываются.
         assert_eq!(
-            lang_candidates(&mk(&["de-DE", "en-US", "ru-RU", "ru-BY", "uk-UA", " "]), "auto"),
+            lang_candidates(
+                &mk(&["de-DE", "en-US", "ru-RU", "ru-BY", "uk-UA", " "]),
+                "auto"
+            ),
             vec!["ru-RU", "ru-BY", "uk-UA", "en-US", "de-DE"]
         );
         // Принудительный «ru»: сначала ru*, затем остальные (движок ищется по порядку).
@@ -2994,13 +2998,16 @@ mod tests {
         let path = powershell_executable().expect("system Windows PowerShell 5.1 must exist on CI");
         assert!(path.is_absolute(), "PowerShell path must be absolute");
         assert!(
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("powershell.exe")),
+            path.file_name().is_some_and(|name| name
+                .to_string_lossy()
+                .eq_ignore_ascii_case("powershell.exe")),
             "expected powershell.exe, got {}",
             path.display()
         );
         assert_eq!(
-            path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()),
+            path.parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent()),
             Some(system_dir.as_path()),
             "PowerShell must resolve below the actual Windows system directory"
         );
@@ -3135,8 +3142,8 @@ mod tests {
         // После первого прохода осталось меньше шести секунд: второй проход
         // обязан получить только остаток до общего дедлайна минус cleanup.
         let second_started = start + Duration::from_secs(7);
-        let second = ocr_process_deadline(second_started, total_deadline)
-            .expect("second pass deadline");
+        let second =
+            ocr_process_deadline(second_started, total_deadline).expect("second pass deadline");
         assert_eq!(second, start + Duration::from_secs(11));
 
         assert!(
@@ -3160,8 +3167,9 @@ mod tests {
             "-Command",
             "$s = [Console]::In.ReadToEnd(); [Console]::Out.Write('out:' + $s); [Console]::Error.Write('err-line')",
         ]);
-        let (out, pid) = run_process_with_stdin(cmd, b"in-payload".to_vec(), Duration::from_secs(10))
-            .expect("run_process_with_stdin");
+        let (out, pid) =
+            run_process_with_stdin(cmd, b"in-payload".to_vec(), Duration::from_secs(10))
+                .expect("run_process_with_stdin");
         assert!(pid > 0, "дочерний процесс должен иметь pid");
         assert!(out.status.success(), "status {:?}", out.status);
         assert!(
@@ -3245,11 +3253,8 @@ mod tests {
             .expect("запустить тестовый процесс");
         let pid = child.id();
 
-        let error = match require_job_object(
-            child,
-            pid,
-            Err("simulated assignment failure".into()),
-        ) {
+        let error = match require_job_object(child, pid, Err("simulated assignment failure".into()))
+        {
             Err(error) => error,
             Ok((_child, _job)) => panic!("без Job Object OCR запуск должен отменяться"),
         };
@@ -3282,12 +3287,17 @@ mod tests {
         let job = job_object::create_and_assign(parent_pid)
             .expect("Job Object должен создаться и назначить parent");
         assert!(
-            job.kill_on_close_enabled().expect("QueryInformationJobObject"),
+            job.kill_on_close_enabled()
+                .expect("QueryInformationJobObject"),
             "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE должен быть установлен"
         );
         use std::io::Write;
-        parent.stdin.take().expect("stdin parent")
-            .write_all(b"start\n").expect("дать команду запустить потомка");
+        parent
+            .stdin
+            .take()
+            .expect("stdin parent")
+            .write_all(b"start\n")
+            .expect("дать команду запустить потомка");
 
         let stdout = parent.stdout.take().expect("stdout parent");
         let mut reader = std::io::BufReader::new(stdout);
@@ -3351,7 +3361,11 @@ mod tests {
         }
         // После повторных таймаутов рабочий запрос по-прежнему выполняется.
         let mut ok = std::process::Command::new("powershell");
-        ok.args(["-NoProfile", "-Command", "[Console]::Out.Write('still-works')"]);
+        ok.args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::Out.Write('still-works')",
+        ]);
         let (out, _) = run_process_with_stdin(ok, vec![], Duration::from_secs(15))
             .expect("после повторных таймаутов рабочий запрос должен выполниться");
         assert!(out.status.success());
