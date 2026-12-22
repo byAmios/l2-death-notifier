@@ -1254,6 +1254,19 @@ fn disconnect_unreported(st: &ClientState) -> bool {
     !st.disconnect_awaiting && (st.disconnect_armed || st.disconnect_retry_pending)
 }
 
+/// Не переносит старую отметку дисконнекта через обычный HP-тик, если окно
+/// исчезло или собственное уведомление о дисконнекте уже ожидает ACK.
+fn retain_unreported_disconnects(
+    seen: &mut HashSet<usize>,
+    current_hwnds: &HashSet<usize>,
+    states: &HashMap<usize, ClientState>,
+) {
+    seen.retain(|hwnd| {
+        current_hwnds.contains(hwnd)
+            && states.get(hwnd).is_some_and(disconnect_unreported)
+    });
+}
+
 /// OCR снимок смерти может быть поставлен в очередь до того, как детектор
 /// подтвердит появившийся позже диалог переподключения. Накапливаем событие
 /// до ответа OCR, чтобы подтверждённая смерть получила правильную объединённую
@@ -3666,10 +3679,7 @@ impl MonitorEngine {
             // дисконнект и окна, существующие в текущем перечислении HWND.
             let current_hwnds: HashSet<usize> =
                 windows.iter().map(|window| window.hwnd).collect();
-            disc_seen.retain(|hwnd| {
-                current_hwnds.contains(hwnd)
-                    && self.states.get(hwnd).is_some_and(disconnect_unreported)
-            });
+            retain_unreported_disconnects(&mut disc_seen, &current_hwnds, &self.states);
         }
 
         let detected_hwnds: HashSet<usize> = detected.iter().map(|(w, _)| w.hwnd).collect();
@@ -4964,6 +4974,22 @@ mod tests {
             Some(start),
             start + Duration::from_millis(1500)
         ));
+    }
+
+    #[test]
+    fn cached_disconnect_is_kept_only_while_window_and_alert_are_pending() {
+        let mut state = ClientState::new();
+        state.disconnect_armed = true;
+        let mut states = HashMap::from([(7, state)]);
+        let current_hwnds = HashSet::from([7]);
+        let mut seen = HashSet::from([7, 8]);
+
+        retain_unreported_disconnects(&mut seen, &current_hwnds, &states);
+        assert_eq!(seen, HashSet::from([7]));
+
+        states.get_mut(&7).unwrap().disconnect_awaiting = true;
+        retain_unreported_disconnects(&mut seen, &current_hwnds, &states);
+        assert!(seen.is_empty());
     }
 
     #[test]
