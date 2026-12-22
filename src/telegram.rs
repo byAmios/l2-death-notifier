@@ -555,10 +555,9 @@ pub fn msg_test_disconnect_caption(info: &TestDisconnectInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_response_failure, parse_retry_after, request_is_expired, try_enqueue, RawFrame,
-        TgError, TelegramQueueError, TelegramRequest, TgKind, DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC,
-        encode_frame_jpeg, parse_retry_after, request_is_expired, try_enqueue, RawFrame,
-        TelegramQueueError, TelegramRequest, TgKind,
+        classify_response_failure, encode_frame_jpeg, parse_retry_after, request_is_expired,
+        try_enqueue, RawFrame, TgError, TelegramQueueError, TelegramRequest, TgKind,
+        DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC,
     };
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -661,6 +660,9 @@ mod tests {
             ),
             TgError::Network(_)
         ));
+    }
+
+    #[test]
     fn jpeg_encoder_rejects_malformed_and_oversized_frames() {
         let short = RawFrame {
             width: 2,
