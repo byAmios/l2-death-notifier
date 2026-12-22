@@ -223,7 +223,12 @@ fn row_counters(data: &[u8], width: usize, height: usize) -> RowCounters {
 /// Из всех подходящих кандидатов выбирается HUD, прижатый к левому верхнему
 /// углу экрана: это свой HUD игрока. Полоски панели группы и рамки цели лежат
 /// дальше от угла, поэтому не могут подменить свой HUD, когда игрок в группе.
-pub fn detect_hud(data: &[u8], width: usize, height: usize, client_w: usize) -> Option<HudDetection> {
+pub fn detect_hud(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    client_w: usize,
+) -> Option<HudDetection> {
     if width < 120 || height < 60 || client_w < 320 || !has_valid_bgra_len(data, width, height) {
         return None;
     }
@@ -242,7 +247,12 @@ pub fn detect_hud(data: &[u8], width: usize, height: usize, client_w: usize) -> 
 
 /// Все подходящие кандидаты HUD, отсортированные по близости к левому
 /// верхнему углу (ближайшие первыми). Для диагностики и тестов на скриншотах.
-pub fn detect_hud_all(data: &[u8], width: usize, height: usize, client_w: usize) -> Vec<HudDetection> {
+pub fn detect_hud_all(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    client_w: usize,
+) -> Vec<HudDetection> {
     if width < 120 || height < 60 || client_w < 320 || !has_valid_bgra_len(data, width, height) {
         return Vec::new();
     }
@@ -434,9 +444,8 @@ fn detect_candidates(
                     }
 
                     // 4. Вычисляем заполнение HP по правой границе красной заливки.
-                    let (hp_percent, strong_fill_px, any_fill_px) = hp_fill_percent(
-                        data, width, hp.start, hp.end, mp_x0, mp_x1,
-                    );
+                    let (hp_percent, strong_fill_px, any_fill_px) =
+                        hp_fill_percent(data, width, hp.start, hp.end, mp_x0, mp_x1);
                     let _ = strong_fill_px;
                     let _ = any_fill_px;
 
@@ -768,117 +777,135 @@ fn detect_candidates_custom(
                 continue;
             }
 
-        // 3. Полная ширина канала. Если HP не полон, тёмный track справа от
-        //    заливки даёт правый край. Если HP полон (100%), track отсутствует и
-        //    скан убегает в мир за краем панели — ширину тогда берут соседние
-        //    полоски: CP/MP/VP делят тот же канал, что и HP.
-        let gap_limit = (band_h / 2).max(4).max(client_w / 150);
-        let x_cap = (fill_x0 + max_bar_w).min(width - 1);
-        let win_x0 = fill_x0.saturating_sub(8);
-        let cp_win = nearest_band(
-            data, width,
-            band.start.saturating_sub(band_h * 3),
-            band.start.saturating_sub(1),
-            win_x0, x_cap, band.start, 4.0, is_orange,
-        );
-        let mp_win = nearest_band(
-            data, width,
-            band.end + 1,
-            (band.end + 1 + band_h * 3).min(height - 1),
-            win_x0, x_cap, band.end, 4.0, is_bar_blue,
-        );
-        let vp_near = mp_win.map_or(band.end + band_h, |g| g.end);
-        let vp_win = nearest_band(
-            data, width,
-            (vp_near + 1).min(height - 1),
-            (vp_near + 1 + band_h * 3).min(height - 1),
-            win_x0, x_cap, vp_near, 4.0, is_green,
-        );
-        let mut comp_rights: Vec<usize> = Vec::new();
-        for (win, pred) in [
-            (cp_win, is_orange as fn(i32, i32, i32) -> bool),
-            (mp_win, is_bar_blue as fn(i32, i32, i32) -> bool),
-            (vp_win, is_green as fn(i32, i32, i32) -> bool),
-        ] {
-            if let Some(g) = win {
-                // Правый край заливки соседней полоски (зазоры текста и швов
-                // мостятся), затем track справа от него — правый край канала.
-                let cr =
-                    scan_color_right(data, width, g.start, g.end, fill_x0, 12, x_cap, pred)
-                        .unwrap_or(fill_x0);
-                let right =
-                    scan_channel_right(data, width, g.start, g.end, cr, 6, x_cap).unwrap_or(cr);
-                if right > fill_x1 {
-                    comp_rights.push(right);
+            // 3. Полная ширина канала. Если HP не полон, тёмный track справа от
+            //    заливки даёт правый край. Если HP полон (100%), track отсутствует и
+            //    скан убегает в мир за краем панели — ширину тогда берут соседние
+            //    полоски: CP/MP/VP делят тот же канал, что и HP.
+            let gap_limit = (band_h / 2).max(4).max(client_w / 150);
+            let x_cap = (fill_x0 + max_bar_w).min(width - 1);
+            let win_x0 = fill_x0.saturating_sub(8);
+            let cp_win = nearest_band(
+                data,
+                width,
+                band.start.saturating_sub(band_h * 3),
+                band.start.saturating_sub(1),
+                win_x0,
+                x_cap,
+                band.start,
+                4.0,
+                is_orange,
+            );
+            let mp_win = nearest_band(
+                data,
+                width,
+                band.end + 1,
+                (band.end + 1 + band_h * 3).min(height - 1),
+                win_x0,
+                x_cap,
+                band.end,
+                4.0,
+                is_bar_blue,
+            );
+            let vp_near = mp_win.map_or(band.end + band_h, |g| g.end);
+            let vp_win = nearest_band(
+                data,
+                width,
+                (vp_near + 1).min(height - 1),
+                (vp_near + 1 + band_h * 3).min(height - 1),
+                win_x0,
+                x_cap,
+                vp_near,
+                4.0,
+                is_green,
+            );
+            let mut comp_rights: Vec<usize> = Vec::new();
+            for (win, pred) in [
+                (cp_win, is_orange as fn(i32, i32, i32) -> bool),
+                (mp_win, is_bar_blue as fn(i32, i32, i32) -> bool),
+                (vp_win, is_green as fn(i32, i32, i32) -> bool),
+            ] {
+                if let Some(g) = win {
+                    // Правый край заливки соседней полоски (зазоры текста и швов
+                    // мостятся), затем track справа от него — правый край канала.
+                    let cr =
+                        scan_color_right(data, width, g.start, g.end, fill_x0, 12, x_cap, pred)
+                            .unwrap_or(fill_x0);
+                    let right =
+                        scan_channel_right(data, width, g.start, g.end, cr, 6, x_cap).unwrap_or(cr);
+                    if right > fill_x1 {
+                        comp_rights.push(right);
+                    }
                 }
             }
-        }
-        let own =
-            scan_channel_right(data, width, band.start, band.end, fill_x1, gap_limit, x_cap);
-        let mut channel_right = fill_x1;
-        for c in comp_rights {
-            channel_right = channel_right.max(c);
-        }
-        if channel_right == fill_x1 {
-            // Соседних расширений канала нет — верим собственному скану track;
-            // если и его нет, ширина канала неизвестна и кандидат отклоняется.
-            match own {
-                Some(o) => channel_right = o,
-                None => continue,
+            let own =
+                scan_channel_right(data, width, band.start, band.end, fill_x1, gap_limit, x_cap);
+            let mut channel_right = fill_x1;
+            for c in comp_rights {
+                channel_right = channel_right.max(c);
             }
-        }
-        let channel_w = channel_right - fill_x0 + 1;
-        if channel_w < min_bar_w || channel_w > max_bar_w {
-            continue;
-        }
-        let aspect = channel_w as f32 / band_h as f32;
-        if !(4.0..=40.0).contains(&aspect) {
-            continue;
-        }
+            if channel_right == fill_x1 {
+                // Соседних расширений канала нет — верим собственному скану track;
+                // если и его нет, ширина канала неизвестна и кандидат отклоняется.
+                match own {
+                    Some(o) => channel_right = o,
+                    None => continue,
+                }
+            }
+            let channel_w = channel_right - fill_x0 + 1;
+            if channel_w < min_bar_w || channel_w > max_bar_w {
+                continue;
+            }
+            let aspect = channel_w as f32 / band_h as f32;
+            if !(4.0..=40.0).contains(&aspect) {
+                continue;
+            }
 
-        let hp_percent = (fill_w as f32 / channel_w as f32 * 100.0).clamp(0.0, 100.0);
+            let hp_percent = (fill_w as f32 / channel_w as f32 * 100.0).clamp(0.0, 100.0);
 
-        // 4. MP снизу и CP сверху в пределах канала — для mp_rect/cp_rect и
-        //    проверки структуры. Внутри x-диапазона канала синего фона панели нет.
-        let x0 = fill_x0;
-        let x1 = channel_right;
-        let (mp_y0, mp_y1r) = match mp_win {
-            Some(g) => (g.start, g.end),
-            None => (
-                (band.end + 1).min(height - 1),
-                (band.end + 1 + band_h).min(height - 1),
-            ),
-        };
-        let (cp_y0r, cp_y1r) = match cp_win {
-            Some(g) => (g.start, g.end),
-            None => (band.start.saturating_sub(band_h), band.start.saturating_sub(1)),
-        };
+            // 4. MP снизу и CP сверху в пределах канала — для mp_rect/cp_rect и
+            //    проверки структуры. Внутри x-диапазона канала синего фона панели нет.
+            let x0 = fill_x0;
+            let x1 = channel_right;
+            let (mp_y0, mp_y1r) = match mp_win {
+                Some(g) => (g.start, g.end),
+                None => (
+                    (band.end + 1).min(height - 1),
+                    (band.end + 1 + band_h).min(height - 1),
+                ),
+            };
+            let (cp_y0r, cp_y1r) = match cp_win {
+                Some(g) => (g.start, g.end),
+                None => (
+                    band.start.saturating_sub(band_h),
+                    band.start.saturating_sub(1),
+                ),
+            };
 
-        let score = 1.0 + aspect.clamp(0.0, 20.0) / 20.0;
-        candidates.push(HudDetection {
-            hp_percent,
-            bar_width: channel_w as i32,
-            bar_height: band_h as i32,
-            hp_rect: BarRect {
-                x0: fill_x0 as i32,
-                y0: band.start as i32,
-                x1: channel_right as i32,
-                y1: band.end as i32,
-            },
-            cp_rect: BarRect {
-                x0: x0 as i32,
-                y0: cp_y0r as i32,
-                x1: x1 as i32,
-                y1: cp_y1r as i32,
-            },
-            mp_rect: BarRect {
-                x0: x0 as i32,
-                y0: mp_y0 as i32,
-                x1: x1 as i32,
-                y1: mp_y1r as i32,
-            },
-            score,
-        });
+            let score = 1.0 + aspect.clamp(0.0, 20.0) / 20.0;
+            candidates.push(HudDetection {
+                hp_percent,
+                bar_width: channel_w as i32,
+                bar_height: band_h as i32,
+                hp_rect: BarRect {
+                    x0: fill_x0 as i32,
+                    y0: band.start as i32,
+                    x1: channel_right as i32,
+                    y1: band.end as i32,
+                },
+                cp_rect: BarRect {
+                    x0: x0 as i32,
+                    y0: cp_y0r as i32,
+                    x1: x1 as i32,
+                    y1: cp_y1r as i32,
+                },
+                mp_rect: BarRect {
+                    x0: x0 as i32,
+                    y0: mp_y0 as i32,
+                    x1: x1 as i32,
+                    y1: mp_y1r as i32,
+                },
+                score,
+            });
         }
     }
     // Якорь HP=0 запускается всегда: при смерти красной заливки нет, и ложные
@@ -1050,7 +1077,15 @@ fn detect_zero_hp(
         // HP, и CP часто полон). Ищем полоску, ближайшую к каналу, а не к верху
         // кадра — иначе оранжевый текст имени/уровня подменит настоящую CP.
         let (cp_y0, cp_y1) = match nearest_band(
-            data, width, 0, tb.start, 0, width - 1, tb.start, 4.0, is_orange,
+            data,
+            width,
+            0,
+            tb.start,
+            0,
+            width - 1,
+            tb.start,
+            4.0,
+            is_orange,
         ) {
             Some(cp) => (cp.start, cp.end),
             None => (tb.start.saturating_sub(tb_h), tb.start.saturating_sub(1)),
@@ -1615,8 +1650,8 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
                             button_text_share(data, width, gx0, gx1, y0, y1),
                             button_text_share(data, width, rx0, rx1, y0, y1),
                         ));
-                        rep.text_ok = rep.text_share.unwrap().0 >= 0.02
-                            && rep.text_share.unwrap().1 >= 0.02;
+                        rep.text_ok =
+                            rep.text_share.unwrap().0 >= 0.02 && rep.text_share.unwrap().1 >= 0.02;
                     }
                 }
                 if rw < gates.min_btn_w || rw > gates.max_btn_w || (rw as f32 / band_h as f32) < 2.0
@@ -1705,7 +1740,15 @@ pub fn simulate_disconnect_dialog(
     for bx in [dx + margin, dx + margin + btn_w + gap] {
         let ty = by + btn_h / 2 - 3;
         fill(bx + (btn_w - text_w) / 2, ty, text_w, 2, 210, 210, 210);
-        fill(bx + (btn_w - text_w) / 2, (ty + 5).min(by + btn_h - 1), text_w, 2, 210, 210, 210);
+        fill(
+            bx + (btn_w - text_w) / 2,
+            (ty + 5).min(by + btn_h - 1),
+            text_w,
+            2,
+            210,
+            210,
+            210,
+        );
     }
     // Строка текста диалога над кнопками (редкая, чтобы фон сверху оставался тёмным).
     let line_w = (dw * 2 / 3).max(40);
@@ -1793,7 +1836,11 @@ mod tests {
                 put_px(data, rw, rh, x0 + col, y_cp + row, 135, 82, 1);
                 // HP — красная заливка слева, тёмно-бордовый фон справа.
                 let filled = (fill.clamp(0.0, 1.0) * bar_w as f32).round() as usize;
-                let hp = if col < filled { (118, 22, 13) } else { (43, 24, 21) };
+                let hp = if col < filled {
+                    (118, 22, 13)
+                } else {
+                    (43, 24, 21)
+                };
                 put_px(data, rw, rh, x0 + col, y_cp + step + row, hp.0, hp.1, hp.2);
                 // MP — синяя.
                 put_px(data, rw, rh, x0 + col, y_cp + 2 * step + row, 4, 50, 132);
@@ -1891,8 +1938,8 @@ mod tests {
             (y_hp, &[0.08, 0.17, 0.32, 0.44, 0.58, 0.74, 0.88][..]),
             (y_mp, &[0.08, 0.18, 0.31, 0.47, 0.60, 0.76, 0.90][..]),
         ] {
-                for &f in fracs {
-                    let sx = x0 + (f * bar_w as f32) as usize;
+            for &f in fracs {
+                let sx = x0 + (f * bar_w as f32) as usize;
                 for row in (bar_h / 5)..(bar_h - bar_h / 5).max(bar_h / 5 + 1) {
                     for k in 0..stripe_w {
                         put(&mut data, sx + k, bar_y + row, 150, 150, 150);
@@ -1905,7 +1952,12 @@ mod tests {
 
     #[test]
     fn finds_hud_at_many_resolutions_and_fills() {
-        for &(cw, ch) in &[(1280usize, 720usize), (1920, 1080), (2560, 1440), (3840, 2160)] {
+        for &(cw, ch) in &[
+            (1280usize, 720usize),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ] {
             for &fill in &[0.0f32, 0.05, 0.10, 0.14, 0.16, 0.5, 1.0] {
                 for &(hx, hy) in &[(8usize, 8usize), (24, 16), (60, 30)] {
                     let (data, rw, rh) = synthetic_hud(cw, ch, hx, hy, fill);
@@ -2118,7 +2170,7 @@ mod tests {
         let mut data = dark_background(w, h);
         fill_rect(&mut data, w, h, 200, 100, 294, 124, 36, 48, 29); // «Переподключение»
         fill_rect(&mut data, w, h, 305, 100, 399, 124, 71, 33, 33); // «Выход»
-        // Светлые надписи на кнопках (luma ~138/140, доля ~9% — ворота ≥ 2%).
+                                                                    // Светлые надписи на кнопках (luma ~138/140, доля ~9% — ворота ≥ 2%).
         fill_rect(&mut data, w, h, 220, 110, 274, 111, 150, 145, 120);
         fill_rect(&mut data, w, h, 220, 114, 274, 115, 150, 145, 120);
         fill_rect(&mut data, w, h, 325, 110, 379, 111, 160, 140, 120);
@@ -2136,7 +2188,10 @@ mod tests {
         let (w, h) = (2294usize, 1123usize);
         let mut data = dark_background(w, h);
         simulate_disconnect_dialog(&mut data, w, h).expect("имитация должна рисоваться");
-        assert!(detect_disconnect(&data, w, h), "4K-референс кроп должен проходить");
+        assert!(
+            detect_disconnect(&data, w, h),
+            "4K-референс кроп должен проходить"
+        );
     }
 
     #[test]
@@ -2156,7 +2211,10 @@ mod tests {
         let (w, h) = (400usize, 300usize);
         let mut data = dark_background(w, h);
         simulate_disconnect_dialog(&mut data, w, h).expect("имитация должна рисоваться");
-        assert!(detect_disconnect(&data, w, h), "маленький кроп должен проходить");
+        assert!(
+            detect_disconnect(&data, w, h),
+            "маленький кроп должен проходить"
+        );
     }
 
     #[test]
@@ -2174,7 +2232,10 @@ mod tests {
                 data[i + 3] = 255;
             }
         }
-        assert!(!detect_disconnect(&data, w, h), "чистый кадр 1080p без диалога — false");
+        assert!(
+            !detect_disconnect(&data, w, h),
+            "чистый кадр 1080p без диалога — false"
+        );
     }
 
     #[test]
@@ -2200,7 +2261,9 @@ mod tests {
         let Ok(path) = std::env::var("L2_DIAG_PROFILE") else {
             return;
         };
-        let img = image::open(path.trim()).expect("открыть скриншот").to_rgba8();
+        let img = image::open(path.trim())
+            .expect("открыть скриншот")
+            .to_rgba8();
         let (w, h) = (img.width() as usize, img.height() as usize);
         let xlimit = 800.min(w);
         println!("изображение {w}x{h}, строки 0..300, x 0..{xlimit}");
