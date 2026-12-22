@@ -288,10 +288,10 @@ fn detect_candidates(
         for y in band.start..=band.end {
             let row_start = y * width * 4;
             let row = &data[row_start..row_start + width * 4];
-            for x in 0..width {
+            for (x, count) in col_counts.iter_mut().enumerate() {
                 let i = x * 4;
                 if is_blue(row[i + 2] as i32, row[i + 1] as i32, row[i] as i32) {
-                    col_counts[x] += 1;
+                    *count += 1;
                     total_blue += 1;
                 }
             }
@@ -303,8 +303,8 @@ fn detect_candidates(
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut run_start: Option<usize> = None;
         let mut run_last = 0usize;
-        for x in 0..width {
-            if col_counts[x] > 0 {
+        for (x, &count) in col_counts.iter().enumerate() {
+            if count > 0 {
                 if run_start.is_none() {
                     run_start = Some(x);
                 }
@@ -359,7 +359,7 @@ fn detect_candidates(
             let span = mp_w as f32;
 
             // 2. Ищем HP-полосу выше MP: строки с высокой долей красного или тёмно-бордового.
-            let search_len = ((h * 5 + 1) / 2 + 4).min(band.start);
+            let search_len = (h * 5).div_ceil(2).saturating_add(4).min(band.start);
             if search_len < 3 {
                 continue;
             }
@@ -397,7 +397,7 @@ fn detect_candidates(
                 }
 
                 // 3. Ищем CP-полосу (оранжевую) выше HP.
-                let cp_search_len = ((h * 5 + 1) / 2 + 4).min(hp.start);
+                let cp_search_len = (h * 5).div_ceil(2).saturating_add(4).min(hp.start);
                 if cp_search_len < 3 {
                     continue;
                 }
@@ -520,6 +520,7 @@ fn scan_channel_right(
 /// Непрерывно сканирует вправо от `x_start` по строкам `y0..=y1`, ища правый край
 /// заливки цвета `pred`. Зазоры до `gap_limit` (текст, швы сегментов) мостятся,
 /// поэтому правый край не «убегает» в одноцветный мир за пределы полоски.
+#[allow(clippy::too_many_arguments)] // Границы, цветовой предикат и допуск задают один скан.
 fn scan_color_right(
     data: &[u8],
     width: usize,
@@ -559,6 +560,7 @@ fn scan_color_right(
 
 /// Возвращает y-полосу пикселей, удовлетворяющих `pred`, в пределах `x0..=x1` и
 /// `y0..=y1`, ближайшую к `near_y`. None, если полос нет.
+#[allow(clippy::too_many_arguments)] // Все границы области поиска нужны независимому проходу.
 fn nearest_band(
     data: &[u8],
     width: usize,
@@ -598,10 +600,10 @@ fn col_red_over(data: &[u8], width: usize, y0: usize, y1: usize) -> Vec<u32> {
     for y in y0..=y1 {
         let row_start = y * width * 4;
         let row = &data[row_start..row_start + width * 4];
-        for x in 0..width {
+        for (x, count) in col_red.iter_mut().enumerate() {
             let i = x * 4;
             if is_red(row[i + 2] as i32, row[i + 1] as i32, row[i] as i32) {
-                col_red[x] += 1;
+                *count += 1;
             }
         }
     }
@@ -682,7 +684,7 @@ fn detect_candidates_custom(
         // красные и иконки инвентаря рядом по ширине не должны растягивать
         // полосу на чужие строки.
         let mut tight_rows = vec![0f32; height];
-        for y in 0..height {
+        for (y, row_count) in tight_rows.iter_mut().enumerate() {
             let row_start = y * width * 4;
             let row = &data[row_start..row_start + width * 4];
             let mut n = 0usize;
@@ -693,7 +695,7 @@ fn detect_candidates_custom(
                     n += 1;
                 }
             }
-            tight_rows[y] = n as f32;
+            *row_count = n as f32;
         }
         let raw_center = (band.start + band.end) / 2;
         let Some(tight) = group_rows(&tight_rows, 0, min_red_row as f32, 2)
@@ -1506,9 +1508,9 @@ pub fn analyze_disconnect(data: &[u8], width: usize, height: usize) -> Disconnec
     // насыщенными, чем идеальные — мягкие границы (g 45..195, r 55..215) и
     // малые различия (g ≥ r+5, r ≥ g+15); ограничители g/b ≤ 125 отсеивают
     // яркие красные элементы интерфейса.
-    let green_btn = |r: i32, g: i32, b: i32| g >= 45 && g <= 195 && g >= r + 5 && g >= b + 10;
+    let green_btn = |r: i32, g: i32, b: i32| (45..=195).contains(&g) && g >= r + 5 && g >= b + 10;
     let red_btn = |r: i32, g: i32, b: i32| {
-        r >= 55 && r <= 215 && r >= g + 15 && r >= b + 15 && g <= 125 && b <= 125
+        (55..=215).contains(&r) && r >= g + 15 && r >= b + 15 && g <= 125 && b <= 125
     };
 
     // 1. Построчные счётчики зелёных и красных пикселей.
@@ -1732,6 +1734,7 @@ mod tests {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)] // Один пиксель: цвет и позиция — параметры операции.
     fn put_px(data: &mut [u8], rw: usize, rh: usize, x: usize, y: usize, r: i32, g: i32, b: i32) {
         if x < rw && y < rh {
             let i = (y * rw + x) * 4;
@@ -1743,6 +1746,7 @@ mod tests {
     }
 
     /// Залитая прямоугольная область (x0..=x1, y0..=y1) — для тестов кнопок.
+    #[allow(clippy::too_many_arguments)] // Тестовый помощник для заливки цветного прямоугольника.
     fn fill_rect(
         data: &mut [u8],
         rw: usize,

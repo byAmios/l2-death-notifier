@@ -44,14 +44,27 @@ impl ScanRegion {
         h: i32,
         window_title: &str,
     ) -> ScanRegion {
-        let cw = client_w.max(1) as f64;
-        let ch = client_h.max(1) as f64;
+        let client_w = client_w.max(1);
+        let client_h = client_h.max(1);
+        let left = x.clamp(0, client_w);
+        let top = y.clamp(0, client_h);
+        // Обрезаем ПРЯМОУГОЛЬНИК по всем четырём сторонам. Простое
+        // ограничение начала координат теряет корректное пересечение,
+        // когда исходная область начинается левее/выше окна клиента.
+        let right = x.saturating_add(w).clamp(0, client_w);
+        let bottom = y.saturating_add(h).clamp(0, client_h);
+        let cw = client_w as f64;
+        let ch = client_h as f64;
+        let rel_x = left as f64 / cw;
+        let rel_y = top as f64 / ch;
+        let rel_w = (right - left).max(0) as f64 / cw;
+        let rel_h = (bottom - top).max(0) as f64 / ch;
         ScanRegion {
             window_title: window_title.to_string(),
-            rel_x: (x as f64 / cw).clamp(0.0, 1.0),
-            rel_y: (y as f64 / ch).clamp(0.0, 1.0),
-            rel_w: (w as f64 / cw).clamp(0.0, 1.0),
-            rel_h: (h as f64 / ch).clamp(0.0, 1.0),
+            rel_x,
+            rel_y,
+            rel_w,
+            rel_h,
         }
     }
 
@@ -75,6 +88,8 @@ impl ScanRegion {
             && ok(self.rel_h)
             && self.rel_w > 0.0
             && self.rel_h > 0.0
+            && self.rel_x + self.rel_w <= 1.0 + 1e-9
+            && self.rel_y + self.rel_h <= 1.0 + 1e-9
     }
 }
 
@@ -165,6 +180,24 @@ pub fn save_settings(
         None => default_config_path()?,
     };
     write_config(&path, token.trim(), chat_id.trim())
+        .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Сохраняет Telegram credentials и интервал уведомлений одной атомарной
+/// заменой config.json. UI не должен оставлять частично обновлённые настройки,
+/// если второй отдельный write завершился бы ошибкой.
+pub fn save_settings_with_interval(
+    token: &str,
+    chat_id: &str,
+    sec: u32,
+    current_source: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let path = match current_source {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    write_settings_with_interval(&path, token.trim(), chat_id.trim(), Some(sec))
         .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -320,13 +353,13 @@ fn default_config_path() -> Result<PathBuf, String> {
     Ok(dir.join("config.json"))
 }
 
-/// Атомарная запись JSON: сначала временный файл `<target>.tmp` в той же
-/// папке, затем замена целевого файла. На Windows замена — `MoveFileExW` с
-/// MOVEFILE_REPLACE_EXISTING (`std::fs::rename` не гарантирует перезапись
-/// существующего файла); на прочих платформах — `std::fs::rename`. Даже если
-/// два процесса когда-нибудь одновременно сохранят настройки, config.json не
-/// останется повреждённым: читатели видят либо старый, либо новый файл.
-fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
+static NEXT_TEMP_FILE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Строит уникальное имя временного файла в той же папке, что и цель.
+/// PID различает параллельные процессы/сеансы Windows, sequence — параллельные
+/// записи внутри одного процесса.
+fn atomic_temp_path(path: &Path, pid: u32, sequence: u64) -> Result<PathBuf, String> {
     let parent = path
         .parent()
         .ok_or_else(|| "не удалось определить папку config.json".to_string())?;
@@ -334,7 +367,18 @@ fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config.json");
-    let tmp = parent.join(format!("{name}.tmp"));
+    Ok(parent.join(format!("{name}.{pid}.{sequence}.tmp")))
+}
+
+/// Атомарная запись JSON: сначала уникальный временный файл в той же папке,
+/// затем замена целевого файла. На Windows замена — `MoveFileExW` с
+/// MOVEFILE_REPLACE_EXISTING (`std::fs::rename` не гарантирует перезапись
+/// существующего файла); на прочих платформах — `std::fs::rename`.
+/// Уникальные имена не позволяют двум процессам затереть промежуточный файл
+/// друг друга; читатели видят либо старый, либо полностью записанный новый JSON.
+fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let sequence = NEXT_TEMP_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = atomic_temp_path(path, std::process::id(), sequence)?;
     std::fs::write(&tmp, text).map_err(|e| format!("ошибка записи временного файла: {e}"))?;
     let replaced = if cfg!(windows) {
         win::move_file_exw_replace(&tmp, path)
@@ -353,6 +397,15 @@ fn write_json_atomic(path: &Path, text: &str) -> Result<(), String> {
 /// Записывает BotToken и ChatId в JSON-объект, сохраняя остальные ключи.
 /// Повреждённый (нечитаемый) существующий файл не перезаписывается.
 fn write_config(path: &Path, token: &str, chat_id: &str) -> Result<(), String> {
+    write_settings_with_interval(path, token, chat_id, None)
+}
+
+fn write_settings_with_interval(
+    path: &Path,
+    token: &str,
+    chat_id: &str,
+    interval_sec: Option<u32>,
+) -> Result<(), String> {
     let mut root = if path.exists() {
         let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
         let value: serde_json::Value =
@@ -373,6 +426,12 @@ fn write_config(path: &Path, token: &str, chat_id: &str) -> Result<(), String> {
         "ChatId".to_string(),
         serde_json::Value::String(chat_id.to_string()),
     );
+    if let Some(sec) = interval_sec {
+        root.insert(
+            "MinAlertIntervalSec".to_string(),
+            serde_json::Value::from(sec),
+        );
+    }
 
     let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
         .map_err(|e| format!("ошибка формирования JSON: {e}"))?;
@@ -736,6 +795,22 @@ mod tests {
     }
 
     #[test]
+    fn atomic_temp_paths_are_unique_per_process_and_write() {
+        let path = Path::new("config.json");
+        let a = atomic_temp_path(path, 100, 1).unwrap();
+        let b = atomic_temp_path(path, 100, 2).unwrap();
+        let c = atomic_temp_path(path, 101, 1).unwrap();
+
+        assert_ne!(a, b, "parallel writes in one process need distinct temp files");
+        assert_ne!(a, c, "different processes need distinct temp files");
+        assert_ne!(b, c, "PID and sequence together identify a temp file");
+        assert_eq!(
+            a.file_name().unwrap().to_string_lossy(),
+            "config.json.100.1.tmp"
+        );
+    }
+
+    #[test]
     fn creates_new_config_file() {
         let path = temp_config("create");
         assert!(!path.exists());
@@ -746,6 +821,32 @@ mod tests {
         assert_eq!(cfg.chat_id, "987654321");
         assert!(cfg.scan_region.is_none());
         assert!(cfg.hp_region.is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn settings_with_interval_are_saved_in_one_config_update() {
+        let path = temp_config("settings-atomic");
+        std::fs::write(
+            &path,
+            r#"{ "LegacySection": { "Keep": true }, "MinAlertIntervalSec": 300 }"#,
+        )
+        .unwrap();
+
+        save_settings_with_interval("42:ABC", "-10077", 75, Some(&path))
+            .expect("all settings should be saved together");
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["BotToken"], "42:ABC");
+        assert_eq!(value["ChatId"], "-10077");
+        assert_eq!(value["MinAlertIntervalSec"], 75);
+        assert_eq!(value["LegacySection"]["Keep"], true);
+
+        let cfg = read_config(&path).expect("saved config should load");
+        assert_eq!(cfg.token, "42:ABC");
+        assert_eq!(cfg.chat_id, "-10077");
+        assert_eq!(cfg.min_alert_interval_sec, 75);
         cleanup(&path);
     }
 
@@ -857,6 +958,60 @@ mod tests {
         // считается пустым.
         assert!(read_config(&path).is_none());
         cleanup(&path);
+    }
+
+    #[test]
+    fn scan_region_from_px_clips_negative_origin_to_actual_intersection() {
+        let region = ScanRegion::from_px(
+            640,
+            480,
+            -10,
+            -5,
+            100,
+            50,
+            "Lineage II",
+        );
+        assert!(region.fractions_valid());
+        assert_eq!(region.to_px(640, 480), (0, 0, 90, 45));
+    }
+
+    #[test]
+    fn scan_region_rejects_bounds_past_right_and_bottom_edges() {
+        let outside_right = ScanRegion {
+            window_title: String::new(),
+            rel_x: 0.8,
+            rel_y: 0.1,
+            rel_w: 0.3,
+            rel_h: 0.2,
+        };
+        let outside_bottom = ScanRegion {
+            window_title: String::new(),
+            rel_x: 0.1,
+            rel_y: 0.8,
+            rel_w: 0.2,
+            rel_h: 0.3,
+        };
+        assert!(!outside_right.fractions_valid());
+        assert!(!outside_bottom.fractions_valid());
+    }
+
+    #[test]
+    fn scan_region_from_px_clips_size_to_client_bounds() {
+        let region = ScanRegion::from_px(
+            640,
+            480,
+            600,
+            450,
+            100,
+            100,
+            "Lineage II",
+        );
+        assert!(region.fractions_valid());
+        let (x, y, w, h) = region.to_px(640, 480);
+        assert!(x >= 0 && y >= 0);
+        assert!(x + w <= 640, "right edge must stay within client");
+        assert!(y + h <= 480, "bottom edge must stay within client");
+        assert_eq!((x, y, w, h), (600, 450, 40, 30));
     }
 
     #[test]
