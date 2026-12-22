@@ -71,7 +71,6 @@ const SRCCOPY: u32 = 0x00CC_0020;
 const CAPTUREBLT: u32 = 0x4000_0000;
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
-const GA_ROOT: u32 = 2;
 const GA_ROOTOWNER: u32 = 3;
 const SW_RESTORE: i32 = 9;
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
