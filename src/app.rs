@@ -333,6 +333,10 @@ impl L2NotifierApp {
                     }
                 }
                 UiEvent::TestOcrResult(text, preview, millis, langs, frame, stats, backend) => {
+                    // Тест выполнялся со скрытым окном уведомителя: возвращаем его
+                    // после захвата области и завершения OCR, включая ошибки теста.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.request_repaint();
                     // Результат «Тест OCR»: бэкенд + язык + размер кадра
                     // до/после предобработки + время + статистика яркости +
                     // сырой распознанный текст (или причина) + итоговая строка
@@ -627,26 +631,34 @@ impl L2NotifierApp {
 
     /// Открывает редактор области: захватывает окно L2 в фоновом потоке и
     /// грузит скриншот в текстуру, когда результат придёт (UI не блокируется).
-    fn open_region_editor(&mut self) {
+    fn open_region_editor(&mut self, ctx: &egui::Context) {
         self.region_feedback = None;
         let (tx, rx) = mpsc::channel::<Result<(win::CapturedImage, String), String>>();
         let preferred_title = self
             .scan_region
             .as_ref()
             .map(|region| region.window_title.clone());
-        // Builder::spawn (а не thread::spawn) — не паникует при нехватке
-        // ресурсов, возвращает io::Result, который обрабатываем ниже.
+        // Скрываем окно приложения до BitBlt, иначе оно само попадёт в снимок
+        // игры. После захвата окно восстанавливается независимо от результата.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        let capture_ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("region-capture".into())
             .spawn(move || {
-                // Приёмник мог быть уже сброшен — ошибку отправки игнорируем.
-                let _ = tx.send(capture_l2_window(preferred_title));
+                std::thread::sleep(Duration::from_millis(180));
+                let result = std::panic::catch_unwind(|| capture_l2_window(preferred_title))
+                    .unwrap_or_else(|_| Err("Внутренняя ошибка при захвате окна.".to_string()));
+                capture_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                capture_ctx.request_repaint();
+                let _ = tx.send(result);
             });
         match spawned {
             Ok(_handle) => {
                 self.region_capture_rx = Some(rx);
             }
             Err(err) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.request_repaint();
                 self.region_feedback = Some(SaveOutcome {
                     ok: false,
                     text: format!("Не удалось запустить захват окна: {err}"),
@@ -657,23 +669,34 @@ impl L2NotifierApp {
 
     /// Открывает второй (независимый) редактор — области чата для OCR: тот же
     /// фоновый захват окна, но результат уходит в `chat_region_editor`.
-    fn open_chat_region_editor(&mut self) {
+    fn open_chat_region_editor(&mut self, ctx: &egui::Context) {
         self.ocr_feedback = None;
         let (tx, rx) = mpsc::channel::<Result<(win::CapturedImage, String), String>>();
         let preferred_title = self
             .chat_region
             .as_ref()
             .map(|region| region.window_title.clone());
+        // Область чата снимается тем же безопасным путём: скрываем уведомитель,
+        // даём Windows обновить композицию и только затем выполняем BitBlt.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        let capture_ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("chat-region-capture".into())
             .spawn(move || {
-                let _ = tx.send(capture_l2_window(preferred_title));
+                std::thread::sleep(Duration::from_millis(180));
+                let result = std::panic::catch_unwind(|| capture_l2_window(preferred_title))
+                    .unwrap_or_else(|_| Err("Внутренняя ошибка при захвате окна.".to_string()));
+                capture_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                capture_ctx.request_repaint();
+                let _ = tx.send(result);
             });
         match spawned {
             Ok(_handle) => {
                 self.chat_region_capture_rx = Some(rx);
             }
             Err(err) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.request_repaint();
                 self.ocr_feedback = Some(SaveOutcome {
                     ok: false,
                     text: format!("Не удалось запустить захват окна: {err}"),
@@ -943,20 +966,31 @@ impl L2NotifierApp {
         }
     }
 
-    /// Кнопка «Тест OCR»: отправляет сигнал в фоновый монитор тем же
-    /// конвейером каналов, что и кнопки тестов смерти/дисконнекта. Кулдауна
-    /// нет; результат придёт событием `UiEvent::TestOcrResult`.
-    fn start_ocr_test(&mut self) {
+    /// Кнопка «Тест OCR»: скрывает само приложение перед проверкой перекрытия
+    /// области чата и захватом BitBlt. Окно возвращается по TestOcrResult.
+    fn start_ocr_test(&mut self, ctx: &egui::Context) {
         self.ocr_feedback = None;
-        match self.test_ocr_tx.send(()) {
-            Ok(()) => {
-                self.ocr_test_text = "Тест OCR запущен: снимаем область чата…".to_string();
-                self.ocr_test_error = false;
-            }
-            Err(_) => {
-                self.ocr_test_text = "Монитор недоступен. Перезапустите программу.".to_string();
-                self.ocr_test_error = true;
-            }
+        self.ocr_test_text = "Тест OCR запущен: скрываем окно и снимаем область чата…".to_string();
+        self.ocr_test_error = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+
+        let test_ocr_tx = self.test_ocr_tx.clone();
+        let restore_ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("test-ocr-request".into())
+            .spawn(move || {
+                // Windows должна успеть убрать окно из композиции рабочего стола.
+                std::thread::sleep(Duration::from_millis(180));
+                if test_ocr_tx.send(()).is_err() {
+                    restore_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    restore_ctx.request_repaint();
+                }
+            });
+        if let Err(err) = spawned {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.request_repaint();
+            self.ocr_test_text = format!("Не удалось запустить тест OCR: {err}");
+            self.ocr_test_error = true;
         }
     }
 
@@ -1071,7 +1105,7 @@ impl L2NotifierApp {
             });
         });
         if pick {
-            self.open_region_editor();
+            self.open_region_editor(ui.ctx());
         }
         if reset {
             self.reset_region();
@@ -1272,13 +1306,13 @@ impl L2NotifierApp {
             self.set_ocr_language(&lang);
         }
         if pick_chat {
-            self.open_chat_region_editor();
+            self.open_chat_region_editor(ui.ctx());
         }
         if reset_chat {
             self.reset_chat_region();
         }
         if test_clicked {
-            self.start_ocr_test();
+            self.start_ocr_test(ui.ctx());
         }
     }
 
