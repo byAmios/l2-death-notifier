@@ -5,7 +5,7 @@
 //! разворачивает главное окно, правая кнопка открывает меню с пунктами
 //! «Открыть окно» и «Выход из программы». На диск ничего не пишется.
 
-#![allow(non_snake_case, clippy::missing_safety_doc)]
+#![allow(non_snake_case, clippy::missing_safety_doc, clippy::upper_case_acronyms)]
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -939,10 +939,11 @@ mod tests {
     use super::*;
 
     fn status_for(state: MonitorState) -> MonitorStatus {
-        let mut status = MonitorStatus::default();
-        status.state = state;
-        status.headline = "Проверка статуса".to_string();
-        status
+        MonitorStatus {
+            state,
+            headline: "Проверка статуса".to_string(),
+            ..MonitorStatus::default()
+        }
     }
 
     #[test]
@@ -1003,7 +1004,7 @@ mod tests {
             base_pixels.push(pixel);
             // Белая линия пульса присутствует.
             let white = rgba
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|p| p[3] >= 200 && p[0] > 225 && p[1] > 225 && p[2] > 225)
                 .count();
             assert!(white >= 15, "{state:?}: белых пикселей {white}");
