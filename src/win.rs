@@ -504,8 +504,23 @@ pub fn capture_screen_region(x: i32, y: i32, width: i32, height: i32) -> Option<
         if vw <= 0 || vh <= 0 {
             return None;
         }
+        // Checked arithmetic: экранные координаты приходят из Win32,
+        // но не должны переполняться при сложении границ.
+        let right = x.checked_add(width)?;
+        let bottom = y.checked_add(height)?;
+        let virtual_right = vx.checked_add(vw)?;
+        let virtual_bottom = vy.checked_add(vh)?;
         // Область должна целиком помещаться в виртуальный экран.
-        if x < vx || y < vy || x + width > vx + vw || y + height > vy + vh {
+        if x < vx || y < vy || right > virtual_right || bottom > virtual_bottom {
+            return None;
+        }
+        let buffer_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        // 256 MiB достаточно для полноэкранного 8K-кадра и не позволяет
+        // некорректной области вызвать гигантскую аллокацию GDI-памяти.
+        const MAX_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
+        if buffer_len > MAX_CAPTURE_BYTES {
             return None;
         }
 
@@ -539,6 +554,11 @@ pub fn capture_screen_region(x: i32, y: i32, width: i32, height: i32) -> Option<
         let mut bits: *mut c_void = std::ptr::null_mut();
         let bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
         if bmp.is_null() || bits.is_null() {
+            // Защита и от частично успешного ответа: если bitmap handle уже
+            // создан, но bits не получен, освобождаем сам bitmap до выхода.
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
             DeleteDC(mem_dc);
             ReleaseDC(std::ptr::null_mut(), screen_dc);
             return None;
@@ -559,8 +579,7 @@ pub fn capture_screen_region(x: i32, y: i32, width: i32, height: i32) -> Option<
         }
 
         let result = if ok != 0 {
-            let len = (width as usize) * (height as usize) * 4;
-            let slice = std::slice::from_raw_parts(bits as *const u8, len);
+            let slice = std::slice::from_raw_parts(bits as *const u8, buffer_len);
             Some(CapturedImage {
                 width: width as usize,
                 height: height as usize,

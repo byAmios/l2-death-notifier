@@ -254,11 +254,23 @@ const MAX_JPEG_SIZE: usize = 10 * 1024 * 1024;
 
 fn encode_frame_jpeg(frame: &RawFrame) -> Result<Vec<u8>, String> {
     let (w, h) = (frame.width, frame.height);
-    if w == 0 || h == 0 || frame.bgra.len() < w * h * 4 {
-        return Err("пустой кадр".into());
+    let pixels = w
+        .checked_mul(h)
+        .ok_or_else(|| "размер кадра переполнен".to_string())?;
+    let required = pixels
+        .checked_mul(4)
+        .ok_or_else(|| "размер BGRA-кадра переполнен".to_string())?;
+    // Не дублируем в RGB потенциально гигантские скриншоты: при превышении
+    // лимита отправитель автоматически откатится на текстовое уведомление.
+    const MAX_JPEG_INPUT_BYTES: usize = 128 * 1024 * 1024;
+    if w == 0 || h == 0 || frame.bgra.len() < required || required > MAX_JPEG_INPUT_BYTES {
+        return Err("кадр пустой, повреждён или слишком велик для безопасного JPEG-кодирования".into());
     }
-    let mut rgb = Vec::with_capacity(w * h * 3);
-    for px in frame.bgra.chunks_exact(4) {
+    let rgb_capacity = pixels
+        .checked_mul(3)
+        .ok_or_else(|| "размер RGB-кадра переполнен".to_string())?;
+    let mut rgb = Vec::with_capacity(rgb_capacity);
+    for px in frame.bgra.chunks_exact(4).take(pixels) {
         rgb.extend_from_slice(&[px[2], px[1], px[0]]);
     }
     let mut out = Vec::new();
@@ -545,6 +557,8 @@ mod tests {
     use super::{
         classify_response_failure, parse_retry_after, request_is_expired, try_enqueue, RawFrame,
         TgError, TelegramQueueError, TelegramRequest, TgKind, DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC,
+        encode_frame_jpeg, parse_retry_after, request_is_expired, try_enqueue, RawFrame,
+        TelegramQueueError, TelegramRequest, TgKind,
     };
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -647,6 +661,20 @@ mod tests {
             ),
             TgError::Network(_)
         ));
+    fn jpeg_encoder_rejects_malformed_and_oversized_frames() {
+        let short = RawFrame {
+            width: 2,
+            height: 2,
+            bgra: vec![0; 4],
+        };
+        assert!(encode_frame_jpeg(&short).is_err());
+
+        let overflow = RawFrame {
+            width: usize::MAX,
+            height: 2,
+            bgra: Vec::new(),
+        };
+        assert!(encode_frame_jpeg(&overflow).is_err());
     }
 
     #[test]
