@@ -88,21 +88,82 @@ struct RegionThumb {
     h: usize,
 }
 
-/// Захватывает клиентскую область первого окна L2 в фоновом потоке и
+/// Выбирает окно для редактора области: если область уже привязана к
+/// заголовку клиента, используем именно его; иначе — первое найденное окно.
+/// Не переключаем сохранённую область молча на другой клиент, если нужный
+/// заголовок временно отсутствует.
+fn select_editor_window<'a>(
+    windows: &'a [win::L2Window],
+    preferred_title: Option<&str>,
+) -> Option<&'a win::L2Window> {
+    let preferred_title = preferred_title.map(str::trim).filter(|title| !title.is_empty());
+    match preferred_title {
+        Some(title) => windows
+            .iter()
+            .find(|window| window.title.eq_ignore_ascii_case(title)),
+        None => windows.first(),
+    }
+}
+
+/// Контрольные точки полного кадра окна: центр и углы с внутренним
+/// отступом 2 px. Редактор не должен показывать смешанный кадр, если игра
+/// перекрыта другим приложением.
+fn editor_window_visibility_points(w: &win::L2Window) -> Vec<(i32, i32)> {
+    if w.client_w <= 0 || w.client_h <= 0 {
+        return Vec::new();
+    }
+    let right = w.client_w.saturating_sub(1);
+    let bottom = w.client_h.saturating_sub(1);
+    let inset_x = 2.min(right / 2);
+    let inset_y = 2.min(bottom / 2);
+    vec![
+        (w.client_w / 2, w.client_h / 2),
+        (inset_x, inset_y),
+        (right.saturating_sub(inset_x), inset_y),
+        (inset_x, bottom.saturating_sub(inset_y)),
+        (
+            right.saturating_sub(inset_x),
+            bottom.saturating_sub(inset_y),
+        ),
+    ]
+}
+
+fn editor_window_is_on_top(w: &win::L2Window) -> bool {
+    let points = editor_window_visibility_points(w);
+    !points.is_empty()
+        && points.into_iter().all(|(x, y)| {
+            win::is_l2_on_top_at(
+                w.hwnd,
+                w.origin_x.saturating_add(x),
+                w.origin_y.saturating_add(y),
+            )
+        })
+}
+
+/// Захватывает клиентскую область выбранного окна L2 в фоновом потоке и
 /// возвращает кадр вместе с заголовком окна (область привязывается к нему).
-fn capture_first_l2_window() -> Result<(win::CapturedImage, String), String> {
+fn capture_l2_window(
+    preferred_title: Option<String>,
+) -> Result<(win::CapturedImage, String), String> {
     let windows = win::find_l2_windows();
-    let Some(w) = windows.first() else {
+    if windows.is_empty() {
         return Err(
             "Окно Lineage II не найдено — запустите игру и попробуйте снова.".to_string()
         );
+    }
+    let Some(w) = select_editor_window(&windows, preferred_title.as_deref()) else {
+        return Err(format!(
+            "Не найден клиент Lineage II с заголовком «{}», к которому привязана сохранённая область.",
+            preferred_title.as_deref().unwrap_or_default()
+        ));
     };
-    match win::capture_screen_region(
-        w.origin_x,
-        w.origin_y,
-        w.client_w,
-        w.client_h,
-    ) {
+    if !editor_window_is_on_top(w) {
+        return Err(
+            "Окно Lineage II перекрыто другим приложением. Выведите нужный клиент на передний план и повторите захват."
+                .to_string(),
+        );
+    }
+    match win::capture_screen_region(w.origin_x, w.origin_y, w.client_w, w.client_h) {
         Some(img) => Ok((img, w.title.clone())),
         None => Err(
             "Не удалось снять окно игры (окно вне экрана или GDI недоступен).".to_string()
@@ -608,13 +669,17 @@ impl L2NotifierApp {
     fn open_region_editor(&mut self) {
         self.region_feedback = None;
         let (tx, rx) = mpsc::channel::<Result<(win::CapturedImage, String), String>>();
+        let preferred_title = self
+            .scan_region
+            .as_ref()
+            .map(|region| region.window_title.clone());
         // Builder::spawn (а не thread::spawn) — не паникует при нехватке
         // ресурсов, возвращает io::Result, который обрабатываем ниже.
         let spawned = std::thread::Builder::new()
             .name("region-capture".into())
             .spawn(move || {
                 // Приёмник мог быть уже сброшен — ошибку отправки игнорируем.
-                let _ = tx.send(capture_first_l2_window());
+                let _ = tx.send(capture_l2_window(preferred_title));
             });
         match spawned {
             Ok(_handle) => {
@@ -634,10 +699,14 @@ impl L2NotifierApp {
     fn open_chat_region_editor(&mut self) {
         self.ocr_feedback = None;
         let (tx, rx) = mpsc::channel::<Result<(win::CapturedImage, String), String>>();
+        let preferred_title = self
+            .chat_region
+            .as_ref()
+            .map(|region| region.window_title.clone());
         let spawned = std::thread::Builder::new()
             .name("chat-region-capture".into())
             .spawn(move || {
-                let _ = tx.send(capture_first_l2_window());
+                let _ = tx.send(capture_l2_window(preferred_title));
             });
         match spawned {
             Ok(_handle) => {
@@ -2821,5 +2890,50 @@ fn install_fonts(ctx: &egui::Context) {
     }
     if changed {
         ctx.set_fonts(fonts);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_uses_the_client_bound_to_the_saved_region() {
+        let make_window = |hwnd, title: &str| win::L2Window {
+            hwnd,
+            pid: hwnd as u32,
+            title: title.to_string(),
+            origin_x: 0,
+            origin_y: 0,
+            client_w: 1920,
+            client_h: 1080,
+        };
+        let windows = vec![
+            make_window(1, "Lineage II - Client A"),
+            make_window(2, "Lineage II - Client B"),
+        ];
+
+        assert_eq!(
+            select_editor_window(&windows, Some("lineage ii - client b")).map(|w| w.hwnd),
+            Some(2)
+        );
+        assert_eq!(select_editor_window(&windows, None).map(|w| w.hwnd), Some(1));
+        assert_eq!(select_editor_window(&windows, Some(" ")).map(|w| w.hwnd), Some(1));
+        assert!(select_editor_window(&windows, Some("Missing client")).is_none());
+        assert!(select_editor_window(&[], None).is_none());
+
+        let points = editor_window_visibility_points(&windows[1]);
+        assert_eq!(points.len(), 5);
+        assert!(points.iter().all(|(x, y)| {
+            *x >= 0
+                && *x < windows[1].client_w
+                && *y >= 0
+                && *y < windows[1].client_h
+        }));
+
+        let mut invalid = windows[1].clone();
+        invalid.client_w = 0;
+        assert!(editor_window_visibility_points(&invalid).is_empty());
     }
 }
