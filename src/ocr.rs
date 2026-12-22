@@ -807,6 +807,55 @@ fn run_ocr_pass(
     run_ocr_script(&script, bmp, lang, deadline)
 }
 
+/// Получает системный каталог Windows через kernel32, а не через
+/// переменные окружения, которые может переопределить родительский процесс.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+}
+
+fn windows_system_directory() -> Result<std::path::PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        let written = unsafe {
+            GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len().min(u32::MAX as usize) as u32)
+        } as usize;
+        if written == 0 {
+            return Err("GetSystemDirectoryW не смог определить системный каталог Windows".into());
+        }
+        if written < buffer.len() {
+            let directory = std::ffi::OsString::from_wide(&buffer[..written]);
+            let path = std::path::PathBuf::from(directory);
+            if !path.is_absolute() {
+                return Err("Windows вернула не абсолютный путь системного каталога".into());
+            }
+            return Ok(path);
+        }
+        // По контракту Win32 при недостаточном буфере возвращается требуемый
+        // размер; добавляем место под завершающий NUL и повторяем вызов.
+        buffer.resize(written.saturating_add(1), 0);
+    }
+}
+
+/// Разрешает только системный Windows PowerShell 5.1 по абсолютному пути.
+/// Не используем короткое имя "powershell": поиск через текущую папку/PATH
+/// допускает запуск постороннего exe вместо системного OCR-хоста.
+fn powershell_executable() -> Result<std::path::PathBuf, String> {
+    let executable = windows_system_directory()?
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if !executable.is_file() {
+        return Err(format!(
+            "системный Windows PowerShell 5.1 не найден: {}",
+            executable.display()
+        ));
+    }
+    Ok(executable)
+}
+
 /// Основной производственный путь: запускает OCR-скрипт PowerShell на готовом
 /// кадре БЕЗ записи на диск: скрипт и BMP уходят в дочерний PowerShell через
 /// stdin (bootstrap-загрузчик — через `-EncodedCommand`). WinRT-операции
@@ -826,7 +875,7 @@ fn run_ocr_script(
     payload.extend_from_slice(&(script.len() as u32).to_le_bytes());
     payload.extend_from_slice(script.as_bytes());
     payload.extend_from_slice(bmp);
-    let mut cmd = std::process::Command::new("powershell");
+    let mut cmd = std::process::Command::new(powershell_executable()?);
     cmd.args([
         "-NoProfile",
         "-ExecutionPolicy",
@@ -1187,8 +1236,8 @@ mod job_object {
     }
 
     /// Создаёт Job Object с KILL_ON_JOB_CLOSE и назначает дочерний процесс.
-    /// При ошибке возвращает Win32-код; вызывающий код обязан вывести
-    /// предупреждение и сохранить прямой kill/wait как резервный путь.
+    /// При ошибке возвращает Win32-код. OCR-запуск не должен продолжаться
+    /// без этого ограничения: иначе зависший потомок может пережить приложение.
     pub fn create_and_assign(pid: u32) -> Result<JobGuard, String> {
         unsafe {
             let job = CreateJobObjectW(core::ptr::null(), core::ptr::null());
@@ -1264,16 +1313,34 @@ fn abort_child(mut child: std::process::Child, pid: u32, msg: &str) -> (String, 
     (msg.to_string(), pid)
 }
 
+/// Job Object — обязательная граница времени жизни OCR-процесса.
+/// При невозможности назначить процесс в Job Object завершаем его до
+/// передачи stdin и запуска OCR-скрипта, вместо best-effort режима,
+/// который мог бы оставить зависший PowerShell после выхода приложения.
+fn require_job_object(
+    child: std::process::Child,
+    pid: u32,
+    result: Result<job_object::JobGuard, String>,
+) -> Result<(std::process::Child, job_object::JobGuard), (String, u32)> {
+    match result {
+        Ok(job) => Ok((child, job)),
+        Err(error) => Err(abort_child(
+            child,
+            pid,
+            &format!("не удалось ограничить OCR-процесс Job Object: {error}; запуск отменён"),
+        )),
+    }
+}
+
 /// Запускает дочерний процесс OCR с piped stdin/stdout/stderr и жёстко
 /// ограничивает его время: stdin-буфер пишется в отдельном потоке,
 /// stdout/stderr вычитываются параллельными потоками. По превышении дедлайна
 /// процесс принудительно завершается (`kill()` + `wait()`), после чего его
-/// ресурсы (каналы, потоки чтения, дескрипторы) освобождаются — родитель
-/// получает управление гарантированно, а зависший дочерний процесс не
-/// переживает таймаут. Дополнительно процесс помещается в Job Object с
-/// `KILL_ON_JOB_CLOSE`: если родитель завершится аварийно, всё дерево
-/// процессов задачи будет убито (best-effort: при неудаче работаем без задачи —
-/// таймаут + `kill()` остаются в силе). Возвращает `(Output, pid)`; при ошибке
+/// ресурсы (каналы, потоки чтения, дескрипторы) освобождаются. Процесс
+/// обязательно назначается в Job Object с `KILL_ON_JOB_CLOSE`; если это
+/// невозможно, запуск отменяется до передачи скрипта. Поэтому закрытие
+/// родительского приложения также завершает весь процессный job. Возвращает
+/// `(Output, pid)`; при ошибке
 /// — `(сообщение, pid)` (pid=0, если процесс не был запущен).
 /// Каналы и handles потоков pipe. Join выполняется только после получения
 /// сообщения о завершении соответствующего потока.
@@ -1383,19 +1450,12 @@ fn run_process_with_stdin_until(
     };
     let pid = child.id();
 
-    // Job Object — дополнительная защита дерева процессов. Если Windows
-    // запрещает назначение (например, из-за ограничений родительского job),
-    // OCR всё равно может работать: основной PowerShell завершается через
-    // kill/wait, а отказ явно попадает в лог, без ложного обещания KILL_ON_JOB_CLOSE.
-    let mut job = match job_object::create_and_assign(pid) {
-        Ok(guard) => Some(guard),
-        Err(error) => {
-            eprintln!(
-                "[OCR] Job Object не назначен для pid={pid}: {error}; доступен только прямой kill/wait"
-            );
-            None
-        }
-    };
+    // Job Object обязателен: без KILL_ON_JOB_CLOSE зависший PowerShell
+    // мог бы пережить завершение приложения. При отказе назначить процесс
+    // завершаем его до запуска pipe-потоков и передачи OCR-скрипта.
+    let (mut child, job_guard) =
+        require_job_object(child, pid, job_object::create_and_assign(pid))?;
+    let mut job = Some(job_guard);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -2100,23 +2160,73 @@ fn killer_from_damage_lines(lines: &[DamageLine], hint: Option<&str>) -> Option<
         .or_else(|| hint.map(str::to_string))
 }
 
-/// Строки смерти L2 («You have been slain by …», «Вы погибли от …» и т.п.).
-fn parse_kill_patterns(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    for pat in KILLER_PATTERNS {
-        if let Some(pos) = lower.find(pat) {
-            let rest = text.get(pos + pat.len()..)?;
-            let line = rest.lines().next().unwrap_or("");
-            // Плашка «Вы проиграли персонажу X и теряете N ед. жизни!»:
-            // имя убийцы — до « и теряете».
-            let line = line.split(" и теряете").next().unwrap_or(line);
-            let name = clean_name(line);
-            if name.chars().count() >= 2 {
-                return Some(name);
-            }
+/// Возвращает все позиции совпадений без учёта регистра в исходных байтовых
+/// координатах. Отдельная карта смещений нужна потому, что Unicode lowercase
+/// иногда разворачивает один символ в несколько (например, U+0130).
+fn case_insensitive_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let needle_lower = needle.to_lowercase();
+    if needle_lower.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lowered = String::new();
+    let mut original_offsets = Vec::new();
+    for (offset, ch) in haystack.char_indices() {
+        for lower_ch in ch.to_lowercase() {
+            lowered.push(lower_ch);
+            original_offsets.push(offset);
         }
     }
-    None
+    original_offsets.push(haystack.len());
+
+    lowered
+        .match_indices(&needle_lower)
+        .map(|(start, matched)| {
+            let start_char = lowered[..start].chars().count();
+            let end_char = lowered[..start + matched.len()].chars().count();
+            (original_offsets[start_char], original_offsets[end_char])
+        })
+        .collect()
+}
+
+/// Строки смерти L2 («You have been slain by …», «Вы погибли от …» и т.п.).
+/// При нескольких старых сообщениях выбирается последнее по порядку чата.
+fn parse_kill_patterns(text: &str) -> Option<String> {
+    let mut best: Option<(usize, usize, String)> = None;
+    let mut line_offset = 0usize;
+
+    for line in text.split_inclusive('\n') {
+        for pat in KILLER_PATTERNS {
+            for (start, end) in case_insensitive_matches(line, pat) {
+                let rest = line.get(end..)?;
+                let candidate_line = rest.lines().next().unwrap_or("");
+                // Плашка «Вы проиграли персонажу X и теряете N ед. жизни!»:
+                // имя убийцы — до «и теряете», регистр OCR не важен.
+                let name_end = case_insensitive_matches(candidate_line, " и теряете")
+                    .first()
+                    .map(|(start, _)| *start)
+                    .unwrap_or(candidate_line.len());
+                let name = clean_name(&candidate_line[..name_end]);
+                if name.chars().count() < 2 {
+                    continue;
+                }
+
+                let position = line_offset.saturating_add(start);
+                let specificity = pat.len();
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(best_position, best_specificity, _)| {
+                        (position, specificity) > (*best_position, *best_specificity)
+                    });
+                if replace {
+                    best = Some((position, specificity, name));
+                }
+            }
+        }
+        line_offset = line_offset.saturating_add(line.len());
+    }
+
+    best.map(|(_, _, name)| name)
 }
 
 /// СТРУКТУРНЫЙ FALLBACK: если фраза не распозналась точно — ищем строку боя
@@ -2336,6 +2446,44 @@ pub fn resurrection_text_found(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn killer_banner_parser_selects_the_latest_message() {
+        assert_eq!(
+            super::parse_kill_patterns(
+                "Вы погибли от СтарыйУбийца\nYou have been slain by NewKiller"
+            )
+            .as_deref(),
+            Some("NewKiller")
+        );
+        assert_eq!(
+            super::parse_kill_patterns(
+                "You have been slain by OldKiller; later You have been slain by NewKiller"
+            )
+            .as_deref(),
+            Some("NewKiller")
+        );
+    }
+
+    #[test]
+    fn killer_banner_name_delimiter_is_case_insensitive() {
+        assert_eq!(
+            super::parse_kill_patterns(
+                "Вы проиграли персонажу НовыйУбийца И ТЕРЯЕТЕ 150 ед. жизни!"
+            )
+            .as_deref(),
+            Some("НовыйУбийца")
+        );
+    }
+
+    #[test]
+    fn killer_banner_offsets_survive_unicode_case_expansion() {
+        assert_eq!(
+            super::parse_kill_patterns("İ старое сообщение\nВы погибли от НовыйУбийца")
+                .as_deref(),
+            Some("НовыйУбийца")
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -2793,6 +2941,28 @@ mod tests {
     }
 
     #[test]
+    fn powershell_executable_uses_the_windows_api_system_directory() {
+        let system_dir =
+            windows_system_directory().expect("GetSystemDirectoryW must return a system path");
+        assert!(system_dir.is_absolute());
+        assert!(system_dir.is_dir());
+
+        let path = powershell_executable().expect("system Windows PowerShell 5.1 must exist on CI");
+        assert!(path.is_absolute(), "PowerShell path must be absolute");
+        assert!(
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("powershell.exe")),
+            "expected powershell.exe, got {}",
+            path.display()
+        );
+        assert_eq!(
+            path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()),
+            Some(system_dir.as_path()),
+            "PowerShell must resolve below the actual Windows system directory"
+        );
+    }
+
+    #[test]
     fn base64_utf16le_encodes_for_encoded_command() {
         assert_eq!(base64_utf16le("AB"), "QQBCAA==");
         assert_eq!(base64_utf16le("Я"), "LwQ=");
@@ -3021,6 +3191,29 @@ mod tests {
         assert!(
             process_is_dead(pid),
             "зависший дочерний процесс pid={pid} должен быть убит"
+        );
+    }
+
+    #[test]
+    fn job_object_assignment_failure_aborts_ocr_process_before_payload() {
+        let child = hung_ocr_command()
+            .spawn()
+            .expect("запустить тестовый процесс");
+        let pid = child.id();
+
+        let error = match require_job_object(
+            child,
+            pid,
+            Err("simulated assignment failure".into()),
+        ) {
+            Err(error) => error,
+            Ok((_child, _job)) => panic!("без Job Object OCR запуск должен отменяться"),
+        };
+        assert_eq!(error.1, pid);
+        assert!(error.0.contains("Job Object"));
+        assert!(
+            process_is_dead(pid),
+            "процесс должен быть завершён при неудачном назначении Job Object"
         );
     }
 
