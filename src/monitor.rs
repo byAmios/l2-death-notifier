@@ -4907,7 +4907,6 @@ mod tests {
     }
 
     #[test]
-    fn resurrection_response_action_distinguishes_negative_result_from_error() {
     fn unobservable_resurrection_capture_holds_alert_without_spending_error_budget() {
         let now = Instant::now();
         let mut st = ClientState::new();
