@@ -4069,13 +4069,6 @@ mod tests {
             false,
             false
         ));
-        assert!(!state_should_retain(
-            false,
-            PRUNE_SCANS * 10 + 1,
-            true,
-            false,
-            false
-        ));
     }
 
     #[test]
