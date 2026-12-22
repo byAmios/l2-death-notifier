@@ -165,6 +165,14 @@ fn region_title_matches(region_title: &str, window_title: &str) -> bool {
 /// Сколько сканов окно переподключения должно исчезнуть, чтобы состояние
 /// сбросилось и следующее появление снова вызвало уведомление.
 const DISCONNECT_REARM_SCANS: u32 = 2;
+/// Детектор окна «Переподключение» запускается на каждом втором 500-мс тике.
+const DISCONNECT_SCAN_INTERVAL: Duration = Duration::from_millis(1000);
+
+fn disconnect_scan_due(last_scan: Option<Instant>, now: Instant) -> bool {
+    last_scan.is_none_or(|last| {
+        now.saturating_duration_since(last) >= DISCONNECT_SCAN_INTERVAL
+    })
+}
 
 /// Интервал перепроверки окна «Воскрешение», пока тревога о смерти ждёт
 /// подтверждения: OCR дорогой (~0.4 c), поэтому при отсутствии окна его не
@@ -2085,6 +2093,12 @@ struct MonitorEngine {
     /// Чёрный кадр (exclusive fullscreen): предупреждение отправлено при
     /// ПОЯВЛении состояния и снято при возврате к обычному кадру — не спамим.
     black_frame_warned: bool,
+    /// Последний запуск более редкого детектора дисконнекта.
+    last_disconnect_scan: Option<Instant>,
+    /// Последний подтверждающий результат сохраняется между HP-тиками,
+    /// чтобы не терять объединение дисконнекта со смертью.
+    last_disconnect_seen: HashSet<usize>,
+    last_disconnect_confirming: bool,
     /// Заметка «подавлено по интервалу» для статуса интерфейса (строится
     /// заново каждым сканом).
     alert_suppressed_note: Option<String>,
@@ -2152,6 +2166,9 @@ pub fn spawn_monitor(
                 ocr_request_tx,
                 ocr_response_rx,
                 black_frame_warned: false,
+                last_disconnect_scan: None,
+                last_disconnect_seen: HashSet::new(),
+                last_disconnect_confirming: false,
                 alert_suppressed_note: None,
             };
             let mut next_tick = Instant::now();
@@ -3458,9 +3475,30 @@ impl MonitorEngine {
 
         let mut detected: Vec<(L2Window, HudDetection)> = Vec::new();
         let enable_disc = cfg.enable_disconnect_detection;
-        // HWND окон с видимым диалогом «Переподключение».
-        let mut disc_seen: HashSet<usize> = HashSet::new();
-        let mut disconnect_confirming = false;
+        let disconnect_scan_due = enable_disc
+            && disconnect_scan_due(self.last_disconnect_scan, now);
+        if disconnect_scan_due {
+            self.last_disconnect_scan = Some(now);
+        }
+        if !enable_disc {
+            // При повторном включении первая проверка должна пройти сразу.
+            self.last_disconnect_scan = None;
+            self.last_disconnect_seen.clear();
+            self.last_disconnect_confirming = false;
+        }
+        // Между редкими проверками сохраняем предыдущий результат: HP-скан
+        // продолжает выполняться каждые 500 мс и использует его для merge.
+        let mut disc_seen = if enable_disc {
+            self.last_disconnect_seen.clone()
+        } else {
+            HashSet::new()
+        };
+        let mut disconnect_confirming =
+            enable_disc && self.last_disconnect_confirming;
+        if disconnect_scan_due {
+            disc_seen.clear();
+            disconnect_confirming = false;
+        }
         // Заметка «подавлено по интервалу» перестраивается каждым сканом.
         self.alert_suppressed_note = None;
         for w in &windows {
@@ -3475,7 +3513,7 @@ impl MonitorEngine {
             // области HUD: диалог появляется по центру окна, а маленькая
             // область в углу его не видит. Состояние отдельно от тревоги
             // смерти (disconnect_* поля ClientState), свой кулдаун и сброс взвода.
-            if enable_disc {
+            if disconnect_scan_due {
                 let (cox, coy, ccw, cch) = match resolve_disconnect_rect(w.client_w, w.client_h) {
                     Ok(v) => v,
                     // Окно слишком маленькое для центрального кропа — скан
@@ -3619,6 +3657,10 @@ impl MonitorEngine {
                     }
                 }
             }
+        }
+        if disconnect_scan_due {
+            self.last_disconnect_seen = disc_seen.clone();
+            self.last_disconnect_confirming = disconnect_confirming;
         }
 
         let detected_hwnds: HashSet<usize> = detected.iter().map(|(w, _)| w.hwnd).collect();
@@ -4895,6 +4937,24 @@ mod tests {
         st.mark_live_alert_delivered(Instant::now());
         assert!(!st.disconnect_merge_pending);
         assert!(st.last_alert_at.is_some());
+    }
+
+    #[test]
+    fn disconnect_detector_runs_immediately_then_once_per_second() {
+        let start = Instant::now();
+        assert!(disconnect_scan_due(None, start));
+        assert!(!disconnect_scan_due(
+            Some(start),
+            start + Duration::from_millis(999)
+        ));
+        assert!(disconnect_scan_due(
+            Some(start),
+            start + Duration::from_secs(1)
+        ));
+        assert!(disconnect_scan_due(
+            Some(start),
+            start + Duration::from_millis(1500)
+        ));
     }
 
     #[test]
