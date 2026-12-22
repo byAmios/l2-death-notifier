@@ -57,8 +57,8 @@ pub struct TelegramRequest {
     pub notify_monitor: bool,
     pub client_key: Option<usize>,
     pub photo: Option<Arc<RawFrame>>,
-    /// Абсолютный срок, после которого очередь не должна отправлять устаревший запрос.
-    /// Для обычных тревог срок не задаётся.
+    /// Абсолютный срок отправки. Просроченные ручные тесты отбрасываются
+    /// в очереди; для обычных тревог срок не задаётся.
     pub expires_at: Option<Instant>,
 }
 
@@ -141,10 +141,17 @@ pub fn spawn_telegram_worker(
             while let Ok(req) = rx.recv() {
                 // Проверяем срок непосредственно перед отправкой: запрос мог
                 // ждать за несколькими медленными Telegram-отправками.
+                let expired_message = match req.kind {
+                    TgKind::TestDeath | TgKind::TestDisconnect => {
+                        "Срок тестового уведомления истёк до отправки (2 мин)"
+                    }
+                    TgKind::KillerFollowUp => {
+                        "Срок дополнительного уведомления об убийце истёк до отправки (2 мин)"
+                    }
+                    _ => "Срок уведомления истёк до отправки",
+                };
                 let outcome = if request_is_expired(req.expires_at, Instant::now()) {
-                    Err(TgError::Rejected(
-                        "Срок дополнительного уведомления об убийце истёк до отправки (2 мин)".into(),
-                    ))
+                    Err(TgError::Rejected(expired_message.into()))
                 } else {
                     send_request(&client, &req)
                 };
