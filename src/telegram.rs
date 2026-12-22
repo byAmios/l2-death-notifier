@@ -59,6 +59,8 @@ pub struct TelegramRequest {
     pub photo: Option<Arc<RawFrame>>,
     /// Не отправлять устаревшие ручные тесты, которые слишком долго ждали
     /// в общей очереди Telegram. Для обычных тревог срок не задаётся.
+    /// Абсолютный срок, после которого очередь не должна отправлять устаревший запрос.
+    /// Для обычных тревог срок не задаётся.
     pub expires_at: Option<Instant>,
 }
 
@@ -144,6 +146,11 @@ pub fn spawn_telegram_worker(
                 let outcome = if request_is_expired(req.expires_at, Instant::now()) {
                     Err(TgError::Rejected(
                         "Срок тестового уведомления истёк до отправки (2 мин)".into(),
+                // Проверяем срок непосредственно перед отправкой: запрос мог
+                // ждать за несколькими медленными Telegram-отправками.
+                let outcome = if request_is_expired(req.expires_at, Instant::now()) {
+                    Err(TgError::Rejected(
+                        "Срок дополнительного уведомления об убийце истёк до отправки (2 мин)".into(),
                     ))
                 } else {
                     send_request(&client, &req)
@@ -531,6 +538,7 @@ mod tests {
 
     #[test]
     fn request_expiry_is_checked_at_the_deadline() {
+    fn queued_request_expiry_is_checked_at_the_deadline() {
         let created = Instant::now();
         let deadline = created + Duration::from_secs(120);
         assert!(!request_is_expired(None, deadline + Duration::from_secs(1)));
