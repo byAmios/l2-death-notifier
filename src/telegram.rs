@@ -284,7 +284,9 @@ fn encode_frame_jpeg(frame: &RawFrame) -> Result<Vec<u8>, String> {
     // лимита отправитель автоматически откатится на текстовое уведомление.
     const MAX_JPEG_INPUT_BYTES: usize = 128 * 1024 * 1024;
     if w == 0 || h == 0 || frame.bgra.len() < required || required > MAX_JPEG_INPUT_BYTES {
-        return Err("кадр пустой, повреждён или слишком велик для безопасного JPEG-кодирования".into());
+        return Err(
+            "кадр пустой, повреждён или слишком велик для безопасного JPEG-кодирования".into(),
+        );
     }
     let rgb_capacity = pixels
         .checked_mul(3)
@@ -386,7 +388,10 @@ fn check_response(resp: reqwest::blocking::Response, token: &str) -> Result<(), 
 
     // 2xx без JSON означает неизвестный результат доставки; 5xx — временный
     // сбой сервера. В обоих случаях не отправляем второй вариант сообщения.
-    let message = format!("Telegram вернул HTTP {} без корректного JSON-ответа", status.as_u16());
+    let message = format!(
+        "Telegram вернул HTTP {} без корректного JSON-ответа",
+        status.as_u16()
+    );
     Err(classify_response_failure(status, &message, token))
 }
 
@@ -538,9 +543,7 @@ pub fn msg_live_alert(hp_percent: f32, pid: u32, killer: Option<&str>) -> String
         None => String::new(),
     };
     if hp_percent < 0.5 {
-        format!(
-            "💀 L2: персонаж погиб!\nHP: {hp}{killer_line}\nКлиент L2 PID {pid} • {now}"
-        )
+        format!("💀 L2: персонаж погиб!\nHP: {hp}{killer_line}\nКлиент L2 PID {pid} • {now}")
     } else {
         format!(
             "⚠️ L2: HP персонажа ниже 15%!\nHP: {hp} (порог 15%){killer_line}\nКлиент L2 PID {pid} • {now}"
@@ -594,8 +597,8 @@ pub fn msg_test_disconnect_caption(info: &TestDisconnectInfo) -> String {
 mod tests {
     use super::{
         classify_response_failure, encode_frame_jpeg, parse_retry_after, request_is_expired,
-        response_error_status, try_enqueue, RawFrame, TgError, TelegramQueueError,
-        TelegramRequest, TgKind, DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC,
+        response_error_status, try_enqueue, RawFrame, TelegramQueueError, TelegramRequest, TgError,
+        TgKind, DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC,
     };
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -620,16 +623,25 @@ mod tests {
         let deadline = created + Duration::from_secs(120);
         assert!(!request_is_expired(None, deadline + Duration::from_secs(1)));
         assert!(!request_is_expired(Some(deadline), created));
-        assert!(!request_is_expired(Some(deadline), deadline - Duration::from_nanos(1)));
+        assert!(!request_is_expired(
+            Some(deadline),
+            deadline - Duration::from_nanos(1)
+        ));
         assert!(request_is_expired(Some(deadline), deadline));
-        assert!(request_is_expired(Some(deadline), deadline + Duration::from_secs(1)));
+        assert!(request_is_expired(
+            Some(deadline),
+            deadline + Duration::from_secs(1)
+        ));
     }
 
     #[test]
     fn bounded_telegram_queue_rejects_full_without_blocking() {
         let (tx, rx) = mpsc::sync_channel(1);
         try_enqueue(&tx, test_request()).expect("first request fits");
-        assert_eq!(try_enqueue(&tx, test_request()), Err(TelegramQueueError::Full));
+        assert_eq!(
+            try_enqueue(&tx, test_request()),
+            Err(TelegramQueueError::Full)
+        );
         assert!(rx.try_recv().is_ok());
         try_enqueue(&tx, test_request()).expect("capacity is available after receive");
     }
@@ -682,19 +694,11 @@ mod tests {
             TgError::Network(_)
         ));
         assert!(matches!(
-            classify_response_failure(
-                reqwest::StatusCode::OK,
-                "missing response body",
-                "token",
-            ),
+            classify_response_failure(reqwest::StatusCode::OK, "missing response body", "token",),
             TgError::Network(_)
         ));
         assert!(matches!(
-            classify_response_failure(
-                reqwest::StatusCode::BAD_REQUEST,
-                "photo rejected",
-                "token",
-            ),
+            classify_response_failure(reqwest::StatusCode::BAD_REQUEST, "photo rejected", "token",),
             TgError::Rejected(_)
         ));
         assert!(matches!(
