@@ -365,7 +365,8 @@ fn check_response(resp: reqwest::blocking::Response, token: &str) -> Result<(), 
         if value.get("ok").and_then(|v| v.as_bool()) == Some(true) {
             return Ok(());
         }
-        if value.get("error_code").and_then(Value::as_u64) == Some(429) {
+        let api_error_code = value.get("error_code").and_then(Value::as_u64);
+        if api_error_code == Some(429) {
             // Отсутствующий/битый retry_after не превращает rate limit
             // в обычный отказ фото: fallback вторым сообщением был бы спамом.
             let retry_after =
@@ -376,13 +377,29 @@ fn check_response(resp: reqwest::blocking::Response, token: &str) -> Result<(), 
             .get("description")
             .and_then(|v| v.as_str())
             .unwrap_or("Telegram отклонил запрос");
-        return Err(classify_response_failure(status, desc, token));
+        return Err(classify_response_failure(
+            response_error_status(status, api_error_code),
+            desc,
+            token,
+        ));
     }
 
     // 2xx без JSON означает неизвестный результат доставки; 5xx — временный
     // сбой сервера. В обоих случаях не отправляем второй вариант сообщения.
     let message = format!("Telegram вернул HTTP {} без корректного JSON-ответа", status.as_u16());
     Err(classify_response_failure(status, &message, token))
+}
+
+/// Bot API возвращает собственный `error_code`; используем его даже если
+/// промежуточный прокси/шлюз неожиданно завернул ошибку в HTTP 2xx.
+fn response_error_status(
+    http_status: reqwest::StatusCode,
+    api_error_code: Option<u64>,
+) -> reqwest::StatusCode {
+    api_error_code
+        .and_then(|code| u16::try_from(code).ok())
+        .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+        .unwrap_or(http_status)
 }
 
 /// Обычный 4xx — явный отказ API: для фото допустим текстовый fallback.
@@ -632,6 +649,26 @@ mod tests {
         assert!(TgError::Network("offline".into()).is_retryable());
         assert!(TgError::RateLimited(30).is_retryable());
         assert!(!TgError::Rejected("invalid chat id".into()).is_retryable());
+    }
+
+    #[test]
+    fn telegram_api_error_code_overrides_misleading_http_success() {
+        assert_eq!(
+            response_error_status(reqwest::StatusCode::OK, Some(400)),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            response_error_status(reqwest::StatusCode::OK, Some(401)),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            response_error_status(reqwest::StatusCode::OK, None),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            response_error_status(reqwest::StatusCode::OK, Some(u64::MAX)),
+            reqwest::StatusCode::OK
+        );
     }
 
     #[test]
