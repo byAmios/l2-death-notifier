@@ -437,6 +437,9 @@ pub struct TestDisconnectEvent {
 pub struct MonitorConfig {
     pub token: String,
     pub chat_id: String,
+    /// Увеличивается только после успешного сохранения Telegram-реквизитов.
+    /// Позволяет повторить тревогу, остановленную из-за постоянного 4xx API.
+    pub telegram_config_revision: u64,
     /// Ручная область сканирования, привязанная к окну: доли от текущего
     /// размера клиента (None = авто-поиск в левом верхнем углу).
     pub scan_region: Option<ScanRegion>,
@@ -465,6 +468,7 @@ impl Default for MonitorConfig {
         Self {
             token: String::new(),
             chat_id: String::new(),
+            telegram_config_revision: 0,
             scan_region: None,
             hp_region: None,
             enable_disconnect_detection: true,
@@ -1097,6 +1101,7 @@ impl ClientState {
         &mut self,
         request_id: u64,
         ok: bool,
+        retryable: bool,
         retry_after: Option<u64>,
         now: Instant,
     ) -> bool {
@@ -1109,7 +1114,7 @@ impl ClientState {
         let attempts = pending.attempts;
         let expired = killer_followup_expired(pending, now);
         pending.request_id = None;
-        if ok || expired || attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
+        if ok || expired || !retryable || attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
             self.killer_followup_pending = None;
         } else {
             pending.next_retry =
@@ -1411,11 +1416,11 @@ fn suppress_alert(
     ));
 }
 
-/// Предикат «смерть к отправке»: защёлка не висит, удержания по окну
-/// «Воскрешение» нет, подтверждения Telegram не ждём, взвод есть (или
-/// повтор). Вынесено из `death_due_now` для юнит-тестов.
+/// Предикат «смерть к отправке»: новая тревога не защёлкнута либо
+/// уже назначен повтор неудачной доставки; удержание по окну «Воскрешение»
+/// и ожидающий ACK всегда блокируют слияние с дисконнектом.
 fn death_state_due(st: &ClientState) -> bool {
-    !st.death_latched
+    (!st.death_latched || st.retry_pending)
         // Зависшая смерть (окно «Воскрешение» не подтверждено) не считается
         // «смертью к отправке»: дисконнект в этом случае уходит отдельно.
         && !st.death_hold
@@ -1980,6 +1985,10 @@ fn client_statuses(
                         MonitorState::AlertSendFailed,
                         "Ошибка отправки — повтор".into(),
                     ),
+                    Some(s) if s.last_ack_ok == Some(false) => (
+                        MonitorState::AlertSendFailed,
+                        "Telegram отклонил отправку — проверьте настройки".into(),
+                    ),
                     Some(s) if !s.armed => {
                         if s.last_ack_ok == Some(true) {
                             (MonitorState::AlertSent, "Уведомление отправлено".into())
@@ -2016,8 +2025,36 @@ fn client_statuses(
         .collect()
 }
 
+/// После успешного сохранения новых Telegram-реквизитов повторяет
+/// терминально отклонённые LiveAlert/Disconnect. Временные ошибки уже имеют
+/// собственный backoff и здесь не затрагиваются.
+fn requeue_terminal_telegram_failures(
+    states: &mut HashMap<usize, ClientState>,
+    now: Instant,
+) {
+    for st in states.values_mut() {
+        if st.last_ack_ok == Some(false) && !st.retry_pending && !st.awaiting_ack {
+            st.retry_pending = true;
+            st.attempts = 0;
+            st.next_retry = Some(now);
+            st.last_ack_ok = None;
+            st.last_error = None;
+        }
+        if st.disconnect_last_error.is_some()
+            && !st.disconnect_retry_pending
+            && !st.disconnect_awaiting
+        {
+            st.disconnect_retry_pending = true;
+            st.disconnect_attempts = 0;
+            st.disconnect_next_retry = Some(now);
+            st.disconnect_last_error = None;
+        }
+    }
+}
+
 struct MonitorEngine {
     states: HashMap<usize, ClientState>,
+    last_telegram_config_revision: u64,
     /// Кулдаун тестовой «смерти»: отдельное состояние, не смешивается с окнами.
     test_state: Option<ClientState>,
     /// Момент, после которого тест можно запускать снова (ставится после
@@ -2097,6 +2134,7 @@ pub fn spawn_monitor(
             };
             let mut engine = MonitorEngine {
                 states: HashMap::new(),
+                last_telegram_config_revision: 0,
                 test_state: None,
                 test_cooldown_until: None,
                 last_test_event: None,
@@ -2413,6 +2451,7 @@ impl MonitorEngine {
                 ok: false,
                 error: Some(error.user_message().to_string()),
                 retry_after: None,
+                retryable: false,
                 notify_monitor: false,
                 client_key: None,
             }));
@@ -2439,15 +2478,24 @@ impl MonitorEngine {
                         st.last_ack_ok = Some(true);
                         st.mark_live_alert_delivered(now);
                     } else {
-                        st.retry_pending = true;
                         st.last_ack_ok = Some(false);
-                        let attempts = st.attempts.max(1);
-                        st.next_retry = Some(now + retry_delay(res.retry_after, attempts));
-                        st.last_error = Some(
-                            res.error
-                                .clone()
-                                .unwrap_or_else(|| "неизвестная ошибка Telegram".into()),
-                        );
+                        let error = res
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "неизвестная ошибка Telegram".into());
+                        st.last_error = Some(error);
+                        if res.retryable {
+                            st.retry_pending = true;
+                            let attempts = st.attempts.max(1);
+                            st.next_retry = Some(now + retry_delay(res.retry_after, attempts));
+                        } else {
+                            // 4xx (например, неверный токен/Chat ID) не исправятся
+                            // повтором. Защёлка остаётся до сохранения новых данных
+                            // или восстановления персонажа.
+                            st.retry_pending = false;
+                            st.attempts = 0;
+                            st.next_retry = None;
+                        }
                     }
                 }
                 (TgKind::KillerFollowUp, Some(hwnd)) => {
@@ -2459,11 +2507,22 @@ impl MonitorEngine {
                         .as_ref()
                         .map(|pending| pending.attempts)
                         .unwrap_or(0);
-                    if !st.apply_killer_followup_ack(res.id, res.ok, res.retry_after, now) {
+                    if !st.apply_killer_followup_ack(
+                        res.id,
+                        res.ok,
+                        res.retryable,
+                        res.retry_after,
+                        now,
+                    ) {
                         continue;
                     }
                     if res.ok {
                         eprintln!("[OCR] killer follow-up delivered (hwnd 0x{:X})", hwnd);
+                    } else if !res.retryable {
+                        eprintln!(
+                            "[OCR] killer follow-up rejected by Telegram; not retrying without new data (hwnd 0x{:X})",
+                            hwnd
+                        );
                     } else if attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
                         eprintln!(
                             "[OCR] killer follow-up stopped after {} attempts (hwnd 0x{:X})",
@@ -2498,15 +2557,21 @@ impl MonitorEngine {
                             st.last_error = None;
                             st.last_ack_ok = Some(true);
                         } else {
-                            st.retry_pending = true;
                             st.last_ack_ok = Some(false);
-                            let attempts = st.attempts.max(1);
-                            st.next_retry = Some(now + retry_delay(res.retry_after, attempts));
                             st.last_error = Some(
                                 res.error
                                     .clone()
                                     .unwrap_or_else(|| "неизвестная ошибка Telegram".into()),
                             );
+                            if res.retryable {
+                                st.retry_pending = true;
+                                let attempts = st.attempts.max(1);
+                                st.next_retry = Some(now + retry_delay(res.retry_after, attempts));
+                            } else {
+                                st.retry_pending = false;
+                                st.attempts = 0;
+                                st.next_retry = None;
+                            }
                         }
                     }
                     if ok {
@@ -2532,20 +2597,30 @@ impl MonitorEngine {
                         st.last_alert_at = Some(now);
                         eprintln!("[DISCONNECT] delivered (hwnd 0x{:X})", hwnd);
                     } else {
-                        st.disconnect_retry_pending = true;
-                        let attempts = st.disconnect_attempts.max(1);
-                        let delay = retry_delay(res.retry_after, attempts);
-                        let secs = delay.as_secs();
                         let err = res
                             .error
                             .clone()
                             .unwrap_or_else(|| "неизвестная ошибка Telegram".into());
-                        st.disconnect_next_retry = Some(now + delay);
                         st.disconnect_last_error = Some(err.clone());
-                        eprintln!(
-                            "[DISCONNECT] delivery failed (hwnd 0x{:X}): {err} — retry in {secs}s",
-                            hwnd
-                        );
+                        if res.retryable {
+                            st.disconnect_retry_pending = true;
+                            let attempts = st.disconnect_attempts.max(1);
+                            let delay = retry_delay(res.retry_after, attempts);
+                            st.disconnect_next_retry = Some(now + delay);
+                            eprintln!(
+                                "[DISCONNECT] delivery failed (hwnd 0x{:X}): {err} — retry in {}s",
+                                hwnd,
+                                delay.as_secs()
+                            );
+                        } else {
+                            st.disconnect_retry_pending = false;
+                            st.disconnect_attempts = 0;
+                            st.disconnect_next_retry = None;
+                            eprintln!(
+                                "[DISCONNECT] Telegram rejected request (hwnd 0x{:X}): {err} — not retrying until credentials are saved or dialog reappears",
+                                hwnd
+                            );
+                        }
                     }
                 }
                 (TgKind::TestDisconnect, Some(TEST_SENTINEL)) => {
@@ -2568,15 +2643,21 @@ impl MonitorEngine {
                             st.disconnect_next_retry = None;
                             st.disconnect_last_error = None;
                         } else {
-                            st.disconnect_retry_pending = true;
-                            let attempts = st.disconnect_attempts.max(1);
-                            st.disconnect_next_retry =
-                                Some(now + retry_delay(res.retry_after, attempts));
                             st.disconnect_last_error = Some(
                                 res.error
                                     .clone()
                                     .unwrap_or_else(|| "неизвестная ошибка Telegram".into()),
                             );
+                            if res.retryable {
+                                st.disconnect_retry_pending = true;
+                                let attempts = st.disconnect_attempts.max(1);
+                                st.disconnect_next_retry =
+                                    Some(now + retry_delay(res.retry_after, attempts));
+                            } else {
+                                st.disconnect_retry_pending = false;
+                                st.disconnect_attempts = 0;
+                                st.disconnect_next_retry = None;
+                            }
                         }
                     }
                     if ok {
@@ -3350,6 +3431,10 @@ impl MonitorEngine {
             }
         }
         let cfg = self.shared.lock().map(|c| c.clone()).unwrap_or_default();
+        if cfg.telegram_config_revision != self.last_telegram_config_revision {
+            self.last_telegram_config_revision = cfg.telegram_config_revision;
+            requeue_terminal_telegram_failures(&mut self.states, now);
+        }
         // Сетевые повторы KillerFollowUp используют сохранённый текст и не
         // зависят от повторного захвата/распознавания чата. Состояние остаётся
         // живым даже если окно клиента временно исчезло.
@@ -3829,6 +3914,13 @@ impl MonitorEngine {
                         "HP ниже 15% — ожидание окна «Воскрешение»".to_string(),
                     )
                 }
+                Some(s) if s.last_ack_ok == Some(false) && !s.retry_pending => {
+                    extra = "Telegram отклонил запрос. Проверьте токен и Chat ID; после сохранения настроек монитор повторит отправку.".into();
+                    (
+                        Severity::Danger,
+                        "HP ниже 15% — ошибка Telegram".to_string(),
+                    )
+                }
                 Some(s) if s.retry_pending => {
                     let wait = s
                         .next_retry
@@ -3896,7 +3988,7 @@ impl MonitorEngine {
         let state = if hp < HP_ALERT_PERCENT {
             match st {
                 Some(s) if s.awaiting_ack => MonitorState::SendingAlert,
-                Some(s) if s.retry_pending => MonitorState::AlertSendFailed,
+                Some(s) if s.retry_pending || s.last_ack_ok == Some(false) => MonitorState::AlertSendFailed,
                 Some(s) if !s.armed => {
                     if s.last_ack_ok == Some(true) {
                         MonitorState::AlertSent
@@ -3939,6 +4031,47 @@ mod tests {
             photo: None,
             expires_at: None,
         }
+    }
+
+    #[test]
+    fn saved_telegram_credentials_requeue_terminal_delivery_failures() {
+        let now = Instant::now();
+        let mut state = ClientState::new();
+        state.armed = false;
+        state.death_latched = true;
+        state.last_ack_ok = Some(false);
+        state.last_error = Some("invalid token".into());
+        state.disconnect_armed = false;
+        state.disconnect_last_error = Some("invalid chat id".into());
+        let mut states = HashMap::from([(0x1234, state)]);
+
+        requeue_terminal_telegram_failures(&mut states, now);
+
+        let state = states.get(&0x1234).unwrap();
+        assert!(state.retry_pending);
+        assert_eq!(state.next_retry, Some(now));
+        assert!(state.death_latched, "the retry is allowed through the explicit retry_due path");
+        assert_eq!(state.last_ack_ok, None);
+        assert_eq!(state.last_error, None);
+        assert!(state.disconnect_retry_pending);
+        assert_eq!(state.disconnect_next_retry, Some(now));
+        assert_eq!(state.disconnect_last_error, None);
+    }
+
+    #[test]
+    fn killer_followup_permanent_rejection_is_not_retried() {
+        let now = Instant::now();
+        let mut state = ClientState::new();
+        state.killer_followup_pending = Some(KillerFollowUpPending {
+            text: "Убийца: Player".into(),
+            created: now,
+            request_id: Some(42),
+            attempts: 1,
+            next_retry: None,
+        });
+
+        assert!(state.apply_killer_followup_ack(42, false, false, None, now));
+        assert!(state.killer_followup_pending.is_none());
     }
 
     #[test]
@@ -4836,14 +4969,14 @@ mod tests {
             next_retry: None,
         });
 
-        assert!(!st.apply_killer_followup_ack(40, false, None, now));
+        assert!(!st.apply_killer_followup_ack(40, false, true, None, now));
         assert_eq!(
             st.killer_followup_pending.as_ref().unwrap().request_id,
             Some(41),
             "stale ACK must not change the active request"
         );
 
-        assert!(st.apply_killer_followup_ack(41, false, Some(30), now));
+        assert!(st.apply_killer_followup_ack(41, false, true, Some(30), now));
         let pending = st.killer_followup_pending.as_ref().unwrap();
         assert_eq!(pending.text, text, "retry keeps the exact recognized text");
         assert!(pending.request_id.is_none());
@@ -4856,11 +4989,12 @@ mod tests {
         assert!(st.apply_killer_followup_ack(
             42,
             true,
+            false,
             None,
             now + Duration::from_secs(30)
         ));
         assert!(st.killer_followup_pending.is_none());
-        assert!(!st.apply_killer_followup_ack(42, true, None, now));
+        assert!(!st.apply_killer_followup_ack(42, true, false, None, now));
     }
 
     #[test]
@@ -4900,7 +5034,7 @@ mod tests {
             next_retry: None,
         });
 
-        assert!(st.apply_killer_followup_ack(99, false, None, now));
+        assert!(st.apply_killer_followup_ack(99, false, true, None, now));
         assert!(st.killer_followup_pending.is_none());
     }
 
@@ -5406,7 +5540,13 @@ mod tests {
             "взвод без защёлки — смерть к отправке"
         );
         st.death_latched = true;
-        assert!(!death_state_due(&st), "защёлка блокирует");
+        assert!(!death_state_due(&st), "защёлка блокирует новую тревогу");
+        st.retry_pending = true;
+        assert!(
+            death_state_due(&st),
+            "назначенный повтор должен объединяться с новым дисконнектом, а не создавать дубликат"
+        );
+        st.retry_pending = false;
         st.death_latched = false;
         st.death_hold = true;
         assert!(

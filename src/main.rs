@@ -53,6 +53,7 @@ fn main() {
     let shared = Arc::new(Mutex::new(MonitorConfig {
         token: startup.token.clone(),
         chat_id: startup.chat_id.clone(),
+        telegram_config_revision: 0,
         scan_region: startup.scan_region.clone(),
         hp_region: startup.hp_region,
         enable_disconnect_detection: startup.enable_disconnect_detection,

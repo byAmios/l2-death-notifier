@@ -99,6 +99,9 @@ pub struct TelegramResult {
     pub ok: bool,
     pub error: Option<String>,
     pub retry_after: Option<u64>,
+    /// False for permanent API rejections and expired requests; true only
+    /// when retrying can plausibly succeed without changing request data.
+    pub retryable: bool,
     pub notify_monitor: bool,
     pub client_key: Option<usize>,
 }
@@ -116,6 +119,9 @@ pub fn spawn_telegram_worker(
             let client = reqwest::blocking::Client::builder()
                 .connect_timeout(Duration::from_secs(8))
                 .timeout(Duration::from_secs(35))
+                // Bot token находится в URL-пути. Не следуем редиректам,
+                // иначе сторонний адрес мог бы получить токен в новом запросе.
+                .redirect(reqwest::redirect::Policy::none())
                 .user_agent("L2DeathNotifier/1.0 (Rust)")
                 .build();
             let client = match client {
@@ -129,6 +135,7 @@ pub fn spawn_telegram_worker(
                             ok: false,
                             error: Some(format!("Не удалось инициализировать сеть: {e}")),
                             retry_after: None,
+                            retryable: false,
                             notify_monitor: req.notify_monitor,
                             client_key: req.client_key,
                         };
@@ -155,11 +162,12 @@ pub fn spawn_telegram_worker(
                 } else {
                     send_request(&client, &req)
                 };
-                let (ok, error, retry_after) = match outcome {
-                    Ok(()) => (true, None, None),
+                let (ok, error, retry_after, retryable) = match outcome {
+                    Ok(()) => (true, None, None, false),
                     Err(error) => {
                         let retry_after = error.retry_after();
-                        (false, Some(error.into_message()), retry_after)
+                        let retryable = error.is_retryable();
+                        (false, Some(error.into_message()), retry_after, retryable)
                     }
                 };
                 let result = TelegramResult {
@@ -168,6 +176,7 @@ pub fn spawn_telegram_worker(
                     ok,
                     error,
                     retry_after,
+                    retryable,
                     notify_monitor: req.notify_monitor,
                     client_key: req.client_key,
                 };
@@ -252,6 +261,10 @@ impl TgError {
             TgError::RateLimited(seconds) => Some(*seconds),
             TgError::Network(_) | TgError::Rejected(_) => None,
         }
+    }
+
+    fn is_retryable(&self) -> bool {
+        matches!(self, TgError::Network(_) | TgError::RateLimited(_))
     }
 }
 
@@ -352,7 +365,8 @@ fn check_response(resp: reqwest::blocking::Response, token: &str) -> Result<(), 
         if value.get("ok").and_then(|v| v.as_bool()) == Some(true) {
             return Ok(());
         }
-        if value.get("error_code").and_then(Value::as_u64) == Some(429) {
+        let api_error_code = value.get("error_code").and_then(Value::as_u64);
+        if status.as_u16() == 429 || api_error_code == Some(429) {
             // Отсутствующий/битый retry_after не превращает rate limit
             // в обычный отказ фото: fallback вторым сообщением был бы спамом.
             let retry_after =
@@ -363,13 +377,29 @@ fn check_response(resp: reqwest::blocking::Response, token: &str) -> Result<(), 
             .get("description")
             .and_then(|v| v.as_str())
             .unwrap_or("Telegram отклонил запрос");
-        return Err(classify_response_failure(status, desc, token));
+        return Err(classify_response_failure(
+            response_error_status(status, api_error_code),
+            desc,
+            token,
+        ));
     }
 
     // 2xx без JSON означает неизвестный результат доставки; 5xx — временный
     // сбой сервера. В обоих случаях не отправляем второй вариант сообщения.
     let message = format!("Telegram вернул HTTP {} без корректного JSON-ответа", status.as_u16());
     Err(classify_response_failure(status, &message, token))
+}
+
+/// Bot API возвращает собственный `error_code`; используем его даже если
+/// промежуточный прокси/шлюз неожиданно завернул ошибку в HTTP 2xx.
+fn response_error_status(
+    http_status: reqwest::StatusCode,
+    api_error_code: Option<u64>,
+) -> reqwest::StatusCode {
+    api_error_code
+        .and_then(|code| u16::try_from(code).ok())
+        .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+        .unwrap_or(http_status)
 }
 
 /// Обычный 4xx — явный отказ API: для фото допустим текстовый fallback.
@@ -564,8 +594,8 @@ pub fn msg_test_disconnect_caption(info: &TestDisconnectInfo) -> String {
 mod tests {
     use super::{
         classify_response_failure, encode_frame_jpeg, parse_retry_after, request_is_expired,
-        try_enqueue, RawFrame, TgError, TelegramQueueError, TelegramRequest, TgKind,
-        DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC,
+        response_error_status, try_enqueue, RawFrame, TgError, TelegramQueueError,
+        TelegramRequest, TgKind, DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC,
     };
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -611,6 +641,33 @@ mod tests {
         assert_eq!(
             try_enqueue(&tx, test_request()),
             Err(TelegramQueueError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn telegram_errors_distinguish_permanent_rejections_from_transient_failures() {
+        assert!(TgError::Network("offline".into()).is_retryable());
+        assert!(TgError::RateLimited(30).is_retryable());
+        assert!(!TgError::Rejected("invalid chat id".into()).is_retryable());
+    }
+
+    #[test]
+    fn telegram_api_error_code_overrides_misleading_http_success() {
+        assert_eq!(
+            response_error_status(reqwest::StatusCode::OK, Some(400)),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            response_error_status(reqwest::StatusCode::OK, Some(401)),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            response_error_status(reqwest::StatusCode::OK, None),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            response_error_status(reqwest::StatusCode::OK, Some(u64::MAX)),
+            reqwest::StatusCode::OK
         );
     }
 

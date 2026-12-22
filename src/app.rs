@@ -588,6 +588,9 @@ impl L2NotifierApp {
                 // Все поля записаны одной атомарной заменой; применяем значения
                 // к фоновому монитору только после полного успеха.
                 self.sync_config();
+                if let Ok(mut cfg) = self.shared.lock() {
+                    cfg.telegram_config_revision = cfg.telegram_config_revision.wrapping_add(1);
+                }
             }
             Err(err) => {
                 self.save_feedback = Some(SaveOutcome { ok: false, text: err });
