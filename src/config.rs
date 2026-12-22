@@ -228,10 +228,7 @@ pub fn save_settings_with_interval(
 
 /// Сохраняет минимальный интервал между тревогами (сек) в config.json, ключ
 /// `"MinAlertIntervalSec"`, не трогая остальные ключи (BotToken, ChatId и прочее).
-pub fn save_min_alert_interval(
-    sec: u32,
-    current_source: Option<&Path>,
-) -> Result<PathBuf, String> {
+pub fn save_min_alert_interval(sec: u32, current_source: Option<&Path>) -> Result<PathBuf, String> {
     let path = match current_source {
         Some(p) => p.to_path_buf(),
         None => default_config_path()?,
@@ -246,8 +243,8 @@ pub fn save_min_alert_interval(
 fn write_min_alert_interval(path: &Path, sec: u32) -> Result<(), String> {
     let mut root = if path.exists() {
         let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
         match value {
             serde_json::Value::Object(map) => map,
             _ => return Err("ожидался JSON-объект в корне файла".to_string()),
@@ -271,8 +268,8 @@ fn write_min_alert_interval(path: &Path, sec: u32) -> Result<(), String> {
 fn write_enable_killer_ocr(path: &Path, enabled: bool) -> Result<(), String> {
     let mut root = if path.exists() {
         let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
         match value {
             serde_json::Value::Object(map) => map,
             _ => return Err("ожидался JSON-объект в корне файла".to_string()),
@@ -377,8 +374,7 @@ fn default_config_path() -> Result<PathBuf, String> {
     Ok(dir.join("config.json"))
 }
 
-static NEXT_TEMP_FILE_ID: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static NEXT_TEMP_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Строит уникальное имя временного файла в той же папке, что и цель.
 /// PID различает параллельные процессы/сеансы Windows, sequence — параллельные
@@ -432,8 +428,8 @@ fn write_settings_with_interval(
 ) -> Result<(), String> {
     let mut root = if path.exists() {
         let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
         match value {
             serde_json::Value::Object(map) => map,
             _ => return Err("ожидался JSON-объект в корне файла".to_string()),
@@ -468,8 +464,8 @@ fn write_settings_with_interval(
 fn write_hp_region(path: &Path, region: Option<&HudRegion>) -> Result<(), String> {
     let mut root = if path.exists() {
         let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
         match value {
             serde_json::Value::Object(map) => map,
             _ => return Err("ожидался JSON-объект в корне файла".to_string()),
@@ -504,8 +500,8 @@ fn write_hp_region(path: &Path, region: Option<&HudRegion>) -> Result<(), String
 fn write_scan_region(path: &Path, region: Option<&ScanRegion>) -> Result<(), String> {
     let mut root = if path.exists() {
         let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
         match value {
             serde_json::Value::Object(map) => map,
             _ => return Err("ожидался JSON-объект в корне файла".to_string()),
@@ -552,8 +548,8 @@ fn write_scan_region(path: &Path, region: Option<&ScanRegion>) -> Result<(), Str
 fn write_chat_region(path: &Path, region: Option<&ScanRegion>) -> Result<(), String> {
     let mut root = if path.exists() {
         let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
         match value {
             serde_json::Value::Object(map) => map,
             _ => return Err("ожидался JSON-объект в корне файла".to_string()),
@@ -597,8 +593,8 @@ fn write_chat_region(path: &Path, region: Option<&ScanRegion>) -> Result<(), Str
 fn write_ocr_language(path: &Path, lang: &str) -> Result<(), String> {
     let mut root = if path.exists() {
         let text = std::fs::read_to_string(path).map_err(|e| format!("ошибка чтения: {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("файл повреждён (некорректный JSON): {e}"))?;
         match value {
             serde_json::Value::Object(map) => map,
             _ => return Err("ожидался JSON-объект в корне файла".to_string()),
@@ -731,8 +727,16 @@ fn read_config(path: &Path) -> Option<StartupConfig> {
         .unwrap_or("Авто")
         .to_string();
 
-    let token = if token.starts_with("PUT_") { String::new() } else { token };
-    let chat_id = if chat_id.starts_with("PUT_") { String::new() } else { chat_id };
+    let token = if token.starts_with("PUT_") {
+        String::new()
+    } else {
+        token
+    };
+    let chat_id = if chat_id.starts_with("PUT_") {
+        String::new()
+    } else {
+        chat_id
+    };
 
     Some(StartupConfig {
         token,
@@ -753,11 +757,8 @@ mod tests {
     use super::*;
 
     fn temp_config(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "l2dn-config-test-{}-{}",
-            std::process::id(),
-            name
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("l2dn-config-test-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("config.json")
@@ -836,13 +837,15 @@ mod tests {
         ];
         for json in invalid {
             let value: serde_json::Value = serde_json::from_str(json).unwrap();
-            assert!(parse_hp_region(&value).is_none(), "accepted invalid region: {json}");
+            assert!(
+                parse_hp_region(&value).is_none(),
+                "accepted invalid region: {json}"
+            );
         }
 
-        let valid: serde_json::Value = serde_json::from_str(
-            r#"{"HpRegion":{"X":2147483647,"Y":-2147483648,"W":200,"H":50}}"#,
-        )
-        .unwrap();
+        let valid: serde_json::Value =
+            serde_json::from_str(r#"{"HpRegion":{"X":2147483647,"Y":-2147483648,"W":200,"H":50}}"#)
+                .unwrap();
         assert_eq!(
             parse_hp_region(&valid),
             Some(HudRegion {
@@ -861,7 +864,10 @@ mod tests {
         let b = atomic_temp_path(path, 100, 2).unwrap();
         let c = atomic_temp_path(path, 101, 1).unwrap();
 
-        assert_ne!(a, b, "parallel writes in one process need distinct temp files");
+        assert_ne!(
+            a, b,
+            "parallel writes in one process need distinct temp files"
+        );
         assert_ne!(a, c, "different processes need distinct temp files");
         assert_ne!(b, c, "PID and sequence together identify a temp file");
         assert_eq!(
@@ -932,7 +938,15 @@ mod tests {
         let cfg = read_config(&path).unwrap();
         assert_eq!(cfg.token, "999:NEW");
         assert_eq!(cfg.chat_id, "-100777");
-        assert_eq!(cfg.hp_region, Some(HudRegion { x: 10, y: 20, w: 200, h: 40 }));
+        assert_eq!(
+            cfg.hp_region,
+            Some(HudRegion {
+                x: 10,
+                y: 20,
+                w: 200,
+                h: 40
+            })
+        );
         assert!(cfg.scan_region.is_none());
         cleanup(&path);
     }
@@ -941,16 +955,41 @@ mod tests {
     fn writes_and_removes_hp_region() {
         let path = temp_config("region");
         // Без области: файла нет -> создаётся только с HpRegion, учётные данные не теряются.
-        write_hp_region(&path, Some(&HudRegion { x: 5, y: 7, w: 300, h: 50 })).unwrap();
+        write_hp_region(
+            &path,
+            Some(&HudRegion {
+                x: 5,
+                y: 7,
+                w: 300,
+                h: 50,
+            }),
+        )
+        .unwrap();
         let cfg = read_config(&path).unwrap();
         assert!(cfg.token.is_empty() && cfg.chat_id.is_empty());
-        assert_eq!(cfg.hp_region, Some(HudRegion { x: 5, y: 7, w: 300, h: 50 }));
+        assert_eq!(
+            cfg.hp_region,
+            Some(HudRegion {
+                x: 5,
+                y: 7,
+                w: 300,
+                h: 50
+            })
+        );
 
         // Сохранение учётных данных не затирает область.
         write_config(&path, "42:QQ", "777").unwrap();
         let cfg = read_config(&path).unwrap();
         assert_eq!(cfg.token, "42:QQ");
-        assert_eq!(cfg.hp_region, Some(HudRegion { x: 5, y: 7, w: 300, h: 50 }));
+        assert_eq!(
+            cfg.hp_region,
+            Some(HudRegion {
+                x: 5,
+                y: 7,
+                w: 300,
+                h: 50
+            })
+        );
 
         // Сброс области (None) убирает ключ, но оставляет остальное.
         write_hp_region(&path, None).unwrap();
@@ -1065,15 +1104,7 @@ mod tests {
 
     #[test]
     fn scan_region_from_px_clips_negative_origin_to_actual_intersection() {
-        let region = ScanRegion::from_px(
-            640,
-            480,
-            -10,
-            -5,
-            100,
-            50,
-            "Lineage II",
-        );
+        let region = ScanRegion::from_px(640, 480, -10, -5, 100, 50, "Lineage II");
         assert!(region.fractions_valid());
         assert_eq!(region.to_px(640, 480), (0, 0, 90, 45));
     }
@@ -1100,15 +1131,7 @@ mod tests {
 
     #[test]
     fn scan_region_from_px_clips_size_to_client_bounds() {
-        let region = ScanRegion::from_px(
-            640,
-            480,
-            600,
-            450,
-            100,
-            100,
-            "Lineage II",
-        );
+        let region = ScanRegion::from_px(640, 480, 600, 450, 100, 100, "Lineage II");
         assert!(region.fractions_valid());
         let (x, y, w, h) = region.to_px(640, 480);
         assert!(x >= 0 && y >= 0);
@@ -1121,11 +1144,7 @@ mod tests {
     fn killer_ocr_keys_default_when_missing_and_roundtrip() {
         let path = temp_config("ocr-keys");
         // Ключи отсутствуют: EnableKillerOcr = false, ChatRegion = None.
-        std::fs::write(
-            &path,
-            r#"{"BotToken":"1:A","ChatId":"2"}"#,
-        )
-        .unwrap();
+        std::fs::write(&path, r#"{"BotToken":"1:A","ChatId":"2"}"#).unwrap();
         let cfg = read_config(&path).unwrap();
         assert!(!cfg.enable_killer_ocr);
         assert!(cfg.chat_region.is_none());
@@ -1148,7 +1167,10 @@ mod tests {
         assert_eq!(value["BotToken"], "1:A");
         let cfg = read_config(&path).unwrap();
         assert!(cfg.enable_killer_ocr);
-        let cr = cfg.chat_region.clone().expect("область чата должна загрузиться");
+        let cr = cfg
+            .chat_region
+            .clone()
+            .expect("область чата должна загрузиться");
         assert_eq!(cr.window_title, "Lineage II");
         assert!((cr.rel_h - 0.25).abs() < 1e-9);
 
