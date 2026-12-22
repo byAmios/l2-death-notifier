@@ -1047,7 +1047,7 @@ impl L2NotifierApp {
         }
     }
 
-    /// Карточка «Область сканирования HP»: элементы управления или открытый редактор.
+    /// Карточка настройки детектора дисконнекта.
     fn disconnect_controls_card(&mut self, ui: &mut egui::Ui) {
         let mut toggle_clicked = false;
         card_frame().show(ui, |ui| {
@@ -1101,6 +1101,7 @@ impl L2NotifierApp {
         }
     }
 
+    /// Карточка «Область сканирования HP»: элементы управления или открытый редактор.
     fn region_card(&mut self, ui: &mut egui::Ui) {
         if self.region_editor.is_some() {
             self.region_editor_card(ui);
