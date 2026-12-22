@@ -5,7 +5,7 @@
 //! разворачивает главное окно, правая кнопка открывает меню с пунктами
 //! «Открыть окно» и «Выход из программы». На диск ничего не пишется.
 
-#![allow(non_snake_case, clippy::missing_safety_doc)]
+#![allow(non_snake_case, clippy::missing_safety_doc, clippy::upper_case_acronyms)]
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -15,9 +15,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use eframe::egui;
 use crate::monitor::{MonitorState, MonitorStatus};
 use crate::win;
+use eframe::egui;
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -326,18 +326,17 @@ pub fn presentation(token: &str, chat_id: &str, status: &MonitorStatus) -> TrayI
     if !telegram_configured(token, chat_id) {
         return TrayInfo {
             state: TrayState::Blue,
-            tooltip:
-                "L2 Death Notifier — Telegram не подключён: укажите токен бота и Chat ID"
-                    .to_string(),
+            tooltip: "L2 Death Notifier — Telegram не подключён: укажите токен бота и Chat ID"
+                .to_string(),
         };
     }
 
     let state = match status.state {
         MonitorState::Monitoring | MonitorState::AlertSent => TrayState::Green,
         MonitorState::Starting | MonitorState::HudNotFound => TrayState::Orange,
-        MonitorState::LowHpConfirming
-        | MonitorState::SendingAlert
-        | MonitorState::AlertArmed => TrayState::Pink,
+        MonitorState::LowHpConfirming | MonitorState::SendingAlert | MonitorState::AlertArmed => {
+            TrayState::Pink
+        }
         MonitorState::NoGameWindow | MonitorState::AlertSendFailed => TrayState::Red,
     };
     let headline = status.headline.trim();
@@ -939,10 +938,11 @@ mod tests {
     use super::*;
 
     fn status_for(state: MonitorState) -> MonitorStatus {
-        let mut status = MonitorStatus::default();
-        status.state = state;
-        status.headline = "Проверка статуса".to_string();
-        status
+        MonitorStatus {
+            state,
+            headline: "Проверка статуса".to_string(),
+            ..MonitorStatus::default()
+        }
     }
 
     #[test]
@@ -995,7 +995,11 @@ mod tests {
             assert_eq!(rgba.len(), 4096);
             // Углы прозрачные.
             assert_eq!(rgba[3], 0, "{state:?} top-left alpha");
-            assert_eq!(rgba[(31 * 32 + 31) * 4 + 3], 0, "{state:?} bottom-right alpha");
+            assert_eq!(
+                rgba[(31 * 32 + 31) * 4 + 3],
+                0,
+                "{state:?} bottom-right alpha"
+            );
             // Внутри круга есть непрозрачные цветные пиксели, отличные от белой линии.
             let o = (24 * 32 + 16) * 4;
             let pixel = [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]];
@@ -1003,7 +1007,7 @@ mod tests {
             base_pixels.push(pixel);
             // Белая линия пульса присутствует.
             let white = rgba
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|p| p[3] >= 200 && p[0] > 225 && p[1] > 225 && p[2] > 225)
                 .count();
             assert!(white >= 15, "{state:?}: белых пикселей {white}");
@@ -1020,7 +1024,10 @@ mod tests {
         assert!(green[1] > green[0], "зелёный должен быть зелёным");
         assert!(orange[0] > orange[2], "оранжевый должен быть тёплым");
         assert!(blue[2] > blue[0], "синий должен быть синим");
-        assert!(red[0] > red[1] && red[0] > red[2], "красный должен быть красным");
+        assert!(
+            red[0] > red[1] && red[0] > red[2],
+            "красный должен быть красным"
+        );
     }
 
     #[test]
