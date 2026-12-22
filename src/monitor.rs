@@ -102,10 +102,12 @@ fn state_should_retain(
     missing_streak: u32,
     awaiting_ack: bool,
     disconnect_awaiting: bool,
+    killer_followup_pending: bool,
 ) -> bool {
     window_present
         || missing_streak < PRUNE_SCANS
         || disconnect_awaiting
+        || killer_followup_pending
         || (awaiting_ack && missing_streak < PRUNE_SCANS * 10)
 }
 
@@ -127,6 +129,9 @@ const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
 const KILLER_OCR_TIMEOUT: Duration = Duration::from_secs(45);
 const KILLER_OCR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const KILLER_OCR_MAX_ATTEMPTS: u8 = 3;
+const KILLER_FOLLOWUP_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const KILLER_FOLLOWUP_MAX_ATTEMPTS: u8 = 3;
+const KILLER_FOLLOWUP_TTL: Duration = Duration::from_secs(2 * 60);
 static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static RESURRECTION_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -746,12 +751,28 @@ struct ClientState {
     /// Повторная попытка постановки Killer OCR после переполнения очереди/таймаута.
     killer_ocr_retry_at: Option<Instant>,
     killer_ocr_attempts: u8,
+    /// Уже распознанное имя убийцы, ожидающее отправки/подтверждения Telegram.
+    /// Храним текст, чтобы сетевой retry не зависел от повторного OCR чата.
+    killer_followup_pending: Option<KillerFollowUpPending>,
 }
 
 #[derive(Clone, Copy)]
 struct KillerOcrPending {
     request_id: u64,
     pid: u32,
+}
+
+struct KillerFollowUpPending {
+    text: String,
+    created: Instant,
+    request_id: Option<u64>,
+    /// Число попыток, реально принятых очередью Telegram.
+    attempts: u8,
+    next_retry: Option<Instant>,
+}
+
+fn killer_followup_expired(pending: &KillerFollowUpPending, now: Instant) -> bool {
+    now.saturating_duration_since(pending.created) > KILLER_FOLLOWUP_TTL
 }
 
 impl ClientState {
@@ -797,6 +818,7 @@ impl ClientState {
             killer_ocr_started_at: None,
             killer_ocr_retry_at: None,
             killer_ocr_attempts: 0,
+            killer_followup_pending: None,
         }
     }
 
@@ -882,6 +904,8 @@ impl ClientState {
             self.killer_ocr_started_at = None;
             self.killer_ocr_retry_at = None;
             self.killer_ocr_attempts = 0;
+            // Не переносим follow-up старого процесса на новый PID/HWND.
+            self.killer_followup_pending = None;
             self.last_hp_percent = None;
         }
         self.last_pid = pid;
@@ -940,6 +964,34 @@ impl ClientState {
         self.killer_ocr_started = false;
         self.killer_ocr_started_at = None;
         self.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+        true
+    }
+
+    /// Принимает подтверждение доставки сообщения с именем убийцы.
+    /// Устаревший ACK не меняет текущее состояние; ошибка планирует retry
+    /// того же текста, а не новый OCR.
+    fn apply_killer_followup_ack(
+        &mut self,
+        request_id: u64,
+        ok: bool,
+        retry_after: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        let Some(pending) = self.killer_followup_pending.as_mut() else {
+            return false;
+        };
+        if pending.request_id != Some(request_id) {
+            return false;
+        }
+        let attempts = pending.attempts;
+        let expired = killer_followup_expired(pending, now);
+        pending.request_id = None;
+        if ok || expired || attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
+            self.killer_followup_pending = None;
+        } else {
+            pending.next_retry =
+                Some(now + retry_delay(retry_after, u32::from(attempts)));
+        }
         true
     }
 
@@ -1015,6 +1067,7 @@ fn fire_alert(
         notify_monitor: true,
         client_key: Some(client_key),
         photo,
+        expires_at: None,
     };
     let queue_error = telegram::try_enqueue(tg_tx, req).err();
     let sent = queue_error.is_none();
@@ -1100,6 +1153,22 @@ fn killer_ocr_attempt_due(st: &ClientState, now: Instant) -> bool {
 fn schedule_killer_ocr_retry(st: &mut ClientState, now: Instant) {
     st.killer_ocr_attempts = st.killer_ocr_attempts.saturating_add(1);
     st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+}
+
+/// OCR завершился, но имя убийцы не найдено (например, строка чата ещё
+/// не успела обновиться). Разрешаем ограниченное число повторных снимков,
+/// не задерживая основное уведомление о смерти и не повторяя follow-up.
+fn schedule_killer_ocr_result_retry(st: &mut ClientState, now: Instant) -> bool {
+    if st.killer_ocr_attempts >= KILLER_OCR_MAX_ATTEMPTS {
+        // Все попытки исчерпаны: сохраняем started=true, чтобы больше
+        // не сканировать тот же эпизод смерти.
+        st.killer_ocr_started = true;
+        st.killer_ocr_retry_at = None;
+        return false;
+    }
+    st.killer_ocr_started = false;
+    st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
+    true
 }
 
 fn try_queue_killer_ocr(
@@ -1680,6 +1749,7 @@ fn fire_disconnect(
         notify_monitor: true,
         client_key: Some(client_key),
         photo,
+        expires_at: None,
     };
     let queue_error = telegram::try_enqueue(tg_tx, req).err();
     let sent = queue_error.is_none();
@@ -1917,7 +1987,7 @@ impl MonitorEngine {
                     name,
                     reason,
                 } => {
-                    self.handle_killer_response(hwnd, request_id, name, reason);
+                    self.handle_killer_response(hwnd, request_id, name, reason, now);
                     continue;
                 }
             };
@@ -2017,6 +2087,7 @@ impl MonitorEngine {
         request_id: u64,
         name: Option<String>,
         reason: Option<String>,
+        now: Instant,
     ) {
         let Some(st) = self.states.get_mut(&hwnd) else {
             return;
@@ -2046,36 +2117,130 @@ impl MonitorEngine {
 
         let Some(name) = name else {
             let reason = reason.unwrap_or_else(|| "причина неизвестна".into());
-            eprintln!("[OCR] убийца не определён ({reason})");
+            if schedule_killer_ocr_result_retry(st, now) {
+                eprintln!(
+                    "[OCR] убийца не определён ({reason}); повтор снимка через {} с (попытка {}/{})",
+                    KILLER_OCR_RETRY_INTERVAL.as_secs(),
+                    st.killer_ocr_attempts,
+                    KILLER_OCR_MAX_ATTEMPTS
+                );
+            } else {
+                eprintln!(
+                    "[OCR] убийца не определён ({reason}); исчерпаны {} попытки",
+                    KILLER_OCR_MAX_ATTEMPTS
+                );
+            }
             return;
         };
 
+        st.killer_followup_pending = Some(KillerFollowUpPending {
+            text: killer_follow_up_text(&name, pending.pid),
+            created: now,
+            request_id: None,
+            attempts: 0,
+            next_retry: Some(now),
+        });
         let cfg = self.shared.lock().map(|c| c.clone()).unwrap_or_default();
-        let token = cfg.token.trim().to_string();
-        let chat_id = cfg.chat_id.trim().to_string();
-        if token.is_empty() || chat_id.is_empty() {
-            eprintln!("[OCR] имя убийцы распознано, но follow-up не отправлен: не заданы токен бота или Chat ID");
+        self.try_send_killer_followup(hwnd, now, &cfg.token, &cfg.chat_id);
+    }
+
+    /// Отправляет уже распознанный текст убийцы. В отличие от OCR-повтора,
+    /// сетевой retry повторно использует тот же текст и не зависит от того,
+    /// осталась ли строка в чате игры.
+    fn try_send_killer_followup(
+        &mut self,
+        hwnd: usize,
+        now: Instant,
+        token: &str,
+        chat_id: &str,
+    ) {
+        let expired = self
+            .states
+            .get(&hwnd)
+            .and_then(|st| st.killer_followup_pending.as_ref())
+            .is_some_and(|pending| killer_followup_expired(pending, now));
+        if expired {
+            if let Some(st) = self.states.get_mut(&hwnd) {
+                st.killer_followup_pending = None;
+            }
+            eprintln!(
+                "[OCR] killer follow-up expired before delivery (hwnd 0x{:X})",
+                hwnd
+            );
             return;
         }
-        let request = TelegramRequest {
-            id: telegram::next_request_id(),
-            kind: TgKind::KillerFollowUp,
-            token,
-            chat_id,
-            text: killer_follow_up_text(&name, pending.pid),
-            notify_monitor: false,
-            client_key: None,
-            photo: None,
+
+        let Some(pending) = self
+            .states
+            .get(&hwnd)
+            .and_then(|st| st.killer_followup_pending.as_ref())
+        else {
+            return;
         };
-        let request_id = request.id;
-        if let Err(error) = telegram::try_enqueue(&self.tg_tx, request) {
-            let message = error.user_message().to_string();
-            eprintln!("[OCR] не удалось поставить follow-up об убийце в очередь Telegram: {message}");
+        if pending.request_id.is_some()
+            || pending.attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS
+            || pending.next_retry.is_some_and(|deadline| now < deadline)
+        {
+            return;
+        }
+
+        if token.trim().is_empty() || chat_id.trim().is_empty() {
+            if let Some(st) = self.states.get_mut(&hwnd) {
+                if let Some(pending) = st.killer_followup_pending.as_mut() {
+                    pending.next_retry = Some(now + Duration::from_secs(5));
+                }
+            }
+            return;
+        }
+
+        let request_id = telegram::next_request_id();
+        let request = TelegramRequest {
+            id: request_id,
+            kind: TgKind::KillerFollowUp,
+            token: token.trim().to_string(),
+            chat_id: chat_id.trim().to_string(),
+            text: pending.text.clone(),
+            notify_monitor: true,
+            client_key: Some(hwnd),
+            photo: None,
+            expires_at: Some(pending.created + KILLER_FOLLOWUP_TTL),
+        };
+        let enqueue_result = telegram::try_enqueue(&self.tg_tx, request);
+
+        let mut give_up = false;
+        if let Some(st) = self.states.get_mut(&hwnd) {
+            if let Some(pending) = st.killer_followup_pending.as_mut() {
+                match enqueue_result {
+                    Ok(()) => {
+                        pending.request_id = Some(request_id);
+                        pending.attempts = pending.attempts.saturating_add(1);
+                        pending.next_retry = None;
+                    }
+                    Err(telegram::TelegramQueueError::Full) => {
+                        // Очередь ещё не приняла запрос: это не сетевая попытка.
+                        // Повторяем до общего TTL, не расходуя лимит отправок.
+                        pending.next_retry = Some(now + KILLER_FOLLOWUP_RETRY_INTERVAL);
+                    }
+                    Err(telegram::TelegramQueueError::Disconnected) => {
+                        give_up = true;
+                    }
+                }
+            }
+            if give_up {
+                st.killer_followup_pending = None;
+            }
+        }
+
+        if let Err(error) = enqueue_result {
+            eprintln!(
+                "[OCR] не удалось поставить распознанного убийцу в очередь Telegram: {}",
+                error.user_message()
+            );
             let _ = self.ui_tx.send(UiEvent::Telegram(TelegramResult {
                 id: request_id,
                 kind: TgKind::KillerFollowUp,
                 ok: false,
-                error: Some(message),
+                error: Some(error.user_message().to_string()),
                 retry_after: None,
                 notify_monitor: false,
                 client_key: None,
@@ -2111,6 +2276,32 @@ impl MonitorEngine {
                             res.error
                                 .clone()
                                 .unwrap_or_else(|| "неизвестная ошибка Telegram".into()),
+                        );
+                    }
+                }
+                (TgKind::KillerFollowUp, Some(hwnd)) => {
+                    let Some(st) = self.states.get_mut(&hwnd) else {
+                        continue;
+                    };
+                    let attempts = st
+                        .killer_followup_pending
+                        .as_ref()
+                        .map(|pending| pending.attempts)
+                        .unwrap_or(0);
+                    if !st.apply_killer_followup_ack(res.id, res.ok, res.retry_after, now) {
+                        continue;
+                    }
+                    if res.ok {
+                        eprintln!("[OCR] killer follow-up delivered (hwnd 0x{:X})", hwnd);
+                    } else if attempts >= KILLER_FOLLOWUP_MAX_ATTEMPTS {
+                        eprintln!(
+                            "[OCR] killer follow-up stopped after {} attempts (hwnd 0x{:X})",
+                            attempts, hwnd
+                        );
+                    } else {
+                        eprintln!(
+                            "[OCR] killer follow-up delivery failed; retry scheduled for attempt {}",
+                            attempts.saturating_add(1)
                         );
                     }
                 }
@@ -2967,6 +3158,25 @@ impl MonitorEngine {
             }
         }
         let cfg = self.shared.lock().map(|c| c.clone()).unwrap_or_default();
+        // Сетевые повторы KillerFollowUp используют сохранённый текст и не
+        // зависят от повторного захвата/распознавания чата. Состояние остаётся
+        // живым даже если окно клиента временно исчезло.
+        let killer_followup_due: Vec<usize> = self
+            .states
+            .iter()
+            .filter_map(|(&hwnd, st)| {
+                st.killer_followup_pending.as_ref().and_then(|pending| {
+                    (pending.request_id.is_none()
+                        && (killer_followup_expired(pending, now)
+                            || (pending.attempts < KILLER_FOLLOWUP_MAX_ATTEMPTS
+                                && pending.next_retry.is_none_or(|deadline| now >= deadline))))
+                    .then_some(hwnd)
+                })
+            })
+            .collect();
+        for hwnd in killer_followup_due {
+            self.try_send_killer_followup(hwnd, now, &cfg.token, &cfg.chat_id);
+        }
         let (scan_region, legacy_region) = (cfg.scan_region, cfg.hp_region);
 
         let mut detected: Vec<(L2Window, HudDetection)> = Vec::new();
@@ -3320,6 +3530,7 @@ impl MonitorEngine {
                 st.missing_streak,
                 st.awaiting_ack,
                 st.disconnect_awaiting,
+                st.killer_followup_pending.is_some(),
             )
         });
 
@@ -3522,6 +3733,7 @@ mod tests {
             notify_monitor: false,
             client_key: None,
             photo: None,
+            expires_at: None,
         }
     }
 
@@ -3636,20 +3848,29 @@ mod tests {
 
     #[test]
     fn state_should_retain_obeys_window_and_ack_limits() {
-        assert!(state_should_retain(true, PRUNE_SCANS * 20, false, false));
-        assert!(state_should_retain(false, PRUNE_SCANS - 1, false, false));
-        assert!(state_should_retain(false, PRUNE_SCANS * 20, false, true));
+        assert!(state_should_retain(true, PRUNE_SCANS * 20, false, false, false));
+        assert!(state_should_retain(false, PRUNE_SCANS - 1, false, false, false));
+        assert!(state_should_retain(false, PRUNE_SCANS * 20, false, true, false));
+        assert!(state_should_retain(
+            false,
+            PRUNE_SCANS * 20,
+            false,
+            false,
+            true
+        ), "pending KillerFollowUp must keep its ACK/retry state alive");
         assert!(state_should_retain(
             false,
             PRUNE_SCANS * 10 - 1,
             true,
+            false,
             false
         ));
-        assert!(!state_should_retain(false, PRUNE_SCANS * 10, true, false));
+        assert!(!state_should_retain(false, PRUNE_SCANS * 10, true, false, false));
         assert!(!state_should_retain(
             false,
             PRUNE_SCANS * 10 + 1,
             true,
+            false,
             false
         ));
     }
@@ -4091,6 +4312,83 @@ mod tests {
     }
 
     #[test]
+    fn killer_followup_ack_retries_exact_pending_text_and_ignores_stale_ids() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        let text = "Убийца: Барон Сир (клиент L2 PID 6088)".to_string();
+        st.killer_followup_pending = Some(KillerFollowUpPending {
+            text: text.clone(),
+            created: now,
+            request_id: Some(41),
+            attempts: 1,
+            next_retry: None,
+        });
+
+        assert!(!st.apply_killer_followup_ack(40, false, None, now));
+        assert_eq!(
+            st.killer_followup_pending.as_ref().unwrap().request_id,
+            Some(41),
+            "stale ACK must not change the active request"
+        );
+
+        assert!(st.apply_killer_followup_ack(41, false, Some(30), now));
+        let pending = st.killer_followup_pending.as_ref().unwrap();
+        assert_eq!(pending.text, text, "retry keeps the exact recognized text");
+        assert!(pending.request_id.is_none());
+        assert_eq!(pending.attempts, 1);
+        assert_eq!(pending.next_retry, Some(now + Duration::from_secs(30)));
+
+        // Успешная доставка очищает pending; поздние повторы уже не проходят.
+        st.killer_followup_pending.as_mut().unwrap().request_id = Some(42);
+        st.killer_followup_pending.as_mut().unwrap().attempts = 2;
+        assert!(st.apply_killer_followup_ack(
+            42,
+            true,
+            None,
+            now + Duration::from_secs(30)
+        ));
+        assert!(st.killer_followup_pending.is_none());
+        assert!(!st.apply_killer_followup_ack(42, true, None, now));
+    }
+
+    #[test]
+    fn killer_followup_queue_wait_does_not_spend_send_attempts_and_expires() {
+        let created = Instant::now();
+        let pending = KillerFollowUpPending {
+            text: "Убийца: Test".into(),
+            created,
+            request_id: None,
+            attempts: 0,
+            next_retry: Some(created + KILLER_FOLLOWUP_RETRY_INTERVAL),
+        };
+        assert_eq!(pending.attempts, 0, "queue full is not a network send");
+        assert!(!killer_followup_expired(
+            &pending,
+            created + KILLER_FOLLOWUP_TTL
+        ));
+        assert!(killer_followup_expired(
+            &pending,
+            created + KILLER_FOLLOWUP_TTL + Duration::from_nanos(1)
+        ));
+    }
+
+    #[test]
+    fn killer_followup_retry_stops_after_maximum_attempts() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.killer_followup_pending = Some(KillerFollowUpPending {
+            text: "Убийца: Test".into(),
+            created: now,
+            request_id: Some(99),
+            attempts: KILLER_FOLLOWUP_MAX_ATTEMPTS,
+            next_retry: None,
+        });
+
+        assert!(st.apply_killer_followup_ack(99, false, None, now));
+        assert!(st.killer_followup_pending.is_none());
+    }
+
+    #[test]
     fn killer_follow_up_message_has_expected_format() {
         assert_eq!(
             killer_follow_up_text("Барон Сир", 6088),
@@ -4166,6 +4464,44 @@ mod tests {
             }
         }
         assert_eq!(st.killer_ocr_attempts, KILLER_OCR_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn successful_ocr_without_killer_schedules_bounded_retries() {
+        let now = Instant::now();
+        let mut st = ClientState::new();
+        st.killer_ocr_started = true;
+        st.killer_ocr_attempts = 1;
+
+        assert!(schedule_killer_ocr_result_retry(&mut st, now));
+        assert!(!st.killer_ocr_started);
+        assert!(st.killer_ocr_pending.is_none());
+        assert_eq!(
+            st.killer_ocr_retry_at,
+            Some(now + KILLER_OCR_RETRY_INTERVAL)
+        );
+        assert!(!killer_ocr_attempt_due(
+            &st,
+            now + KILLER_OCR_RETRY_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(killer_ocr_attempt_due(
+            &st,
+            now + KILLER_OCR_RETRY_INTERVAL
+        ));
+
+        // После последней разрешённой попытки повтор уже не планируется.
+        st.killer_ocr_started = true;
+        st.killer_ocr_attempts = KILLER_OCR_MAX_ATTEMPTS;
+        assert!(!schedule_killer_ocr_result_retry(
+            &mut st,
+            now + Duration::from_secs(10)
+        ));
+        assert!(st.killer_ocr_started);
+        assert!(st.killer_ocr_retry_at.is_none());
+        assert!(!killer_ocr_attempt_due(
+            &st,
+            now + Duration::from_secs(10)
+        ));
     }
 
     #[test]

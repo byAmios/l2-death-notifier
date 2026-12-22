@@ -1594,6 +1594,7 @@ impl L2NotifierApp {
             notify_monitor: false,
             client_key: None,
             photo: None,
+            expires_at: None,
         };
         match telegram::try_enqueue(&self.tg_tx, req) {
             Ok(()) => {
