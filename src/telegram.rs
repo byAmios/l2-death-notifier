@@ -366,7 +366,7 @@ fn check_response(resp: reqwest::blocking::Response, token: &str) -> Result<(), 
             return Ok(());
         }
         let api_error_code = value.get("error_code").and_then(Value::as_u64);
-        if api_error_code == Some(429) {
+        if status.as_u16() == 429 || api_error_code == Some(429) {
             // Отсутствующий/битый retry_after не превращает rate limit
             // в обычный отказ фото: fallback вторым сообщением был бы спамом.
             let retry_after =
