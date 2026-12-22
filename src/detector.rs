@@ -2353,7 +2353,7 @@ mod tests {
         let mut data = dark_background(rw, rh);
 
         // Нейтральный фон не проходит is_track за пределами полоски.
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0.iter_mut() {
             px[0] = 90;
             px[1] = 90;
             px[2] = 90;
@@ -2386,7 +2386,7 @@ mod tests {
         let mut data = dark_background(rw, rh);
         // Нейтральный фон, НЕ проходящий is_track: иначе скан канала убежит
         // за панель в тёмный бэкграунд.
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0.iter_mut() {
             px[0] = 90;
             px[1] = 90;
             px[2] = 90;
@@ -2449,7 +2449,7 @@ mod tests {
         let rh = ch * 50 / 100;
         let mut data = dark_background(rw, rh);
         // Нейтральный фон, НЕ проходящий is_track.
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0.iter_mut() {
             px[0] = 90;
             px[1] = 90;
             px[2] = 90;
