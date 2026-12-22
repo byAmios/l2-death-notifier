@@ -2340,7 +2340,7 @@ impl eframe::App for L2NotifierApp {
 
         // В скрытом состоянии нет смысла обновлять UI так часто: трей обновляется
         // собственным потоком, а окно при открытии принудительно перерисовывается.
-        let hidden = ctx.input(|input| input.viewport().visible == Some(false));
+        let hidden = ctx.input(|input| input.viewport().visible() == Some(false));
         let repaint_interval = if hidden {
             Duration::from_secs(1)
         } else {
