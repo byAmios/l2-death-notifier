@@ -4982,26 +4982,10 @@ mod tests {
 
     #[test]
     fn first_disconnect_after_live_alert_bypasses_global_cooldown() {
-        let after_live = should_suppress_disconnect_for_min_interval(
-            true,
-            false,
-            true,
-        );
-        let after_disconnect = should_suppress_disconnect_for_min_interval(
-            true,
-            false,
-            false,
-        );
-        let retry = should_suppress_disconnect_for_min_interval(
-            true,
-            true,
-            false,
-        );
-        let outside_cooldown = should_suppress_disconnect_for_min_interval(
-            false,
-            false,
-            false,
-        );
+        let after_live = should_suppress_disconnect_for_min_interval(true, false, true);
+        let after_disconnect = should_suppress_disconnect_for_min_interval(true, false, false);
+        let retry = should_suppress_disconnect_for_min_interval(true, true, false);
+        let outside_cooldown = should_suppress_disconnect_for_min_interval(false, false, false);
         assert!(!after_live);
         assert!(after_disconnect);
         assert!(!retry);
