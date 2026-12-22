@@ -5,7 +5,11 @@
 //! разворачивает главное окно, правая кнопка открывает меню с пунктами
 //! «Открыть окно» и «Выход из программы». На диск ничего не пишется.
 
-#![allow(non_snake_case, clippy::missing_safety_doc, clippy::upper_case_acronyms)]
+#![allow(
+    non_snake_case,
+    clippy::missing_safety_doc,
+    clippy::upper_case_acronyms
+)]
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -1007,7 +1011,9 @@ mod tests {
             base_pixels.push(pixel);
             // Белая линия пульса присутствует.
             let white = rgba
-                .as_chunks::<4>().0.iter()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|p| p[3] >= 200 && p[0] > 225 && p[1] > 225 && p[2] > 225)
                 .count();
             assert!(white >= 15, "{state:?}: белых пикселей {white}");
