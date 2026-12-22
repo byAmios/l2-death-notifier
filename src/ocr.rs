@@ -2100,23 +2100,73 @@ fn killer_from_damage_lines(lines: &[DamageLine], hint: Option<&str>) -> Option<
         .or_else(|| hint.map(str::to_string))
 }
 
-/// Строки смерти L2 («You have been slain by …», «Вы погибли от …» и т.п.).
-fn parse_kill_patterns(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    for pat in KILLER_PATTERNS {
-        if let Some(pos) = lower.find(pat) {
-            let rest = text.get(pos + pat.len()..)?;
-            let line = rest.lines().next().unwrap_or("");
-            // Плашка «Вы проиграли персонажу X и теряете N ед. жизни!»:
-            // имя убийцы — до « и теряете».
-            let line = line.split(" и теряете").next().unwrap_or(line);
-            let name = clean_name(line);
-            if name.chars().count() >= 2 {
-                return Some(name);
-            }
+/// Возвращает все позиции совпадений без учёта регистра в исходных байтовых
+/// координатах. Отдельная карта смещений нужна потому, что Unicode lowercase
+/// иногда разворачивает один символ в несколько (например, U+0130).
+fn case_insensitive_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let needle_lower = needle.to_lowercase();
+    if needle_lower.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lowered = String::new();
+    let mut original_offsets = Vec::new();
+    for (offset, ch) in haystack.char_indices() {
+        for lower_ch in ch.to_lowercase() {
+            lowered.push(lower_ch);
+            original_offsets.push(offset);
         }
     }
-    None
+    original_offsets.push(haystack.len());
+
+    lowered
+        .match_indices(&needle_lower)
+        .map(|(start, matched)| {
+            let start_char = lowered[..start].chars().count();
+            let end_char = lowered[..start + matched.len()].chars().count();
+            (original_offsets[start_char], original_offsets[end_char])
+        })
+        .collect()
+}
+
+/// Строки смерти L2 («You have been slain by …», «Вы погибли от …» и т.п.).
+/// При нескольких старых сообщениях выбирается последнее по порядку чата.
+fn parse_kill_patterns(text: &str) -> Option<String> {
+    let mut best: Option<(usize, usize, String)> = None;
+    let mut line_offset = 0usize;
+
+    for line in text.split_inclusive('\n') {
+        for pat in KILLER_PATTERNS {
+            for (start, end) in case_insensitive_matches(line, pat) {
+                let rest = line.get(end..)?;
+                let candidate_line = rest.lines().next().unwrap_or("");
+                // Плашка «Вы проиграли персонажу X и теряете N ед. жизни!»:
+                // имя убийцы — до «и теряете», регистр OCR не важен.
+                let name_end = case_insensitive_matches(candidate_line, " и теряете")
+                    .first()
+                    .map(|(start, _)| *start)
+                    .unwrap_or(candidate_line.len());
+                let name = clean_name(&candidate_line[..name_end]);
+                if name.chars().count() < 2 {
+                    continue;
+                }
+
+                let position = line_offset.saturating_add(start);
+                let specificity = pat.len();
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(best_position, best_specificity, _)| {
+                        (position, specificity) > (*best_position, *best_specificity)
+                    });
+                if replace {
+                    best = Some((position, specificity, name));
+                }
+            }
+        }
+        line_offset = line_offset.saturating_add(line.len());
+    }
+
+    best.map(|(_, _, name)| name)
 }
 
 /// СТРУКТУРНЫЙ FALLBACK: если фраза не распозналась точно — ищем строку боя
@@ -2336,6 +2386,44 @@ pub fn resurrection_text_found(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn killer_banner_parser_selects_the_latest_message() {
+        assert_eq!(
+            super::parse_kill_patterns(
+                "Вы погибли от СтарыйУбийца\nYou have been slain by NewKiller"
+            )
+            .as_deref(),
+            Some("NewKiller")
+        );
+        assert_eq!(
+            super::parse_kill_patterns(
+                "You have been slain by OldKiller; later You have been slain by NewKiller"
+            )
+            .as_deref(),
+            Some("NewKiller")
+        );
+    }
+
+    #[test]
+    fn killer_banner_name_delimiter_is_case_insensitive() {
+        assert_eq!(
+            super::parse_kill_patterns(
+                "Вы проиграли персонажу НовыйУбийца И ТЕРЯЕТЕ 150 ед. жизни!"
+            )
+            .as_deref(),
+            Some("НовыйУбийца")
+        );
+    }
+
+    #[test]
+    fn killer_banner_offsets_survive_unicode_case_expansion() {
+        assert_eq!(
+            super::parse_kill_patterns("İ старое сообщение\nВы погибли от НовыйУбийца")
+                .as_deref(),
+            Some("НовыйУбийца")
+        );
+    }
+
     use super::*;
 
     #[test]
