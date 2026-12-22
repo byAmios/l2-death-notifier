@@ -659,44 +659,6 @@ fn select_chat_window<'a>(
         .find(|window| region_title_matches(&region.window_title, &window.title))
 }
 
-/// Пять точек внутри прямоугольника чата: центр и углы с отступом 1 px.
-/// Нужны, чтобы не передавать в OCR пиксели перекрывающего окна (например,
-/// другого приложения поверх клиента L2). resolve_chat_rect гарантирует
-/// минимальный размер 8×8 для боевого/тестового OCR пути.
-fn chat_rect_check_points(x: i32, y: i32, width: i32, height: i32) -> Vec<(i32, i32)> {
-    if width <= 0 || height <= 0 {
-        return Vec::new();
-    }
-    let right = x.saturating_add(width.saturating_sub(1));
-    let bottom = y.saturating_add(height.saturating_sub(1));
-    let left_inner = x.saturating_add(1).min(right);
-    let top_inner = y.saturating_add(1).min(bottom);
-    let right_inner = right.saturating_sub(1).max(x);
-    let bottom_inner = bottom.saturating_sub(1).max(y);
-    let center = (x.saturating_add(width / 2), y.saturating_add(height / 2));
-    vec![
-        center,
-        (left_inner, top_inner),
-        (right_inner, top_inner),
-        (left_inner, bottom_inner),
-        (right_inner, bottom_inner),
-    ]
-}
-
-/// Проверяет, что основной участок области чата принадлежит окну L2.
-/// Не захватываем OCR при перекрытии: иначе текст стороннего окна мог бы
-/// попасть в распознавание убийцы.
-fn chat_rect_is_on_top(w: &L2Window, rect: (i32, i32, i32, i32)) -> bool {
-    let points = chat_rect_check_points(rect.0, rect.1, rect.2, rect.3);
-    !points.is_empty()
-        && points.into_iter().all(|(x, y)| {
-            win::is_l2_on_top_at(
-                w.hwnd,
-                w.origin_x.saturating_add(x),
-                w.origin_y.saturating_add(y),
-            )
-        })
-}
 
 /// Снимает область HUD окна L2 и ищет в ней полоски. Только чтение экрана.
 ///
@@ -1372,13 +1334,6 @@ fn try_queue_killer_ocr(
         eprintln!("[OCR] область чата не подходит текущему окну или меньше 8×8 px");
         return;
     };
-    if !chat_rect_is_on_top(w, (cx, cy, cw, ch)) {
-        // Область временно перекрыта: не считаем это попыткой OCR и не
-        // расходуем лимит из трёх реальных распознаваний.
-        st.killer_ocr_retry_at = Some(now + KILLER_OCR_RETRY_INTERVAL);
-        eprintln!("[OCR] область чата перекрыта другим окном; OCR отложен");
-        return;
-    }
     let Some(img) = win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) else {
         schedule_killer_ocr_retry(st, now);
         eprintln!("[OCR] захват области чата не удался; повтор будет выполнен позже");
@@ -2754,19 +2709,6 @@ impl MonitorEngine {
             self.ctx.request_repaint();
             return;
         };
-        if !chat_rect_is_on_top(w, (cx, cy, cw, ch)) {
-            self.send_test_ocr(
-                "Область чата действительно перекрыта другим окном. Уберите это окно с области чата и повторите тест.".to_string(),
-                None,
-                0,
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            );
-            self.ctx.request_repaint();
-            return;
-        }
         let Some(img) = win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) else {
             self.send_test_ocr(
                 "Не удалось снять область чата (окно вне экрана или GDI недоступен).".to_string(),
@@ -4246,18 +4188,6 @@ mod tests {
         assert!(select_chat_window(&windows, &missing).is_none());
     }
 
-    #[test]
-    fn chat_rect_visibility_points_stay_inside_the_region() {
-        for (x, y, width, height) in [(0, 0, 8, 8), (17, 29, 300, 120)] {
-            let points = chat_rect_check_points(x, y, width, height);
-            assert_eq!(points.len(), 5);
-            assert!(points.iter().all(|(px, py)| {
-                *px >= x && *px < x + width && *py >= y && *py < y + height
-            }));
-        }
-        assert!(chat_rect_check_points(0, 0, 0, 20).is_empty());
-        assert!(chat_rect_check_points(0, 0, 20, -1).is_empty());
-    }
 
     #[test]
     fn retry_delay_honors_rate_limit_and_keeps_regular_backoff() {
