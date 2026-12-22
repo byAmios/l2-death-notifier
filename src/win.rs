@@ -71,7 +71,7 @@ const SRCCOPY: u32 = 0x00CC_0020;
 const CAPTUREBLT: u32 = 0x4000_0000;
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
-const GA_ROOT: u32 = 2;
+const GA_ROOTOWNER: u32 = 3;
 const SW_RESTORE: i32 = 9;
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 /// Win32 GetLastError == 183: именованный объект уже существует.
@@ -470,15 +470,24 @@ pub fn find_window_by_pid_and_title(pid: u32, title: &str) -> Option<usize> {
     ctx.found
 }
 
-/// Проверяет, что в экранной точке (x, y) верхним окном является именно окно L2 `hwnd`.
+/// Проверяет, что в экранной точке (x, y) верхним окном является окно
+/// Lineage II или принадлежащее ему popup/owned окно.
+///
+/// WindowFromPoint может вернуть отдельное popup-окно игры (например, её
+/// собственный UI), а не основной HWND. GA_ROOT сравнивает только родительскую
+/// иерархию и ошибочно считает такое окно чужим. GA_ROOTOWNER учитывает также
+/// цепочку owner-окон, сохраняя блокировку для окон других приложений.
 pub fn is_l2_on_top_at(hwnd: usize, x: i32, y: i32) -> bool {
     unsafe {
         let hit = WindowFromPoint(POINT { x, y });
         if hit.is_null() {
             return false;
         }
-        let root = GetAncestor(hit, GA_ROOT);
-        root as usize == hwnd
+        let target_root_owner = GetAncestor(hwnd as HWND, GA_ROOTOWNER);
+        let hit_root_owner = GetAncestor(hit, GA_ROOTOWNER);
+        !target_root_owner.is_null()
+            && !hit_root_owner.is_null()
+            && hit_root_owner == target_root_owner
     }
 }
 
