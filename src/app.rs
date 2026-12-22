@@ -769,8 +769,7 @@ impl L2NotifierApp {
         // Превью: максимум 560×420 px, без увеличения мелких окон.
         let scale = (560.0 / cw.max(1) as f32)
             .min(420.0 / ch.max(1) as f32)
-            .min(1.0)
-            .max(0.05);
+            .clamp(0.05, 1.0);
         self.chat_region_editor = Some(RegionEditor {
             tex,
             cw,
@@ -2619,7 +2618,7 @@ fn load_ocr_preview_texture(
     h: usize,
 ) -> egui::TextureHandle {
     let mut pixels: Vec<Color32> = Vec::with_capacity(w * h);
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0.iter() {
         pixels.push(Color32::from_rgba_unmultiplied(px[2], px[1], px[0], 255));
     }
     let color = egui::ColorImage::new([w, h], pixels);
