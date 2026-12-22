@@ -143,6 +143,9 @@ pub struct L2NotifierApp {
     show_help: bool,
     config_source: Option<PathBuf>,
     save_feedback: Option<SaveOutcome>,
+    /// Состояние автоматического детектора окна «Переподключение».
+    enable_disconnect_detection: bool,
+    disconnect_feedback: Option<SaveOutcome>,
     /// Ручная область сканирования: доли клиентской области, привязка к окну.
     scan_region: Option<ScanRegion>,
     /// Устаревшая область в пикселях (ключ `"HpRegion"` старых config.json).
@@ -237,6 +240,8 @@ impl L2NotifierApp {
             show_help: false,
             config_source: startup.source,
             save_feedback: None,
+            enable_disconnect_detection: startup.enable_disconnect_detection,
+            disconnect_feedback: None,
             scan_region: startup.scan_region,
             legacy_hp_region: startup.hp_region,
             region_thumb: None,
@@ -520,6 +525,9 @@ impl L2NotifierApp {
             }
             if cfg.enable_killer_ocr != self.enable_killer_ocr {
                 cfg.enable_killer_ocr = self.enable_killer_ocr;
+            }
+            if cfg.enable_disconnect_detection != self.enable_disconnect_detection {
+                cfg.enable_disconnect_detection = self.enable_disconnect_detection;
             }
             if cfg.ocr_language != self.ocr_language {
                 cfg.ocr_language = self.ocr_language.clone();
@@ -944,6 +952,38 @@ impl L2NotifierApp {
         }
     }
 
+    /// Включает или выключает детектор окна «Переподключение» и сохраняет флаг.
+    fn toggle_disconnect_detection(&mut self) {
+        let target = !self.enable_disconnect_detection;
+        self.enable_disconnect_detection = target;
+        if let Ok(mut cfg) = self.shared.lock() {
+            cfg.enable_disconnect_detection = target;
+        }
+        match config::save_enable_disconnect_detection(target, self.config_source.as_deref()) {
+            Ok(path) => {
+                self.config_source = Some(path.clone());
+                let text = if target {
+                    format!(
+                        "Детектор дисконнекта включён (записано в {})",
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "Детектор дисконнекта выключен (записано в {})",
+                        path.display()
+                    )
+                };
+                self.disconnect_feedback = Some(SaveOutcome { ok: true, text });
+            }
+            Err(error) => {
+                self.disconnect_feedback = Some(SaveOutcome {
+                    ok: false,
+                    text: error,
+                });
+            }
+        }
+    }
+
     /// Выбор языка OCR («Авто»/«Русский»/«English»): сразу пишет в общую
     /// конфигурацию монитора и в config.json (один ключ `OcrLanguage`,
     /// остальные не трогаются — по образцу `toggle_killer_ocr`).
@@ -1004,6 +1044,60 @@ impl L2NotifierApp {
             self.chat_region_editor_card(ui);
         } else {
             self.ocr_controls_card(ui);
+        }
+    }
+
+    /// Карточка настройки детектора дисконнекта.
+    fn disconnect_controls_card(&mut self, ui: &mut egui::Ui) {
+        let mut toggle_clicked = false;
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("ОПРЕДЕЛЕНИЕ ДИСКОННЕКТА")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            ui.add_space(3.0);
+            let toggle = autostart_toggle(
+                ui,
+                self.enable_disconnect_detection,
+                "Определять окно «Переподключение»",
+            )
+            .on_hover_text(
+                "При выключении программа перестанет искать диалог переподключения и отправлять отдельные уведомления о дисконнекте. Детектор HP и уведомления о смерти продолжат работать.",
+            );
+            if toggle.clicked() {
+                toggle_clicked = true;
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Эта настройка не отключает мониторинг HP и определение смерти персонажа.",
+                    )
+                    .size(11.0)
+                    .color(DIM),
+                )
+                .wrap(),
+            );
+            if let Some(feedback) = &self.disconnect_feedback {
+                let color = if feedback.ok {
+                    GREEN
+                } else {
+                    Color32::from_rgb(240, 126, 116)
+                };
+                let prefix = if feedback.ok { "✓" } else { "×" };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{prefix} {}", feedback.text))
+                            .size(11.5)
+                            .color(color),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+        if toggle_clicked {
+            self.toggle_disconnect_detection();
         }
     }
 
@@ -2244,8 +2338,15 @@ impl eframe::App for L2NotifierApp {
             }
         }
 
-        // Плавное обновление статусов, даже если фоновый поток молчит.
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // В скрытом состоянии нет смысла обновлять UI так часто: трей обновляется
+        // собственным потоком, а окно при открытии принудительно перерисовывается.
+        let hidden = ctx.input(|input| input.viewport().visible() == Some(false));
+        let repaint_interval = if hidden {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(250)
+        };
+        ctx.request_repaint_after(repaint_interval);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2269,6 +2370,8 @@ impl eframe::App for L2NotifierApp {
                         self.status_card(ui);
                         ui.add_space(5.0);
                         self.hp_card(ui);
+                        ui.add_space(5.0);
+                        self.disconnect_controls_card(ui);
                         ui.add_space(5.0);
                         self.clients_card(ui);
                         if !self.status.clients.is_empty() {
