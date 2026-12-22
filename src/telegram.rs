@@ -290,7 +290,7 @@ fn encode_frame_jpeg(frame: &RawFrame) -> Result<Vec<u8>, String> {
         .checked_mul(3)
         .ok_or_else(|| "размер RGB-кадра переполнен".to_string())?;
     let mut rgb = Vec::with_capacity(rgb_capacity);
-    for px in frame.bgra.chunks_exact(4).take(pixels) {
+    for px in frame.bgra.as_chunks::<4>().0.iter().take(pixels) {
         rgb.extend_from_slice(&[px[2], px[1], px[0]]);
     }
     let mut out = Vec::new();
