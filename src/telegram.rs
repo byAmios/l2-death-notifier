@@ -335,29 +335,64 @@ fn send_photo(
 
 fn check_response(resp: reqwest::blocking::Response, token: &str) -> Result<(), TgError> {
     let status = resp.status();
-    let body = resp.text().unwrap_or_default();
+    // Ошибка чтения тела после успешной отправки неоднозначна: Telegram
+    // мог уже принять фото/сообщение. Не маскируем её как обычный отказ,
+    // иначе sendPhoto fallback может немедленно отправить дубликат текстом.
+    let body = resp
+        .text()
+        .map_err(|e| TgError::Network(describe_send_error(&e, token)))?;
     if let Ok(value) = serde_json::from_str::<Value>(&body) {
         if value.get("ok").and_then(|v| v.as_bool()) == Some(true) {
             return Ok(());
         }
         if value.get("error_code").and_then(Value::as_u64) == Some(429) {
-            if let Some(retry_after) = parse_retry_after(&body) {
-                return Err(TgError::RateLimited(retry_after));
-            }
+            // Отсутствующий/битый retry_after не превращает rate limit
+            // в обычный отказ фото: fallback вторым сообщением был бы спамом.
+            let retry_after =
+                parse_retry_after(&body).unwrap_or(DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC);
+            return Err(TgError::RateLimited(retry_after));
         }
         let desc = value
             .get("description")
             .and_then(|v| v.as_str())
             .unwrap_or("Telegram отклонил запрос");
-        return Err(TgError::Rejected(format!(
-            "Telegram: {}",
-            sanitize(desc, token)
-        )));
+        return Err(classify_response_failure(status, desc, token));
     }
-    Err(TgError::Rejected(format!(
-        "Telegram вернул HTTP {} без JSON-ответа",
-        status.as_u16()
-    )))
+
+    // 2xx без JSON означает неизвестный результат доставки; 5xx — временный
+    // сбой сервера. В обоих случаях не отправляем второй вариант сообщения.
+    let message = format!("Telegram вернул HTTP {} без корректного JSON-ответа", status.as_u16());
+    Err(classify_response_failure(status, &message, token))
+}
+
+/// Обычный 4xx — явный отказ API: для фото допустим текстовый fallback.
+/// Успешный HTTP без JSON и 5xx имеют неоднозначный/временный результат,
+/// поэтому должны идти через retry, а не через немедленный второй запрос.
+const DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC: u64 = 5;
+
+fn classify_response_failure(
+    status: reqwest::StatusCode,
+    description: &str,
+    token: &str,
+) -> TgError {
+    let description = sanitize(description, token);
+    if status.as_u16() == 429 {
+        return TgError::RateLimited(DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC);
+    }
+    // 408/425 могут означать, что запрос был обработан, но ответ потерян
+    // или слишком поздно сформирован. Не запускаем фото→текст fallback.
+    if !status.is_client_error() || matches!(status.as_u16(), 408 | 425) {
+        // Необычный 3xx тоже не доказывает, что API отклонил отправку:
+        // безопаснее повторить запрос позже, чем отправить второе сообщение.
+        TgError::Network(format!(
+            "Telegram временно недоступен или результат доставки неизвестен (HTTP {}): {description}",
+            status.as_u16()
+        ))
+    } else {
+        // Только явный клиентский отказ API (кроме таймаутов и rate limit)
+        // разрешает sendPhoto → sendMessage fallback.
+        TgError::Rejected(format!("Telegram: {description}"))
+    }
 }
 
 fn parse_retry_after(body_json: &str) -> Option<u64> {
@@ -521,8 +556,9 @@ pub fn msg_test_disconnect_caption(info: &TestDisconnectInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_frame_jpeg, parse_retry_after, request_is_expired, try_enqueue, RawFrame,
-        TelegramQueueError, TelegramRequest, TgKind,
+        classify_response_failure, encode_frame_jpeg, parse_retry_after, request_is_expired,
+        try_enqueue, RawFrame, TgError, TelegramQueueError, TelegramRequest, TgKind,
+        DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC,
     };
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -569,6 +605,70 @@ mod tests {
             try_enqueue(&tx, test_request()),
             Err(TelegramQueueError::Disconnected)
         );
+    }
+
+    #[test]
+    fn ambiguous_and_server_responses_do_not_allow_photo_fallback() {
+        assert!(matches!(
+            classify_response_failure(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "temporary server failure",
+                "token",
+            ),
+            TgError::Network(_)
+        ));
+        assert!(matches!(
+            classify_response_failure(
+                reqwest::StatusCode::OK,
+                "missing response body",
+                "token",
+            ),
+            TgError::Network(_)
+        ));
+        assert!(matches!(
+            classify_response_failure(
+                reqwest::StatusCode::BAD_REQUEST,
+                "photo rejected",
+                "token",
+            ),
+            TgError::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_response_failure(
+                reqwest::StatusCode::TEMPORARY_REDIRECT,
+                "unexpected redirect",
+                "token",
+            ),
+            TgError::Network(_)
+        ));
+    }
+
+    #[test]
+    fn rate_limit_without_retry_after_is_still_retryable() {
+        assert!(matches!(
+            classify_response_failure(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                "rate limited",
+                "token",
+            ),
+            TgError::RateLimited(DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC)
+        ));
+        assert!(matches!(
+            classify_response_failure(
+                reqwest::StatusCode::REQUEST_TIMEOUT,
+                "request timeout",
+                "token",
+            ),
+            TgError::Network(_)
+        ));
+        assert!(matches!(
+            classify_response_failure(
+                reqwest::StatusCode::from_u16(425).unwrap(),
+                "too early",
+                "token",
+            ),
+            TgError::Network(_)
+        ));
     }
 
     #[test]
