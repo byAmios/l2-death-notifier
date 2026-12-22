@@ -105,41 +105,6 @@ fn select_editor_window<'a>(
     }
 }
 
-/// Контрольные точки полного кадра окна: центр и углы с внутренним
-/// отступом 2 px. Редактор не должен показывать смешанный кадр, если игра
-/// перекрыта другим приложением.
-fn editor_window_visibility_points(w: &win::L2Window) -> Vec<(i32, i32)> {
-    if w.client_w <= 0 || w.client_h <= 0 {
-        return Vec::new();
-    }
-    let right = w.client_w.saturating_sub(1);
-    let bottom = w.client_h.saturating_sub(1);
-    let inset_x = 2.min(right / 2);
-    let inset_y = 2.min(bottom / 2);
-    vec![
-        (w.client_w / 2, w.client_h / 2),
-        (inset_x, inset_y),
-        (right.saturating_sub(inset_x), inset_y),
-        (inset_x, bottom.saturating_sub(inset_y)),
-        (
-            right.saturating_sub(inset_x),
-            bottom.saturating_sub(inset_y),
-        ),
-    ]
-}
-
-fn editor_window_is_on_top(w: &win::L2Window) -> bool {
-    let points = editor_window_visibility_points(w);
-    !points.is_empty()
-        && points.into_iter().all(|(x, y)| {
-            win::is_l2_on_top_at(
-                w.hwnd,
-                w.origin_x.saturating_add(x),
-                w.origin_y.saturating_add(y),
-            )
-        })
-}
-
 /// Захватывает клиентскую область выбранного окна L2 в фоновом потоке и
 /// возвращает кадр вместе с заголовком окна (область привязывается к нему).
 fn capture_l2_window(
@@ -157,12 +122,9 @@ fn capture_l2_window(
             preferred_title.as_deref().unwrap_or_default()
         ));
     };
-    if !editor_window_is_on_top(w) {
-        return Err(
-            "Окно Lineage II перекрыто другим приложением. Выведите нужный клиент на передний план и повторите захват."
-                .to_string(),
-        );
-    }
+    // Редактор запускается кнопкой из этого приложения, поэтому не требуем,
+    // чтобы клиент L2 был поверх него. Проверки видимости для боевого OCR
+    // остаются в monitor и этим изменением не затрагиваются.
     match win::capture_screen_region(w.origin_x, w.origin_y, w.client_w, w.client_h) {
         Some(img) => Ok((img, w.title.clone())),
         None => Err(
@@ -2922,17 +2884,5 @@ mod tests {
         assert!(select_editor_window(&windows, Some("Missing client")).is_none());
         assert!(select_editor_window(&[], None).is_none());
 
-        let points = editor_window_visibility_points(&windows[1]);
-        assert_eq!(points.len(), 5);
-        assert!(points.iter().all(|(x, y)| {
-            *x >= 0
-                && *x < windows[1].client_w
-                && *y >= 0
-                && *y < windows[1].client_h
-        }));
-
-        let mut invalid = windows[1].clone();
-        invalid.client_w = 0;
-        assert!(editor_window_visibility_points(&invalid).is_empty());
     }
 }
