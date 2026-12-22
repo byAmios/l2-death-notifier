@@ -4914,14 +4914,14 @@ mod tests {
             next_retry: None,
         });
 
-        assert!(!st.apply_killer_followup_ack(40, false, None, now));
+        assert!(!st.apply_killer_followup_ack(40, false, true, None, now));
         assert_eq!(
             st.killer_followup_pending.as_ref().unwrap().request_id,
             Some(41),
             "stale ACK must not change the active request"
         );
 
-        assert!(st.apply_killer_followup_ack(41, false, Some(30), now));
+        assert!(st.apply_killer_followup_ack(41, false, true, Some(30), now));
         let pending = st.killer_followup_pending.as_ref().unwrap();
         assert_eq!(pending.text, text, "retry keeps the exact recognized text");
         assert!(pending.request_id.is_none());
@@ -4934,11 +4934,12 @@ mod tests {
         assert!(st.apply_killer_followup_ack(
             42,
             true,
+            false,
             None,
             now + Duration::from_secs(30)
         ));
         assert!(st.killer_followup_pending.is_none());
-        assert!(!st.apply_killer_followup_ack(42, true, None, now));
+        assert!(!st.apply_killer_followup_ack(42, true, false, None, now));
     }
 
     #[test]
@@ -4978,7 +4979,7 @@ mod tests {
             next_retry: None,
         });
 
-        assert!(st.apply_killer_followup_ack(99, false, None, now));
+        assert!(st.apply_killer_followup_ack(99, false, true, None, now));
         assert!(st.killer_followup_pending.is_none());
     }
 
