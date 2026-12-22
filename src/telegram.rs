@@ -141,16 +141,11 @@ pub fn spawn_telegram_worker(
             };
 
             while let Ok(req) = rx.recv() {
-                // Проверяем срок не при постановке в очередь, а перед реальной
-                // отправкой: предыдущие запросы могли задержаться из-за сети.
-                let outcome = if request_is_expired(req.expires_at, Instant::now()) {
-                    Err(TgError::Rejected(
-                        "Срок тестового уведомления истёк до отправки (2 мин)".into(),
                 // Проверяем срок непосредственно перед отправкой: запрос мог
                 // ждать за несколькими медленными Telegram-отправками.
                 let outcome = if request_is_expired(req.expires_at, Instant::now()) {
                     Err(TgError::Rejected(
-                        "Срок дополнительного уведомления об убийце истёк до отправки (2 мин)".into(),
+                        "Срок тестового уведомления истёк до отправки (2 мин)".into(),
                     ))
                 } else {
                     send_request(&client, &req)
