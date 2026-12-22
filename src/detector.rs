@@ -228,7 +228,7 @@ pub fn detect_hud(data: &[u8], width: usize, height: usize, client_w: usize) -> 
     cands.extend(detect_candidates_custom(
         data, &counters, width, height, client_w,
     ));
-    pick_own_hud(&cands)
+    pick_own_hud(&cands, client_w)
 }
 
 /// Все подходящие кандидаты HUD, отсортированные по близости к левому
@@ -1087,12 +1087,17 @@ fn corner_dist(d: &HudDetection) -> f32 {
     (x * x + y * y).sqrt()
 }
 
-/// Выбирает свой HUD игрока: ближайший к левому верхнему углу кандидат.
-/// Очки (уверенность в нахождении полосок) используются только для разбора
-/// ничьих между кандидатами практически на одном расстоянии.
-fn pick_own_hud(cands: &[HudDetection]) -> Option<HudDetection> {
+/// Выбирает собственный HUD, а не компактные полоски участников группы.
+///
+/// У персонажа основная панель заметно шире строк группы. Сначала отсекаем
+/// узкие кандидаты (менее 5% ширины клиента), затем среди полноразмерных
+/// панелей выбираем ближайшую к левому верхнему углу. Без этого одна HP-полоса
+/// участника группы могла попасть в custom-детектор: он допускал отсутствие
+/// соседних CP/MP и достраивал их прямоугольники условно.
+fn pick_own_hud(cands: &[HudDetection], client_w: usize) -> Option<HudDetection> {
+    let min_player_bar_width = ((client_w.saturating_mul(5) + 99) / 100).max(24) as i32;
     let mut best: Option<(f32, f32, HudDetection)> = None;
-    for d in cands {
+    for d in cands.iter().filter(|d| d.bar_width >= min_player_bar_width) {
         let dist = corner_dist(d);
         let take = match best {
             None => true,
@@ -2261,6 +2266,61 @@ mod tests {
             det.mp_rect.y0 < 200,
             "выбрана не своя полоска MP (y={})",
             det.mp_rect.y0
+        );
+    }
+
+    /// Даже если участник группы расположен ближе к углу, его компактная
+    /// полоска не должна подменять более широкую панель собственного персонажа.
+    #[test]
+    fn closer_party_member_does_not_override_wider_own_hud() {
+        let (cw, ch) = (3811usize, 2037usize);
+        let rw = cw * 60 / 100;
+        let rh = ch * 50 / 100;
+        let mut data = dark_background(rw, rh);
+
+        // Свой HUD ниже и правее, но полноразмерный; HP почти полный.
+        draw_simple_bars(&mut data, rw, rh, 8, 220, 267, 15, 21, 1.0);
+        // Полоска участника группы ближе к углу, заметно уже и повреждена.
+        draw_simple_bars(&mut data, rw, rh, 8, 8, 134, 8, 11, 0.1);
+
+        let cands = detect_hud_all(&data, rw, rh, cw);
+        assert!(
+            cands.len() >= 2,
+            "ожидались кандидаты собственного HUD и участника группы, найдено {}",
+            cands.len()
+        );
+        let det = detect_hud(&data, rw, rh, cw).expect("полноразмерный HUD должен находиться");
+        assert!(
+            det.bar_width >= 190,
+            "должна выбираться широкая панель игрока, выбрана ширина {}",
+            det.bar_width
+        );
+        assert!(
+            det.hp_percent > 90.0,
+            "HP должен соответствовать своему персонажу, получено {:.1}%",
+            det.hp_percent
+        );
+        assert!(
+            det.mp_rect.y0 >= 200,
+            "выбрана верхняя полоска группы вместо своего HUD (MP y={})",
+            det.mp_rect.y0
+        );
+    }
+
+    /// Одна компактная HP-панель не является достаточным основанием считать,
+    /// что найден собственный HUD: лучше показать «HUD не найден», чем следить
+    /// за здоровьем участника группы.
+    #[test]
+    fn compact_party_bar_alone_is_not_accepted_as_player_hud() {
+        let (cw, ch) = (3811usize, 2037usize);
+        let rw = cw * 60 / 100;
+        let rh = ch * 50 / 100;
+        let mut data = dark_background(rw, rh);
+        draw_simple_bars(&mut data, rw, rh, 8, 8, 134, 8, 11, 0.4);
+
+        assert!(
+            detect_hud(&data, rw, rh, cw).is_none(),
+            "компактная полоска группы не должна считаться HUD игрока"
         );
     }
 
