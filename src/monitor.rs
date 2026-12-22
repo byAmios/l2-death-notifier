@@ -1735,6 +1735,18 @@ struct MonitorEngine {
     alert_suppressed_note: Option<String>,
 }
 
+/// Запускает диспетчер OCR отдельным управляемым потоком. В отличие от
+/// `thread::spawn`, Builder возвращает ошибку, а не паникует при отказе ОС
+/// создать поток. Вызывающий код может продолжить мониторинг без OCR.
+fn spawn_ocr_worker(
+    request_rx: mpsc::Receiver<OcrRequest>,
+    response_tx: mpsc::Sender<OcrResponse>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("ocr-dispatcher".into())
+        .spawn(move || resurrection_ocr_worker(request_rx, response_tx))
+}
+
 /// Запускает фоновый поток мониторинга. Поток живёт до установки `stop` в true.
 pub fn spawn_monitor(
     shared: Arc<Mutex<MonitorConfig>>,
@@ -1752,9 +1764,19 @@ pub fn spawn_monitor(
         .spawn(move || {
             let (ocr_request_tx, ocr_request_rx) = mpsc::sync_channel(OCR_CHANNEL_CAPACITY);
             let (ocr_response_tx, ocr_response_rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                resurrection_ocr_worker(ocr_request_rx, ocr_response_tx);
-            });
+            let _ocr_worker = match spawn_ocr_worker(ocr_request_rx, ocr_response_tx) {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    // Не роняем весь monitor-loop: основные HP/disconnect
+                    // проверки и Telegram должны продолжить работать. Канал
+                    // OCR останется disconnected, и state machine обработает
+                    // невозможность подтверждения по штатному fail-open пути.
+                    eprintln!(
+                        "[OCR] не удалось запустить диспетчер OCR: {error}; мониторинг продолжится без OCR"
+                    );
+                    None
+                }
+            };
             let mut engine = MonitorEngine {
                 states: HashMap::new(),
                 test_state: None,
@@ -4028,6 +4050,24 @@ mod tests {
         st.killer_ocr_attempts = 0;
         st.killer_ocr_started = true;
         assert!(!killer_ocr_attempt_due(&st, now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn ocr_dispatcher_starts_and_exits_when_request_channel_closes() {
+        let (request_tx, request_rx) = mpsc::sync_channel(OCR_CHANNEL_CAPACITY);
+        let (response_tx, response_rx) = mpsc::channel();
+
+        let worker = spawn_ocr_worker(request_rx, response_tx)
+            .expect("OCR dispatcher should start on the test runner");
+        drop(request_tx);
+
+        worker
+            .join()
+            .expect("OCR dispatcher should exit without panicking");
+        assert!(
+            matches!(response_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "response channel should close after the worker exits"
+        );
     }
 
     #[test]
