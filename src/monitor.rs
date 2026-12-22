@@ -1416,7 +1416,10 @@ fn should_suppress_disconnect_for_min_interval(
     retry_due: bool,
     last_alert_was_live: bool,
 ) -> bool {
-    should_suppress_for_min_interval(interval_suppressed && !last_alert_was_live, retry_due)
+    should_suppress_for_min_interval(
+        interval_suppressed && !last_alert_was_live,
+        retry_due,
+    )
 }
 
 fn alert_interval_suppressed(last: Option<Instant>, now: Instant, min_sec: u32) -> bool {
@@ -4982,10 +4985,18 @@ mod tests {
 
     #[test]
     fn first_disconnect_after_live_alert_bypasses_global_cooldown() {
-        assert!(!should_suppress_disconnect_for_min_interval(true, false, true));
-        assert!(should_suppress_disconnect_for_min_interval(true, false, false));
-        assert!(!should_suppress_disconnect_for_min_interval(true, true, false));
-        assert!(!should_suppress_disconnect_for_min_interval(false, false, false));
+        assert!(!should_suppress_disconnect_for_min_interval(
+            true, false, true,
+        ));
+        assert!(should_suppress_disconnect_for_min_interval(
+            true, false, false,
+        ));
+        assert!(!should_suppress_disconnect_for_min_interval(
+            true, true, false,
+        ));
+        assert!(!should_suppress_disconnect_for_min_interval(
+            false, false, false,
+        ));
 
         let now = Instant::now();
         let mut st = ClientState::new();
