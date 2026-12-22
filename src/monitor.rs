@@ -168,7 +168,7 @@ const DISCONNECT_REARM_SCANS: u32 = 2;
 /// Детектор окна «Переподключение» запускается на каждом втором 500-мс тике.
 const DISCONNECT_SCAN_INTERVAL: Duration = Duration::from_millis(1000);
 
-fn disconnect_scan_due(last_scan: Option<Instant>, now: Instant) -> bool {
+fn should_scan_disconnect_now(last_scan: Option<Instant>, now: Instant) -> bool {
     last_scan.is_none_or(|last| {
         now.saturating_duration_since(last) >= DISCONNECT_SCAN_INTERVAL
     })
@@ -3476,7 +3476,7 @@ impl MonitorEngine {
         let mut detected: Vec<(L2Window, HudDetection)> = Vec::new();
         let enable_disc = cfg.enable_disconnect_detection;
         let disconnect_scan_due = enable_disc
-            && disconnect_scan_due(self.last_disconnect_scan, now);
+            && should_scan_disconnect_now(self.last_disconnect_scan, now);
         if disconnect_scan_due {
             self.last_disconnect_scan = Some(now);
         }
@@ -3661,6 +3661,15 @@ impl MonitorEngine {
         if disconnect_scan_due {
             self.last_disconnect_seen = disc_seen.clone();
             self.last_disconnect_confirming = disconnect_confirming;
+        } else if enable_disc {
+            // На промежуточном HP-тике используем только ещё не доставленный
+            // дисконнект и окна, существующие в текущем перечислении HWND.
+            let current_hwnds: HashSet<usize> =
+                windows.iter().map(|window| window.hwnd).collect();
+            disc_seen.retain(|hwnd| {
+                current_hwnds.contains(hwnd)
+                    && self.states.get(hwnd).is_some_and(disconnect_unreported)
+            });
         }
 
         let detected_hwnds: HashSet<usize> = detected.iter().map(|(w, _)| w.hwnd).collect();
@@ -4942,16 +4951,16 @@ mod tests {
     #[test]
     fn disconnect_detector_runs_immediately_then_once_per_second() {
         let start = Instant::now();
-        assert!(disconnect_scan_due(None, start));
-        assert!(!disconnect_scan_due(
+        assert!(should_scan_disconnect_now(None, start));
+        assert!(!should_scan_disconnect_now(
             Some(start),
             start + Duration::from_millis(999)
         ));
-        assert!(disconnect_scan_due(
+        assert!(should_scan_disconnect_now(
             Some(start),
             start + Duration::from_secs(1)
         ));
-        assert!(disconnect_scan_due(
+        assert!(should_scan_disconnect_now(
             Some(start),
             start + Duration::from_millis(1500)
         ));
