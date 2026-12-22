@@ -163,9 +163,7 @@ pub fn encode_bmp(bgra: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
             out.push(bgra[i + 1]); // G
             out.push(bgra[i + 2]); // R
         }
-        for _ in 0..pad {
-            out.push(0);
-        }
+        out.extend(std::iter::repeat_n(0, pad));
     }
     Ok(out)
 }
@@ -218,7 +216,7 @@ fn preprocess_bgra_mode(bgra: &[u8], w: usize, h: usize, alt: bool) -> Prep {
     let mut sum0 = 0.0f64;
     let mut min0 = 255u8;
     let mut max0 = 0u8;
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0.iter() {
         let l = if alt {
             px[0].max(px[1]).max(px[2]) as f64
         } else {
@@ -822,6 +820,7 @@ pub fn lang_candidates(tags: &[String], pref: &str) -> Vec<String> {
 /// процессе, время которого жёстко ограничено ([`run_process_with_stdin`]:
 /// дедлайн + принудительное завершение + Job Object) — зависание WinRT больше
 /// не блокирует приложение и не накапливает потоки/память.
+#[allow(clippy::too_many_arguments)] // Независимые размеры кадров и масштаб нужны WinRT OCR на разных этапах.
 fn run_ocr_pass(
     prep: &Prep,
     w: usize,
@@ -2063,10 +2062,7 @@ fn is_service_word(core: &str) -> bool {
     }
     // Латинские OCR-искажения «цели»/«получает» («qenTv», «nonyqaeT»).
     let has_latin = core.chars().any(|c| c.is_ascii_alphabetic());
-    if has_latin && (word_close(&f, "цели") || word_close(&f, "получает")) {
-        return true;
-    }
-    false
+    has_latin && (word_close(&f, "цели") || word_close(&f, "получает"))
 }
 
 /// Одна строка урона чата L2 в хронологическом порядке (сверху вниз):
@@ -2957,7 +2953,7 @@ mod tests {
     fn bmp_header_is_valid_and_encodes_in_memory() {
         let (w, h) = (7usize, 4usize); // 7*3=21 → padding 3 байта на строку
         let mut img = vec![0u8; w * h * 4];
-        for px in img.chunks_exact_mut(4) {
+        for px in img.as_chunks_mut::<4>().0.iter_mut() {
             // BGRA: alpha=0 (как GDI), цвет B=10, G=20, R=30.
             px.copy_from_slice(&[10, 20, 30, 0]);
         }
@@ -3024,7 +3020,7 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let i = (y * w + x) * 4;
-                let light = y >= 4 && y < 8 && x >= 4 && x < 36;
+                let light = (4..8).contains(&y) && (4..36).contains(&x);
                 let v = if light { 220u8 } else { 30u8 };
                 bgra[i] = v;
                 bgra[i + 1] = v;
@@ -3038,7 +3034,7 @@ mod tests {
         // Текст (полоса) занимает ~33% кадра → тёмных пикселей заметно больше 1%.
         assert!(p.dark_pct > 1.0, "тёмных {}%", p.dark_pct);
         assert!(p.dark_pct < 90.0, "тёмных {}%", p.dark_pct);
-        assert!(p.pixels.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(p.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         // Фон (тёмный в исходнике) после инверсии/растяжки — белый (255),
         // текст (светлый в исходнике) — чёрный (0), а не наоборот.
         let bg = 0usize; // пиксель (0, 0): (y * w + x) * 4 при x = y = 0
