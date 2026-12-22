@@ -66,6 +66,11 @@ const CLOSED_REARM_SCANS: u32 = 4;
 const HIDDEN_REARM_SCANS: u32 = 40;
 /// Сколько сканов без окна хранить состояние, прежде чем забыть его.
 const PRUNE_SCANS: u32 = 12;
+/// Максимальное ожидание ACK LiveAlert при полной очереди Telegram:
+/// один активный запрос + до четырёх последовательно ожидающих, каждый
+/// ограничен 35-секундным HTTP timeout. 360 сканов по 500 мс дают 180 с
+/// запаса, чтобы не удалить HWND-state до получения позднего ACK.
+const ACK_RETAIN_SCANS: u32 = 360;
 
 /// Сентинельный «HWND» тестовой смерти: настоящий handle окна никогда не равен 0.
 const TEST_SENTINEL: usize = 0;
@@ -143,7 +148,7 @@ fn state_should_retain(
         || missing_streak < PRUNE_SCANS
         || disconnect_awaiting
         || killer_followup_pending
-        || (awaiting_ack && missing_streak < PRUNE_SCANS * 10)
+        || (awaiting_ack && missing_streak < ACK_RETAIN_SCANS)
 }
 
 fn region_title_matches(region_title: &str, window_title: &str) -> bool {
@@ -4052,12 +4057,18 @@ mod tests {
         ), "pending KillerFollowUp must keep its ACK/retry state alive");
         assert!(state_should_retain(
             false,
-            PRUNE_SCANS * 10 - 1,
+            ACK_RETAIN_SCANS - 1,
             true,
             false,
             false
         ));
-        assert!(!state_should_retain(false, PRUNE_SCANS * 10, true, false, false));
+        assert!(!state_should_retain(
+            false,
+            ACK_RETAIN_SCANS,
+            true,
+            false,
+            false
+        ));
         assert!(!state_should_retain(
             false,
             PRUNE_SCANS * 10 + 1,
