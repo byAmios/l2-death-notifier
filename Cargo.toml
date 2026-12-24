@@ -1,6 +1,6 @@
 [package]
 name = "l2-death-notifier"
-version = "1.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.95"
 description = "L2 Death Notifier — уведомления о смерти персонажа Lineage II в Telegram без записи на диск"

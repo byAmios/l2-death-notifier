@@ -174,10 +174,11 @@ Copy-Item .\target\release\l2-death-notifier.exe .\L2DeathNotifier.exe -Force
 
 ### Автоматическая сборка и выдача EXE
 
-- Каждый успешный push в `main` публикует `L2DeathNotifier.exe` как GitHub Actions Artifact на 14 дней. Скачать его можно во вкладке **Actions → Windows Rust CI → Artifacts**.
-- Сборку можно запустить вручную через **Actions → Windows Rust CI → Run workflow**; EXE будет опубликован как Artifact.
-- Push тега вида `v2.1.0` запускает проверки, сборку и GitHub Release с готовым `L2DeathNotifier.exe` и release notes.
-- Перед выпуском обновите `version` в `Cargo.toml`, чтобы он совпадал с тегом (например, `2.1.0` и `v2.1.0`). Workflow проверяет это соответствие.
+- Каждый успешный push в `main` публикует `L2DeathNotifier.exe` и `SHA256SUMS.txt` как GitHub Actions Artifact на 14 дней. Скачать их можно во вкладке **Actions → Windows Rust CI → Artifacts**.
+- Сборку можно запустить вручную через **Actions → Windows Rust CI → Run workflow**; файлы будут опубликованы как Artifact.
+- Push тега вида `v2.1.0` запускает проверки, сборку и GitHub Release с готовым `L2DeathNotifier.exe`, `SHA256SUMS.txt` и release notes.
+- Текущая версия пакета в `Cargo.toml` — `2.1.0`. Перед выпуском обновите `version` в `Cargo.toml`, чтобы он совпадал с тегом (например, `2.1.0` и `v2.1.0`). Workflow проверяет это соответствие.
+- Workflow реагирует только на теги вида `v*`; старые теги (`V1.0`, `V2.0`, `L2notifier0.x`) автоматический Release не запускают.
 
 ```powershell
 git tag v2.1.0

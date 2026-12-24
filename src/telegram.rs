@@ -122,7 +122,11 @@ pub fn spawn_telegram_worker(
                 // Bot token находится в URL-пути. Не следуем редиректам,
                 // иначе сторонний адрес мог бы получить токен в новом запросе.
                 .redirect(reqwest::redirect::Policy::none())
-                .user_agent("L2DeathNotifier/1.0 (Rust)")
+                .user_agent(concat!(
+                    "L2DeathNotifier/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (Rust)"
+                ))
                 .build();
             let client = match client {
                 Ok(c) => c,
